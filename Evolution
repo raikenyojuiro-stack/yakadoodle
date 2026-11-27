@@ -4406,7 +4406,7 @@ AutoLineUps = {
     Config = {
         mode = "Old",
         positionTolerance = 3.5,
-        centerSnapRadius = 2.0,
+        centerSnapRadius = 3.5,
         useAccuracy = false,
         accuracy = 100,
         markerSize = Vector3.new(4, 8, 4),
@@ -4736,6 +4736,8 @@ function AutoLineUps.CreateMarker(pos, color, index)
     marker.Color = color
     marker.Anchored = true
     marker.CanCollide = false
+    marker.CanTouch = false
+    marker.CanQuery = false
     marker.CastShadow = false
 
     local groundPos = AutoLineUps.GroundPosition(pos)
@@ -4747,6 +4749,8 @@ function AutoLineUps.CreateMarker(pos, color, index)
 end
 
 function AutoLineUps.CreateMarkers()
+    AutoLineUps.MarkerGeneration = (AutoLineUps.MarkerGeneration or 0) + 1
+    local generation = AutoLineUps.MarkerGeneration
     for _, m in pairs(AutoLineUps.Markers) do if m and m.Parent then m:Destroy() end end
     AutoLineUps.Markers = {}
     AutoLineUps.NewMarkerElements = {}
@@ -4754,32 +4758,7 @@ function AutoLineUps.CreateMarkers()
     local team = AutoLineUps.GetTeam()
     if not style or not team then return end
 
-    if LineUpCreator and LineUpCreator.CustomLineUps then
-        for _, lineup in ipairs(LineUpCreator.CustomLineUps) do
-            local styleName = lineup.style
-            if lineup.isFlow and not string.find(styleName, "_flow$") then styleName = styleName .. "_flow" end
-            local cfg = AutoLineUps.StylesConfig[styleName]
-            if cfg and cfg.points[lineup.team] then
-                local exists = false
-                for _, pt in ipairs(cfg.points[lineup.team]) do
-                    if pt.isCustom and math.abs(pt.targetPosition.X - lineup.targetPosition.X) < 2 and math.abs(pt.targetPosition.Z - lineup.targetPosition.Z) < 2 then
-                        exists = true
-                        break
-                    end
-                end
-                if not exists then
-                    table.insert(cfg.points[lineup.team], {
-                        targetPosition = Vector3.new(lineup.targetPosition.X, lineup.targetPosition.Y,
-                            lineup.targetPosition.Z),
-                        mouseTargetPosition = Vector3.new(lineup.mouseTargetPosition.X, lineup.mouseTargetPosition.Y,
-                            lineup.mouseTargetPosition.Z),
-                        lookAtHeight = lineup.mouseTargetPosition.Y,
-                        isCustom = true,
-                    })
-                end
-            end
-        end
-    end
+    -- Saved points are already applied by LoadConfig and SaveLatest.
 
     local configsToUse = {}
     local isReo = style == "reo"
@@ -4825,18 +4804,27 @@ function AutoLineUps.CreateMarkers()
         end
     end
 
-    local markerIndex = 1
+    local jobs = {}
     for _, cfgData in ipairs(configsToUse) do
         local c = cfgData.config
         local color = cfgData.isReo and AutoLineUps.ReoMarkerColor or c.markerColor
         for _, pt in ipairs(c.points[team]) do
             if not AutoLineUps.Config.disableBasicLineups or pt.isCustom then
-                local marker = AutoLineUps.CreateMarker(pt.targetPosition, color, markerIndex)
-                AutoLineUps.Markers[markerIndex] = marker
-                markerIndex = markerIndex + 1
+                jobs[#jobs + 1] = { position = pt.targetPosition, color = color }
             end
         end
     end
+
+    -- Spread visual construction across frames without delaying lineup detection.
+    task.spawn(function()
+        for index, job in ipairs(jobs) do
+            if not AutoLineUps.Enabled or generation ~= AutoLineUps.MarkerGeneration then return end
+            AutoLineUps.Markers[index] = AutoLineUps.CreateMarker(job.position, job.color, index)
+            if index % 16 == 0 and index < #jobs then
+                RunService.Heartbeat:Wait()
+            end
+        end
+    end)
 end
 
 function AutoLineUps.GetActivePoint()
@@ -4920,17 +4908,19 @@ function AutoLineUps.GetActivePoint()
     local triggerRadius = isNewMode and math.max(5.5, markerRadius + 1.5) or
         (AutoLineUps.Config.positionTolerance or 3.5)
     local bestPt, bestCfg = nil, nil
-    -- Wait until the player is close enough for a small centering correction.
-    local bestDist = math.min(triggerRadius, AutoLineUps.Config.centerSnapRadius or 2.0)
+    -- Capture the nearest lineup within the short snap radius, then center immediately.
+    local bestDist = math.min(triggerRadius, AutoLineUps.Config.centerSnapRadius or 3.5)
     local hrpPos = hrp.Position
+    local bestDistSquared = bestDist * bestDist
 
     for _, c in ipairs(configsToCheck) do
         for _, pt in ipairs(c.points[team]) do
             if not AutoLineUps.Config.disableBasicLineups or pt.isCustom then
-                local hDist = math.sqrt((hrpPos.X - pt.targetPosition.X) ^ 2 + (hrpPos.Z - pt.targetPosition.Z) ^ 2)
-                local vDist = math.abs(hrpPos.Y - pt.targetPosition.Y)
-                if hDist <= bestDist and vDist <= 6 then
-                    bestDist = hDist
+                local dx = hrpPos.X - pt.targetPosition.X
+                local dz = hrpPos.Z - pt.targetPosition.Z
+                local distSquared = dx * dx + dz * dz
+                if distSquared <= bestDistSquared and math.abs(hrpPos.Y - pt.targetPosition.Y) <= 6 then
+                    bestDistSquared = distSquared
                     bestPt = pt
                     bestCfg = c
                 end
@@ -4939,6 +4929,7 @@ function AutoLineUps.GetActivePoint()
     end
 
     if AutoLineUps.CurrentPoint and bestPt and bestPt ~= AutoLineUps.CurrentPoint then
+        bestDist = math.sqrt(bestDistSquared)
         local curHDist = math.sqrt((hrpPos.X - AutoLineUps.CurrentPoint.targetPosition.X) ^ 2 +
             (hrpPos.Z - AutoLineUps.CurrentPoint.targetPosition.Z) ^ 2)
         local curVDist = math.abs(hrpPos.Y - AutoLineUps.CurrentPoint.targetPosition.Y)
@@ -4984,7 +4975,7 @@ function AutoLineUps.FreezeBody(char, pt)
     local pos = root.Position
     local target = pt.targetPosition
     local offset = Vector3.new(target.X - pos.X, 0, target.Z - pos.Z)
-    if offset.Magnitude > (AutoLineUps.Config.centerSnapRadius or 2.0) + 0.001 then
+    if offset.Magnitude > (AutoLineUps.Config.centerSnapRadius or 3.5) + 0.001 then
         return false
     end
     AutoLineUps.BodyHumanoid = hum
@@ -5462,49 +5453,8 @@ function AutoLineUps.Start()
     AutoLineUps.ReoFlowUsedThisCycle = false
     AutoLineUps.CreateMarkers()
 
-    AutoLineUps.AnimLoopActive = true
-    task.spawn(function()
-        while AutoLineUps.AnimLoopActive and AutoLineUps.Enabled do
-            if AutoLineUps.NewMarkerElements and #AutoLineUps.NewMarkerElements > 0 then
-                local t = tick()
-                local phase = (t % 2.4) / 1.2
-                local alpha
-                if phase < 1 then
-                    alpha = -(math.cos(math.pi * phase) - 1) / 2
-                else
-                    alpha = -(math.cos(math.pi * (2 - phase)) - 1) / 2
-                end
-
-                local char = Player.Character
-                local hrp = char and char:FindFirstChild("HumanoidRootPart")
-                local hrpPos = hrp and hrp.Position or Vector3.zero
-
-                for _, elem in ipairs(AutoLineUps.NewMarkerElements) do
-                    if elem.circle and elem.circle.Parent and elem.base and elem.base.Parent then
-                        local dist = hrpPos == Vector3.zero and 0 or (hrpPos - elem.base.Position).Magnitude
-                        if dist < 120 then
-                            elem.circle.Size = UDim2.fromScale(0.7 + 0.18 * alpha, 0.7 + 0.18 * alpha)
-                            elem.circle.BackgroundTransparency = 0.55 + 0.17 * alpha
-                            elem.stroke.Thickness = 4 - 2 * alpha
-                            elem.stroke.Transparency = 0.18 * alpha
-
-                            elem.meshCore.Scale = Vector3.new(0.70 + 0.10 * alpha, 1, 0.70 + 0.10 * alpha)
-                            elem.wallCore.Transparency = 0.78 + 0.08 * alpha
-                            elem.meshOuter.Scale = Vector3.new(0.84 + 0.12 * alpha, 1, 0.84 + 0.12 * alpha)
-                            elem.wallOuter.Transparency = 0.88 + 0.05 * alpha
-                            elem.meshRing.Scale = Vector3.new(0.74 + 0.12 * alpha, 1, 0.74 + 0.12 * alpha)
-                            elem.topRing.Transparency = 0.45 + 0.23 * alpha
-                        end
-                    end
-                end
-            end
-            task.wait(1 / 30)
-        end
-    end)
-
     AutoLineUps.Connection = RunService.Heartbeat:Connect(function(dt)
         if not AutoLineUps.Enabled then return end
-        AutoLineUps.UpdateFlowState()
         local newTeam = AutoLineUps.GetTeam()
         local newStyle = AutoLineUps.GetStyle()
         local flowChanged = AutoLineUps.FlowState.HasFlow ~= AutoLineUps.LastFlowState
@@ -5532,6 +5482,7 @@ end
 function AutoLineUps.Stop()
     StopAssistWalk()
     AutoLineUps.Enabled = false
+    AutoLineUps.MarkerGeneration = (AutoLineUps.MarkerGeneration or 0) + 1
     AutoLineUps.AnimLoopActive = false
     if AutoLineUps.Connection then
         AutoLineUps.Connection:Disconnect()
@@ -5689,6 +5640,42 @@ function LineUpCreator.LoadConfig()
     if not ExecutorCaps.Files then return end
     pcall(function()
         LineUpCreator.CustomLineUps = {}
+        local duplicateBuckets = {}
+        local function bucketKey(x, y, z)
+            return x .. ":" .. y .. ":" .. z
+        end
+
+        local function addIfUnique(lineup)
+            local styleBuckets = duplicateBuckets[lineup.style]
+            if not styleBuckets then
+                styleBuckets = {}
+                duplicateBuckets[lineup.style] = styleBuckets
+            end
+            local buckets = styleBuckets[lineup.team]
+            if not buckets then
+                buckets = {}
+                styleBuckets[lineup.team] = buckets
+            end
+            local pos = lineup.targetPosition
+            local x, y, z = math.floor(pos.X), math.floor(pos.Y), math.floor(pos.Z)
+            for dx = -1, 1 do
+                for dy = -1, 1 do
+                    for dz = -1, 1 do
+                        local nearby = buckets[bucketKey(x + dx, y + dy, z + dz)]
+                        if nearby then
+                            for _, other in ipairs(nearby) do
+                                local ox, oy, oz = other.X - pos.X, other.Y - pos.Y, other.Z - pos.Z
+                                if ox * ox + oy * oy + oz * oz < 1 then return end
+                            end
+                        end
+                    end
+                end
+            end
+            local key = bucketKey(x, y, z)
+            if not buckets[key] then buckets[key] = {} end
+            table.insert(buckets[key], pos)
+            table.insert(LineUpCreator.CustomLineUps, lineup)
+        end
 
         local function loadFile(path)
             local content = readfile(path)
@@ -5701,21 +5688,7 @@ function LineUpCreator.LoadConfig()
                         lineup.style = "kaiser_flow"
                     end
 
-                    local isDup = false
-                    for _, existing in ipairs(LineUpCreator.CustomLineUps) do
-                        if existing.style == lineup.style and existing.team == lineup.team then
-                            local dX = existing.targetPosition.X - lineup.targetPosition.X
-                            local dY = existing.targetPosition.Y - lineup.targetPosition.Y
-                            local dZ = existing.targetPosition.Z - lineup.targetPosition.Z
-                            if math.sqrt(dX * dX + dY * dY + dZ * dZ) < 1 then
-                                isDup = true
-                                break
-                            end
-                        end
-                    end
-                    if not isDup then
-                        table.insert(LineUpCreator.CustomLineUps, lineup)
-                    end
+                    addIfUnique(lineup)
                 end
             end
         end
@@ -5749,10 +5722,7 @@ function LineUpCreator.LoadConfig()
             end
         end
     end)
-    task.spawn(function()
-        task.wait(1)
-        if LineUpCreator.RefreshDropdown then LineUpCreator.RefreshDropdown() end
-    end)
+    if LineUpCreator.RefreshDropdown then LineUpCreator.RefreshDropdown() end
 end
 
 function LineUpCreator.SaveConfig()
@@ -5764,6 +5734,13 @@ function LineUpCreator.SaveConfig()
 end
 
 function LineUpCreator.ApplyCustomLineUps()
+    for _, cfg in pairs(AutoLineUps.StylesConfig) do
+        for _, points in pairs(cfg.points) do
+            for i = #points, 1, -1 do
+                if points[i].isCustom then table.remove(points, i) end
+            end
+        end
+    end
     for _, lineup in ipairs(LineUpCreator.CustomLineUps) do
         local styleName = lineup.style
         if lineup.isFlow and not string.find(styleName, "_flow") then styleName = styleName .. "_flow" end
