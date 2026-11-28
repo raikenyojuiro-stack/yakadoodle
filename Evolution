@@ -4405,8 +4405,11 @@ AutoLineUps = {
     IsAssistingWalk = false,
     Config = {
         mode = "Old",
-        positionTolerance = 3.5,
-        centerSnapRadius = 3.5,
+        positionTolerance = 4.5,
+        centerSnapRadius = 4.5,
+        nearBallStick = false,
+        nearBallRadius = 30,
+        nearBallWait = 2,
         useAccuracy = false,
         accuracy = 100,
         markerSize = Vector3.new(4, 8, 4),
@@ -4906,10 +4909,10 @@ function AutoLineUps.GetActivePoint()
     local isNewMode = AutoLineUps.Config.mode == "New"
     local markerRadius = (AutoLineUps.Config.markerSize and AutoLineUps.Config.markerSize.Y / 2) or 4.0
     local triggerRadius = isNewMode and math.max(5.5, markerRadius + 1.5) or
-        (AutoLineUps.Config.positionTolerance or 3.5)
+        (AutoLineUps.Config.positionTolerance or 4.5)
     local bestPt, bestCfg = nil, nil
     -- Capture the nearest lineup within the short snap radius, then center immediately.
-    local bestDist = math.min(triggerRadius, AutoLineUps.Config.centerSnapRadius or 3.5)
+    local bestDist = math.min(triggerRadius, AutoLineUps.Config.centerSnapRadius or 4.5)
     local hrpPos = hrp.Position
     local bestDistSquared = bestDist * bestDist
 
@@ -4975,7 +4978,7 @@ function AutoLineUps.FreezeBody(char, pt)
     local pos = root.Position
     local target = pt.targetPosition
     local offset = Vector3.new(target.X - pos.X, 0, target.Z - pos.Z)
-    if offset.Magnitude > (AutoLineUps.Config.centerSnapRadius or 3.5) + 0.001 then
+    if offset.Magnitude > (AutoLineUps.Config.centerSnapRadius or 4.5) + 0.001 then
         return false
     end
     AutoLineUps.BodyHumanoid = hum
@@ -5214,6 +5217,7 @@ function AutoLineUps.SafeRestore()
     AutoLineUps.AimCharacter = nil
     AutoLineUps.AimTarget = nil
     AutoLineUps.AimLookVector = nil
+    AutoLineUps.NearBallWaitStart = nil
 end
 
 function AutoLineUps.IsInsidePoint(pt)
@@ -5224,7 +5228,7 @@ function AutoLineUps.IsInsidePoint(pt)
     local delta = root.Position - pt.targetPosition
     local markerRadius = (AutoLineUps.Config.markerSize and AutoLineUps.Config.markerSize.Y / 2) or 4
     local radius = AutoLineUps.Config.mode == "New" and math.max(5.5, markerRadius + 1.5)
-        or (AutoLineUps.Config.positionTolerance or 3.5)
+        or (AutoLineUps.Config.positionTolerance or 4.5)
     return Vector3.new(delta.X, 0, delta.Z).Magnitude <= radius and math.abs(delta.Y) <= 6
 end
 
@@ -5240,6 +5244,27 @@ function AutoLineUps.IsHoldKeyActive()
         end
     end
     return false
+end
+
+-- Detect a nearby loose ball without requesting possession or moving the ball.
+function AutoLineUps.IsLooseBallNear(radius)
+    local char = Player.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not root then return false end
+    local rsWorkspace = ReplicatedStorage:FindFirstChild("workspace")
+    local holder = rsWorkspace and rsWorkspace:FindFirstChild("ballHolder")
+    if holder and holder:IsA("ObjectValue") and holder.Value then return false end
+    local terrain = Workspace:FindFirstChild("Terrain")
+    local ball = (terrain and terrain:FindFirstChild("Ball")) or Workspace:FindFirstChild("Ball")
+    local pos
+    if ball and ball:IsA("BasePart") then
+        pos = ball.Position
+    else
+        local cfBall = ReplicatedStorage:FindFirstChild("CFBall")
+        if cfBall and cfBall:IsA("CFrameValue") then pos = cfBall.Value.Position end
+    end
+    if not pos then return false end
+    return (pos - root.Position).Magnitude <= radius
 end
 
 function AutoLineUps.Execute(dt)
@@ -5258,9 +5283,31 @@ function AutoLineUps.Execute(dt)
     if AutoLineUps.ReleasedPoint and not AutoLineUps.IsInsidePoint(AutoLineUps.ReleasedPoint) then
         AutoLineUps.ReleasedPoint = nil
     end
-    if not HasBall() then
-        if AutoLineUps.CurrentPoint then AutoLineUps.SafeRestore() end
-        return
+    local hasBall = HasBall()
+    local ballNear = false
+    if not hasBall then
+        if AutoLineUps.Config.nearBallStick then
+            local radius = AutoLineUps.Config.nearBallRadius or 30
+            -- Hysteresis prevents the center snap from immediately dropping the lock.
+            if AutoLineUps.CurrentPoint or AutoLineUps.NearBallBlocked then
+                radius = radius + (AutoLineUps.Config.centerSnapRadius or 4.5)
+            end
+            ballNear = AutoLineUps.IsLooseBallNear(radius)
+        end
+        if not ballNear then
+            AutoLineUps.NearBallBlocked = false
+            if AutoLineUps.CurrentPoint then AutoLineUps.SafeRestore() end
+            return
+        end
+        if AutoLineUps.NearBallBlocked then return end
+        if AutoLineUps.NearBallWaitStart and tick() - AutoLineUps.NearBallWaitStart >= (AutoLineUps.Config.nearBallWait or 2) then
+            AutoLineUps.NearBallBlocked = true
+            AutoLineUps.SafeRestore()
+            return
+        end
+    else
+        AutoLineUps.NearBallBlocked = false
+        AutoLineUps.NearBallWaitStart = nil
     end
 
     local pt, cfg = AutoLineUps.GetActivePoint()
@@ -5269,10 +5316,21 @@ function AutoLineUps.Execute(dt)
         return
     end
     if pt == AutoLineUps.ReleasedPoint then return end
+    -- Do not freeze early for a shot that is not currently available.
+    if not hasBall and (AutoLineUps.IsSkillOnCooldown(cfg.skillName)
+        or (cfg.followUpSkill and AutoLineUps.IsSkillOnCooldown(cfg.followUpSkill))) then
+        if AutoLineUps.CurrentPoint then AutoLineUps.SafeRestore() end
+        return
+    end
     if AutoLineUps.CurrentPoint ~= pt then
         AutoLineUps.SafeRestore()
         AutoLineUps.LastExecutionTime = 0
         if not AutoLineUps.AimCamera(pt, cfg) then return end
+    end
+
+    -- Near-ball mode can initiate the normal shot action before possession.
+    if not hasBall then
+        AutoLineUps.NearBallWaitStart = AutoLineUps.NearBallWaitStart or tick()
     end
 
     -- Center and freeze on entry, without auto-facing or a pre-shot aiming delay.
@@ -5332,6 +5390,8 @@ function AutoLineUps.Execute(dt)
             or generation ~= AutoLineUps.AimGeneration
     end
     local isReoFlowLineup = cfg.isReoFlow
+    local startedWithBall = hasBall
+    local actionConfirmed = false
     local workerDone = false
 
     task.spawn(function()
@@ -5365,8 +5425,10 @@ function AutoLineUps.Execute(dt)
         AutoLineUps.ApplyLineupAim()
         local isKill = (cfg.skillName == "skill4" and (AutoLineUps.CurrentStyle == "rin" or cfg.flow or AutoLineUps.CurrentReoSkill == "Kill."))
         -- PerformAction dispatches the first attempt synchronously.
-        AutoLineUps.PerformAction(cfg, isCancelled)
+        actionConfirmed = AutoLineUps.PerformAction(cfg, isCancelled) == true
         if isCancelled() then return end
+        -- A rejected early attempt should not consume the lineup or hold its pose.
+        if not startedWithBall and not actionConfirmed then return end
 
         local isFlowShot = cfg.flow or isKill or cfg.skillName == "skill4"
         if isFlowShot then
@@ -5432,8 +5494,13 @@ function AutoLineUps.Execute(dt)
         warn("[Auto Line Ups] " .. tostring(err))
         if generation == AutoLineUps.AimGeneration then AutoLineUps.SafeRestore() end
     elseif generation == AutoLineUps.AimGeneration then
-        -- Release after the shot attempt so the player can leave the marker.
-        AutoLineUps.ReleasedPoint = pt
+        -- If an early shot was not confirmed, allow a normal shot on possession.
+        -- Block repeat early attempts until the ball leaves range or possession changes.
+        if not startedWithBall and not actionConfirmed then
+            AutoLineUps.NearBallBlocked = true
+        else
+            AutoLineUps.ReleasedPoint = pt
+        end
         AutoLineUps.SafeRestore()
     end
 end
@@ -5444,6 +5511,7 @@ function AutoLineUps.Start()
     AutoLineUps.SafeRestore()
     AutoLineUps.Enabled = true
     AutoLineUps.ReleasedPoint = nil
+    AutoLineUps.NearBallBlocked = false
     AutoLineUps.UpdateFlowState()
     AutoLineUps.LastFlowState = AutoLineUps.FlowState.HasFlow
     AutoLineUps.CurrentTeam = AutoLineUps.GetTeam()
@@ -5551,6 +5619,27 @@ AutoLineUps.HoldKeybind = Library:CreateKeybind(AutoLineUpsSection, {
 })
 
 -- Frozen body, instant camera aiming; Shift toggles facing only.
+Library:CreateToggle(AutoLineUpsSection, {
+    Name = "Auto Fire & Stick Near Ball",
+    Default = false,
+    Callback = function(v)
+        AutoLineUps.Config.nearBallStick = v
+        AutoLineUps.NearBallBlocked = false
+        if not v and not HasBall() and AutoLineUps.CurrentPoint and not AutoLineUps.IsExecuting then
+            AutoLineUps.SafeRestore()
+        end
+    end
+})
+
+Library:CreateSlider(AutoLineUpsSection, {
+    Name = "Ball Detection Range",
+    Min = 1,
+    Max = 100,
+    Default = 30,
+    Step = 0.5,
+    Suffix = " studs",
+    Callback = function(v) AutoLineUps.Config.nearBallRadius = v end
+})
 
 Library:CreateToggle(AutoLineUpsSection, {
     Name = "Use Accuracy",
