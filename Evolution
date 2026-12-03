@@ -4826,6 +4826,7 @@ AutoLineUps = {
         nearBallRadius = 30,
         nearBallWait = 2,
         spinBeforeShot = true,
+        reverseBeforeShot = false,
         spinSpeed = 1.0,
         spinProfiles = {},
         useAccuracy = false,
@@ -5490,6 +5491,8 @@ end
 
 function AutoLineUps.ToggleBodyAim()
     if not AutoLineUps.Frozen or AutoLineUps.Spinning then return end
+    if AutoLineUps.IsExecuting and (not AutoLineUps.Config.spinBeforeShot
+        or (AutoLineUps.WindupSpin and AutoLineUps.WindupSpin.reverse)) then return end
     -- Toggling alignment off retains the last facing and keeps movement frozen.
     AutoLineUps.BodyLocked = not AutoLineUps.BodyLocked
     AutoLineUps.ApplyLineupAim()
@@ -5507,7 +5510,7 @@ AutoLineUps.WindupTimes = {
     shidou = 0.60,
 }
 
-AutoLineUps.SpinReleaseLead = 3 / 60
+AutoLineUps.SpinReleaseLead = 1 / 240
 AutoLineUps.SpinStyleAliases = {
     rin_flow = "rin", yukimiya_flow = "yukimiya",
     barou_curve = "barou", masterykaiser = "kaiser",
@@ -5572,7 +5575,8 @@ end
 -- Called at the first actual skill dispatch, never waits before sending it.
 -- Start facing the saved aim so immediate direction sampling remains possible.
 function AutoLineUps.BeginWindupSpin(cfg, startedWithBall)
-    if not AutoLineUps.Config.spinBeforeShot then return end
+    local reverse = AutoLineUps.Config.reverseBeforeShot == true
+    if not reverse and not AutoLineUps.Config.spinBeforeShot then return end
     local pose = AutoLineUps.BodyPose
     local cam = Workspace.CurrentCamera
     if not pose or not cam or not AutoLineUps.Frozen then return end
@@ -5589,6 +5593,7 @@ function AutoLineUps.BeginWindupSpin(cfg, startedWithBall)
         position = position,
         yaw = math.atan2(-flat.X, -flat.Z),
         finalPose = finalPose,
+        reverse = reverse,
         duration = math.max(0.04, windup - lead),
         windup = windup,
         speed = speed,
@@ -5622,10 +5627,15 @@ function AutoLineUps.UpdateWindupSpin()
     end
     if spin.finished then return end
     local alpha = math.clamp((os.clock() - spin.start) / spin.duration, 0, 1)
-    if spin.released or not AutoLineUps.Config.spinBeforeShot or alpha >= 1 then
+    local active = (spin.reverse and AutoLineUps.Config.reverseBeforeShot)
+        or (not spin.reverse and AutoLineUps.Config.spinBeforeShot)
+    if spin.released or not active or alpha >= 1 then
         AutoLineUps.BodyPose = spin.finalPose
         AutoLineUps.Spinning = false
         spin.finished = true
+    elseif spin.reverse then
+        -- Hold the opposite horizontal facing without moving the lineup position.
+        AutoLineUps.BodyPose = spin.finalPose * CFrame.Angles(0, math.pi, 0)
     else
         local angle = AutoLineUps.GetSpinAngle(alpha, spin.speed) + AutoLineUps.GetSpinJitter(alpha, spin)
         AutoLineUps.BodyPose = CFrame.new(spin.position) * CFrame.Angles(0, spin.yaw + angle, 0)
@@ -5639,7 +5649,9 @@ function AutoLineUps.WaitForWindupSpin(isCancelled)
     if not spin or not spin.start then return end
     while not isCancelled() and AutoLineUps.WindupSpin == spin do
         AutoLineUps.ApplyLineupAim()
-        if spin.released or not AutoLineUps.Config.spinBeforeShot
+        local active = (spin.reverse and AutoLineUps.Config.reverseBeforeShot)
+            or (not spin.reverse and AutoLineUps.Config.spinBeforeShot)
+        if spin.released or not active
             or os.clock() - spin.start >= spin.windup + 0.05 then break end
         RunService.Heartbeat:Wait()
     end
@@ -6065,8 +6077,24 @@ function AutoLineUps.Execute(dt)
         if isCancelled() then return end
         AutoLineUps.ApplyLineupAim()
         local isKill = (cfg.skillName == "skill4" and (AutoLineUps.CurrentStyle == "rin" or cfg.flow or AutoLineUps.CurrentReoSkill == "Kill."))
+        -- Lock yaw before a non-spinning shot, without changing its position.
+        local nonSpin = not AutoLineUps.Config.spinBeforeShot and not AutoLineUps.Config.reverseBeforeShot
+        local nonSpinStarted
+        if nonSpin and AutoLineUps.Frozen and AutoLineUps.BodyPose then
+            local before = AutoLineUps.BodyPose.LookVector
+            AutoLineUps.BodyLocked = true
+            AutoLineUps.ApplyLineupAim()
+            local after = AutoLineUps.BodyPose and AutoLineUps.BodyPose.LookVector
+            if after and before:Dot(after) < math.cos(math.rad(2)) then
+                BN_SendClientCFrame()
+                task.wait(2 / 60)
+                if isCancelled() then return end
+                AutoLineUps.ApplyLineupAim()
+            end
+        end
         -- PerformAction dispatches the first attempt synchronously.
         actionConfirmed = AutoLineUps.PerformAction(cfg, isCancelled, function()
+            nonSpinStarted = os.clock()
             AutoLineUps.BeginWindupSpin(cfg, startedWithBall)
         end) == true
         if isCancelled() then return end
@@ -6124,7 +6152,19 @@ function AutoLineUps.Execute(dt)
             end
         end
 
-        AutoLineUps.WaitForWindupSpin(isCancelled)
+        if nonSpin and nonSpinStarted then
+            -- Use the existing wind-up estimate; release early on loss of possession.
+            local hadBall = startedWithBall
+            local deadline = nonSpinStarted + AutoLineUps.GetWindupTime(cfg) + 0.05
+            while not isCancelled() and os.clock() < deadline do
+                local ownsBall = HasBall()
+                if ownsBall then hadBall = true elseif hadBall then break end
+                AutoLineUps.ApplyLineupAim()
+                RunService.Heartbeat:Wait()
+            end
+        else
+            AutoLineUps.WaitForWindupSpin(isCancelled)
+        end
 
         if not isCancelled() and isReoFlowLineup then
             AutoLineUps.ReoFlowUsedThisCycle = true
@@ -6329,6 +6369,13 @@ Library:CreateToggle(AutoLineUpsSection, {
     Name = "Spin During Shot",
     Default = true,
     Callback = function(v) AutoLineUps.Config.spinBeforeShot = v end
+})
+
+-- Reverse snap takes precedence over the normal spin when both are enabled.
+Library:CreateToggle(AutoLineUpsSection, {
+    Name = "Reverse Snap During Shot",
+    Default = false,
+    Callback = function(v) AutoLineUps.Config.reverseBeforeShot = v end
 })
 
 Library:CreateSlider(AutoLineUpsSection, {
