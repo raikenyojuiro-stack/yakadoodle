@@ -24,15 +24,163 @@ if not requireSupported then
     return
 end
 
-if _G.AzlScriptLoaded then
-    warn("[Azl] Script was already executed!")
-    return
-end
-_G.AzlScriptLoaded                 = true
+-- Reload lifecycle: resources owned by this execution only.
+local AzlLife = (function()
+    local previous = _G.AzlLifecycle
+    if previous and type(previous.Unload) == "function" then
+        local ok, err = pcall(previous.Unload)
+        if not ok or err == false then
+            warn("[Azl] Previous instance could not unload; rejoin before running again.")
+            return nil
+        end
+    elseif _G.AzlScriptLoaded then
+        warn("[Azl] Legacy instance has no cleanup handler. Rejoin once to install reload support.")
+        return nil
+    end
+    local life = { Active = true, Stops = {}, Connections = {}, Threads = {}, Objects = {}, Drawings = {}, Tracks = {}, Keys = {}, Hooks = {}, Boot = coroutine.running() }
+    local function prune(set, isDead)
+        for item in pairs(set) do
+            local ok, dead = pcall(isDead, item)
+            if ok and dead then set[item] = nil end
+        end
+    end
+    function life.RegisterStop(fn) table.insert(life.Stops, fn) end
+    function life.Run(fn, ...)
+        if not life.Active then return end
+        local thread = coroutine.running()
+        life.Threads[thread] = true
+        local result = table.pack(pcall(fn, ...))
+        life.Threads[thread] = nil
+        if not result[1] then error(result[2], 0) end
+        return table.unpack(result, 2, result.n)
+    end
+    function life.Connect(signal, fn)
+        local c = signal:Connect(function(...) return life.Run(fn, ...) end)
+        if life.Active then
+            life.ConnectionAdds = (life.ConnectionAdds or 0) + 1
+            if life.ConnectionAdds % 128 == 0 then
+                prune(life.Connections, function(x) return not x.Connected end)
+            end
+            life.Connections[c] = true
+        else c:Disconnect() end
+        return c
+    end
+    local function schedule(mode, seconds, fn, ...)
+        if not life.Active then return nil end
+        local args = table.pack(...)
+        local thread = coroutine.create(function() life.Run(fn, table.unpack(args, 1, args.n)) end)
+        life.Threads[thread] = true
+        if mode == "delay" then task.delay(seconds, thread)
+        elseif mode == "defer" then task.defer(thread)
+        else task.spawn(thread) end
+        return thread
+    end
+    function life.Spawn(fn, ...) return schedule("spawn", nil, fn, ...) end
+    function life.Delay(seconds, fn, ...) return schedule("delay", seconds, fn, ...) end
+    function life.Defer(fn, ...) return schedule("defer", nil, fn, ...) end
+    function life.Cancel(thread)
+        if thread then
+            life.Threads[thread] = nil
+            if coroutine.status(thread) ~= "dead" then task.cancel(thread) end
+        end
+    end
+    function life.New(...)
+        local obj = Instance.new(...)
+        life.Objects[obj] = true
+        obj.Destroying:Connect(function() life.Objects[obj] = nil end)
+        return obj
+    end
+    function life.Draw(...)
+        local obj = Drawing.new(...)
+        life.Drawings[obj] = true
+        return obj
+    end
+    function life.RemoveDrawing(obj)
+        obj:Remove()
+        life.Drawings[obj] = nil
+    end
+    function life.LoadAnimation(owner, anim)
+        local track = owner:LoadAnimation(anim)
+        life.Tracks[track] = true
+        return track
+    end
+    function life.Key(vim, down, key, ...)
+        vim:SendKeyEvent(down, key, ...)
+        if down then life.Keys[key] = vim else life.Keys[key] = nil end
+    end
+    function life.Unload()
+        if life.Unloading then return false end
+        if not life.Active then return true end
+        life.Unloading = true
+        life.Active = false
+        if life.Library and life.Library.ConfigSystem then
+            life.Library.ConfigSystem.AutoSave = false
+        end
+        for connection in pairs(life.Connections) do pcall(function() connection:Disconnect() end) end
+        local current = coroutine.running()
+        if life.Boot and life.Boot ~= current then pcall(task.cancel, life.Boot) end
+        for thread in pairs(life.Threads) do
+            if thread ~= current then pcall(task.cancel, thread) end
+        end
+        for key, vim in pairs(life.Keys) do
+            pcall(function() vim:SendKeyEvent(false, key, false, game) end)
+        end
+        local failures = 0
+        for i = #life.Stops, 1, -1 do
+            local ok, err = pcall(life.Stops[i])
+            if not ok then failures += 1; warn("[Azl] Cleanup: " .. tostring(err)) end
+        end
+        pcall(function() game:GetService("RunService"):UnbindFromRenderStep("AzlLineupCamera") end)
+        pcall(function() game:GetService("ContextActionService"):UnbindAction("AzlLineupBodyShift") end)
+        for _, hook in ipairs(life.Hooks) do pcall(hook) end
+        for track in pairs(life.Tracks) do pcall(function() track:Stop(0); track:Destroy() end) end
+        for drawing in pairs(life.Drawings) do pcall(function() drawing:Remove() end) end
+        for object in pairs(life.Objects) do pcall(function() object:Destroy() end) end
+        for _, set in ipairs({life.Stops, life.Connections, life.Threads, life.Objects, life.Drawings, life.Tracks, life.Keys, life.Hooks}) do table.clear(set) end
+        life.Library, life.Boot = nil, nil
+        if _G.AzlLifecycle == life then
+            _G.AzlLifecycle = nil
+            _G.AzlScriptLoaded = nil
+            _G.__UIKeybind = nil
+            shared.CancelAutoLineUps = true
+        end
+        life.Unloading = false
+        if failures > 0 then warn("[Azl] Some feature-specific cleanup failed; rejoin if controls are not restored.") end
+        return true
+    end
+    -- The upstream UI has no unload API. Route its own allocations and signal
+    -- listeners through this same lifecycle before executing it.
+    function life.LoadUI(source)
+        source = source:gsub('([%a_][%w_%.]*:[%a_][%w_]*%b())%s*:Connect%s*%(', 'AzlUI.Connect(%1, ')
+        source = source:gsub('([%a_][%w_%.]*)%s*:Connect%s*%(', 'AzlUI.Connect(%1, ')
+        if source:find(':Connect%s*%(') then error('Unsupported UI connection syntax; refusing untracked UI load') end
+        local prefix = [[return function(AzlUI)
+local task = setmetatable({spawn = AzlUI.Spawn, delay = AzlUI.Delay, defer = AzlUI.Defer, cancel = AzlUI.Cancel}, {__index = task})
+local spawn, delay = AzlUI.Defer, AzlUI.Delay
+local Instance = setmetatable({new = AzlUI.New}, {__index = Instance})
+]]
+        local chunk, err = loadstring(prefix .. source .. "\nend")
+        if not chunk then error(err) end
+        return chunk()(life)
+    end
+    _G.AzlLifecycle = life
+    _G.AzlScriptLoaded = true
+    return life
+end)()
+if not AzlLife then return end
 
-local Library                      = loadstring(game:HttpGet(
-    "https://raw.githubusercontent.com/Serl1cia/EvolutionHub/refs/heads/main/ui.lua",
-    true))()
+local Library
+ do
+    local ok, result = pcall(function()
+        return AzlLife.LoadUI(game:HttpGet("https://raw.githubusercontent.com/Serl1cia/EvolutionHub/refs/heads/main/ui.lua", true))
+    end)
+    if not ok then
+        AzlLife.Unload()
+        error(result, 0)
+    end
+    Library = result
+    AzlLife.Library = Library
+end
 Library.ConfigSystem.CurrentConfig = "azl"
 Library.ConfigSystem.AutoSave      = false
 
@@ -71,13 +219,13 @@ local ExecutorCaps = {
 local function CreateMobileButton(name, position, onPress, onRelease, mode)
     if not IS_MOBILE then return nil end
 
-    local gui = Instance.new("ScreenGui")
+    local gui = AzlLife.New("ScreenGui")
     gui.Name = "MobileButton_" .. name
     gui.ResetOnSpawn = false
     gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
     gui.Parent = Player:WaitForChild("PlayerGui")
 
-    local btn = Instance.new("Frame")
+    local btn = AzlLife.New("Frame")
     btn.Size = UDim2.new(0, 60, 0, 60)
     btn.Position = position or UDim2.new(0.85, 0, 0.7, 0)
     btn.AnchorPoint = Vector2.new(0.5, 0.5)
@@ -87,17 +235,17 @@ local function CreateMobileButton(name, position, onPress, onRelease, mode)
     btn.Active = false
     btn.Parent = gui
 
-    local corner = Instance.new("UICorner")
+    local corner = AzlLife.New("UICorner")
     corner.CornerRadius = UDim.new(0, 12)
     corner.Parent = btn
 
-    local stroke = Instance.new("UIStroke")
+    local stroke = AzlLife.New("UIStroke")
     stroke.Color = Color3.fromRGB(255, 255, 255)
     stroke.Thickness = 2
     stroke.Transparency = 0.5
     stroke.Parent = btn
 
-    local label = Instance.new("TextLabel")
+    local label = AzlLife.New("TextLabel")
     label.Size = UDim2.fromScale(1, 1)
     label.BackgroundTransparency = 1
     label.Text = name
@@ -121,7 +269,7 @@ local function CreateMobileButton(name, position, onPress, onRelease, mode)
         return hum and hum.MoveDirection.Magnitude > 0.1
     end
 
-    UserInputService.TouchStarted:Connect(function(touch, gp)
+    AzlLife.Connect(UserInputService.TouchStarted, function(touch, gp)
         if gp then return end
         local pos, btnPos, btnSize = touch.Position, btn.AbsolutePosition, btn.AbsoluteSize
         if pos.X >= btnPos.X and pos.X <= btnPos.X + btnSize.X and pos.Y >= btnPos.Y and pos.Y <= btnPos.Y + btnSize.Y then
@@ -134,7 +282,7 @@ local function CreateMobileButton(name, position, onPress, onRelease, mode)
         end
     end)
 
-    UserInputService.TouchMoved:Connect(function(touch)
+    AzlLife.Connect(UserInputService.TouchMoved, function(touch)
         if touch ~= trackedTouch then return end
         local pos = touch.Position
         local delta = Vector2.new(pos.X - dragStart.X, pos.Y - dragStart.Y)
@@ -145,7 +293,7 @@ local function CreateMobileButton(name, position, onPress, onRelease, mode)
         end
     end)
 
-    UserInputService.TouchEnded:Connect(function(touch)
+    AzlLife.Connect(UserInputService.TouchEnded, function(touch)
         if touch ~= trackedTouch then return end
         trackedTouch = nil
         if not wasDragged then
@@ -218,7 +366,7 @@ local CrosshairColorSection = Library:CreateSection(CrosshairCat, "Colors", "rig
 local UISettings = { Watermark = not IS_MOBILE, Notifications = true }
 
 local function SafeNotify(message, duration, sound)
-    if not UISettings.Notifications then return end
+    if not AzlLife.Active or not UISettings.Notifications then return end
     Library:CreateNotification({
         Message = message,
         Duration = duration or 2,
@@ -786,6 +934,7 @@ end
 local AutoCounter = {
     Enabled = false,
     Mode = "New",
+    ActionMode = "counter",
     Connection = nil,
     PreferDribble = false,
     UseDash = false,
@@ -1045,7 +1194,7 @@ function AutoCounter.TryCounter()
                             AutoCounter.ActiveTargets[key] = nil
 
                             if AutoCounter.UseDelay and AutoCounter.DelayAmount > 0 then
-                                task.delay(AutoCounter.DelayAmount, function() AutoCounter.PerformCounter() end)
+                                AzlLife.Delay(AutoCounter.DelayAmount, function() AutoCounter.PerformCounter() end)
                             else
                                 AutoCounter.PerformCounter()
                             end
@@ -1123,7 +1272,7 @@ function AutoCounter.TryCounter()
                         AutoCounter.ActiveTargets[key] = nil
 
                         if AutoCounter.UseDelay and AutoCounter.DelayAmount > 0 then
-                            task.delay(AutoCounter.DelayAmount, function() AutoCounter.PerformCounter() end)
+                            AzlLife.Delay(AutoCounter.DelayAmount, function() AutoCounter.PerformCounter() end)
                         else
                             AutoCounter.PerformCounter()
                         end
@@ -1144,19 +1293,19 @@ function AutoCounter.HookSound(sound)
         AutoCounter.AttemptForSound(sound)
     end
 
-    local played = sound.Played:Connect(onSoundTrigger)
-    local prop = sound:GetPropertyChangedSignal("IsPlaying"):Connect(function()
+    local played = AzlLife.Connect(sound.Played, onSoundTrigger)
+    local prop = AzlLife.Connect(sound:GetPropertyChangedSignal("IsPlaying"), function()
         if sound.IsPlaying then
             onSoundTrigger()
         end
     end)
-    local idProp = sound:GetPropertyChangedSignal("SoundId"):Connect(function()
+    local idProp = AzlLife.Connect(sound:GetPropertyChangedSignal("SoundId"), function()
         if sound.IsPlaying or sound.TimePosition > 0 then
             onSoundTrigger()
         end
     end)
     local destroy
-    destroy = sound.Destroying:Connect(function()
+    destroy = AzlLife.Connect(sound.Destroying, function()
         pcall(function() played:Disconnect() end)
         pcall(function() prop:Disconnect() end)
         pcall(function() idProp:Disconnect() end)
@@ -1177,12 +1326,12 @@ function AutoCounter.HookHRPSounds(hrp)
     for _, s in ipairs(hrp:GetChildren()) do
         if s:IsA("Sound") then AutoCounter.HookSound(s) end
     end
-    hrp.ChildAdded:Connect(function(child)
+    AzlLife.Connect(hrp.ChildAdded, function(child)
         if AutoCounter.Enabled and child:IsA("Sound") then
             AutoCounter.HookSound(child)
         end
     end)
-    hrp.Destroying:Connect(function()
+    AzlLife.Connect(hrp.Destroying, function()
         AutoCounter.HookedHRPs[hrp] = nil
     end)
 end
@@ -1214,7 +1363,7 @@ function AutoCounter.HookCharacter(char)
         for _, s in ipairs(hrp:GetChildren()) do
             if s:IsA("Sound") then AutoCounter.HookSound(s) end
         end
-        addConn(hrp.ChildAdded:Connect(function(child)
+        addConn(AzlLife.Connect(hrp.ChildAdded, function(child)
             if AutoCounter.Enabled and child:IsA("Sound") then
                 AutoCounter.HookSound(child)
             end
@@ -1225,7 +1374,7 @@ function AutoCounter.HookCharacter(char)
         if not hum then return end
         local animator = hum:FindFirstChildOfClass("Animator") or hum:WaitForChild("Animator", 1)
         if animator then
-            addConn(animator.AnimationPlayed:Connect(function(track)
+            addConn(AzlLife.Connect(animator.AnimationPlayed, function(track)
                 if not AutoCounter.Enabled then return end
                 local anim = track.Animation
                 if anim then
@@ -1265,7 +1414,7 @@ function AutoCounter.HookCharacter(char)
         end
     end
 
-    addConn(char.DescendantAdded:Connect(function(child)
+    addConn(AzlLife.Connect(char.DescendantAdded, function(child)
         if not AutoCounter.Enabled then return end
         if child:IsA("Sound") then
             AutoCounter.HookSound(child)
@@ -1276,7 +1425,7 @@ function AutoCounter.HookCharacter(char)
         end
     end))
 
-    addConn(char.AncestryChanged:Connect(function(_, parent)
+    addConn(AzlLife.Connect(char.AncestryChanged, function(_, parent)
         if not parent then
             AutoCounter.UnhookCharacter(char)
         end
@@ -1297,33 +1446,33 @@ end
 
 local function AC_StartRange()
     if AutoCounter.RangeFolder then return end
-    local folder = Instance.new("Folder")
+    local folder = AzlLife.New("Folder")
     folder.Name, folder.Parent = "AutoCounter_Range", Workspace
 
-    local base = Instance.new("Part")
+    local base = AzlLife.New("Part")
     base.Anchored, base.CanCollide, base.CanQuery, base.Transparency = true, false, false, 1
     base.Size = Vector3.new(AutoCounter.ActivationDistance * 2, 0.05, AutoCounter.ActivationDistance * 2)
     base.Parent = folder
 
-    local gui = Instance.new("SurfaceGui")
+    local gui = AzlLife.New("SurfaceGui")
     gui.Face, gui.LightInfluence, gui.AlwaysOnTop = Enum.NormalId.Top, 0, true
     gui.PixelsPerStud, gui.SizingMode, gui.CanvasSize = 100, Enum.SurfaceGuiSizingMode.FixedSize, Vector2.new(200, 200)
     gui.Parent = base
 
-    local circle = Instance.new("Frame")
+    local circle = AzlLife.New("Frame")
     circle.AnchorPoint, circle.Position, circle.Size = Vector2.new(0.5, 0.5), UDim2.fromScale(0.5, 0.5),
         UDim2.fromScale(0.92, 0.92)
     circle.BackgroundColor3, circle.BackgroundTransparency, circle.BorderSizePixel = Color3.fromRGB(149, 138, 204), 0.82,
         0
     circle.Parent = gui
-    Instance.new("UICorner", circle).CornerRadius = UDim.new(1, 0)
+    AzlLife.New("UICorner", circle).CornerRadius = UDim.new(1, 0)
 
-    local stroke = Instance.new("UIStroke")
+    local stroke = AzlLife.New("UIStroke")
     stroke.Color, stroke.Thickness, stroke.Transparency = Color3.fromRGB(170, 160, 225), 3, 0
     stroke.Parent = circle
 
     AutoCounter.RangeFolder, AutoCounter.RangeBase = folder, base
-    AutoCounter.RangeConnection = RunService.RenderStepped:Connect(function()
+    AutoCounter.RangeConnection = AzlLife.Connect(RunService.RenderStepped, function()
         local hrp = Player.Character and Player.Character:FindFirstChild("HumanoidRootPart")
         if not hrp or not AutoCounter.ShowRange then return end
         local team = GetTeam(Player.Name)
@@ -1369,7 +1518,7 @@ function AutoCounter.Start()
     if AutoCounter.ShowRange then AC_StartRange() end
 
     if AutoCounter.Connection then AutoCounter.Connection:Disconnect() end
-    AutoCounter.Connection = RunService.Heartbeat:Connect(AutoCounter.TryCounter)
+    AutoCounter.Connection = AzlLife.Connect(RunService.Heartbeat, AutoCounter.TryCounter)
 
     local chars = Workspace:FindFirstChild("characters")
     if chars then
@@ -1377,14 +1526,14 @@ function AutoCounter.Start()
             AutoCounter.HookCharacter(c)
         end
         if AutoCounter.CharsAddedConnection then AutoCounter.CharsAddedConnection:Disconnect() end
-        AutoCounter.CharsAddedConnection = chars.ChildAdded:Connect(function(c)
+        AutoCounter.CharsAddedConnection = AzlLife.Connect(chars.ChildAdded, function(c)
             if AutoCounter.Enabled then
                 AutoCounter.HookCharacter(c)
             end
         end)
     end
 
-    task.spawn(function()
+    AzlLife.Spawn(function()
         while AutoCounter.Enabled do
             task.wait(3)
             if not AutoCounter.Enabled then break end
@@ -1399,6 +1548,7 @@ function AutoCounter.Start()
     SafeNotify("Auto Counter Enabled", 2, "Enable")
 end
 
+AzlLife.RegisterStop(function() if AutoCounter.Enabled or AutoCounter.enabled then AutoCounter.Stop() end end)
 function AutoCounter.Stop()
     AutoCounter.Enabled = false
 
@@ -1502,6 +1652,8 @@ local SkillSwap = {
     bachira = { skills = { "skill2", "skill1", "skill4" }, current = 1, preferred = 1 },
     rin = { skills = { "skill2", "skill5" }, current = 1, preferred = 1 },
     sae = { skills = { "skill2", "skill5" }, current = 1, preferred = 1 },
+    kaiser = { skills = { "skill4", "skill1", "skill2" }, current = 1, preferred = 1 },
+    masterykaiser = { skills = { "skill4", "skill1", "skill2" }, current = 1, preferred = 1 },
     yukimiya = { skills = { "skill4", "skill2" }, current = 1, preferred = 1 },
     karasu = { skills = { "skill1", "Tspecialer" }, current = 1, preferred = 1 },
     reo = { skills = { "skill2", "skill1" }, current = 1, preferred = 1 },
@@ -1510,28 +1662,9 @@ local SkillSwap = {
 local GlobalFlowTracker = {
     Was100 = false,
     IsActive = false,
+    LastValue = nil,
+    Character = nil,
 }
-
-task.spawn(function()
-    while true do
-        task.wait(0.1)
-        local chars = Workspace:FindFirstChild("characters")
-        local my = chars and chars:FindFirstChild(Player.Name)
-        local st = my and my:FindFirstChild("state")
-        local flow = st and st:FindFirstChild("flow")
-        local flowVal = flow and tonumber(flow.Value) or 0
-
-        if flowVal >= 100 then
-            GlobalFlowTracker.Was100 = true
-            GlobalFlowTracker.IsActive = false
-        elseif GlobalFlowTracker.Was100 and flowVal < 100 and flowVal > 0 then
-            GlobalFlowTracker.IsActive = true
-        elseif flowVal <= 0 then
-            GlobalFlowTracker.Was100 = false
-            GlobalFlowTracker.IsActive = false
-        end
-    end
-end)
 
 local function GetFlow()
     local char = Player.Character
@@ -1559,11 +1692,55 @@ local function GetFlow()
     return 0
 end
 
+function GlobalFlowTracker.Update()
+    local chars = Workspace:FindFirstChild("characters")
+    local char = (chars and chars:FindFirstChild(Player.Name)) or Player.Character
+    local flowVal = GetFlow()
+    local tracker = GlobalFlowTracker
+    if tracker.Character ~= char then
+        tracker.Character = char
+        tracker.Was100, tracker.IsActive, tracker.LastValue = false, false, nil
+    end
+    if not char or flowVal <= 0 then
+        tracker.Was100, tracker.IsActive = false, false
+    elseif flowVal >= 100 then
+        tracker.Was100, tracker.IsActive = true, false
+    else
+        local folder = ReplicatedStorage:FindFirstChild("workspace")
+        local lastAwaken = folder and folder:FindFirstChild("lastAwaken")
+        local val = lastAwaken and lastAwaken.Value
+        local isLastAwk = val == Player or val == char or val == Player.Name
+            or (typeof(val) == "Instance" and val.Name == Player.Name)
+        local draining = tracker.LastValue ~= nil and flowVal < tracker.LastValue
+        local charging = tracker.LastValue ~= nil and flowVal > tracker.LastValue
+        if draining or tracker.Was100 or (isLastAwk and tracker.LastValue == nil) then
+            tracker.IsActive = true
+            tracker.Was100 = false
+        elseif charging then
+            tracker.IsActive = false
+        end
+    end
+    tracker.LastValue = flowVal
+    return tracker.IsActive
+end
+
+AzlLife.Spawn(function()
+    while true do
+        pcall(GlobalFlowTracker.Update)
+        task.wait(0.1)
+    end
+end)
+
 local function IsInFlow()
+    local ok, active = pcall(GlobalFlowTracker.Update)
+    if ok then return active end
     return GlobalFlowTracker.IsActive
 end
 
 local function CanUseSwapSkill(style, skill)
+    if (style == "kaiser" or style == "masterykaiser") and (skill == "skill1" or skill == "skill2") then
+        return IsInFlow()
+    end
     if style == "rin" and skill == "skill5" then return IsInFlow() end
     if style == "sae" and skill == "skill5" then
         local isLastAwk = false
@@ -1613,7 +1790,7 @@ local function GetCurrentCounterSkill()
     return skill
 end
 
-task.spawn(function()
+AzlLife.Spawn(function()
     while true do
         task.wait(0.2)
         local style = Player:GetAttribute("style")
@@ -1642,6 +1819,28 @@ local function DoSkillSwap()
     local style = Player:GetAttribute("style")
     local swap = SkillSwap[style]
     if not swap then
+        return
+    end
+
+    -- Kaiser uses the shared Skill Swap bind. Select a preferred skill even
+    -- while it is cooling down; the existing counter selector handles fallback.
+    if style == "kaiser" or style == "masterykaiser" then
+        if not IsInFlow() then
+            swap.current, swap.preferred = 1, 1
+            AutoCounter.StyleSkills[style] = swap.skills[1]
+            SafeNotify("Skill Swap: " .. style .. " > skill4 (Flow not detected: " .. tostring(GetFlow()) .. "%)", 3)
+            return
+        end
+        local index = (swap.preferred % #swap.skills) + 1
+        swap.current, swap.preferred = index, index
+        local selected = swap.skills[index]
+        AutoCounter.StyleSkills[style] = selected
+        local btn = FindSkillButton(selected)
+        local base = btn and btn:FindFirstChild("Base")
+        local name = base and base:FindFirstChild("ToolName")
+        local label = name and name:IsA("TextLabel") and name.Text or selected
+        local status = not btn and " (hotbar skill not found)" or (IsSkillOnCooldown(selected) and " (cooldown)" or "")
+        SafeNotify("Skill Swap: " .. style .. " > " .. selected .. " / " .. label .. status, 3)
         return
     end
 
@@ -1687,7 +1886,7 @@ Library:CreateKeybind(AutoCounterSection, {
     end
 })
 
-AutoCounter.Mode = "counter"
+AutoCounter.ActionMode = "counter"
 
 Library:CreateKeybind(AutoCounterSection, {
     Name = "Mode Swap",
@@ -1696,11 +1895,11 @@ Library:CreateKeybind(AutoCounterSection, {
     ManualWatermark = true,
     Callback = function(active)
         if not active then return end
-        if AutoCounter.Mode == "counter" then
-            AutoCounter.Mode = "dribble"
+        if AutoCounter.ActionMode == "counter" then
+            AutoCounter.ActionMode = "dribble"
             SafeNotify("Mode: Auto Dribble", 2)
         else
-            AutoCounter.Mode = "counter"
+            AutoCounter.ActionMode = "counter"
             SafeNotify("Mode: Auto Counter", 2)
         end
     end
@@ -1765,12 +1964,12 @@ function AutoCounter.PerformCounter()
         return
     end
 
-    if AutoCounter.Mode == "dribble" then
+    if AutoCounter.ActionMode == "dribble" then
         FireDribble(AutoCounter.UseDash)
         return
     end
 
-    if AutoCounter.Mode == "counter" and AutoCounter.PreferDribble then
+    if AutoCounter.ActionMode == "counter" and AutoCounter.PreferDribble then
         if not IsDribbleOnCooldown() then
             FireDribble(false)
             return
@@ -2173,7 +2372,7 @@ do
                 local roleA = ownerRole:FindFirstChild("A") and ownerRole.A:FindFirstChild(currentRole)
                 local roleB = ownerRole:FindFirstChild("B") and ownerRole.B:FindFirstChild(currentRole)
                 if roleA and roleA:IsA("ValueObject") then
-                    AutoPosition.RoleConnA = roleA.Changed:Connect(function()
+                    AutoPosition.RoleConnA = AzlLife.Connect(roleA.Changed, function()
                         if AutoPosition.Enabled then
                             task.wait(0.05)
                             AP_AttemptSelect()
@@ -2181,7 +2380,7 @@ do
                     end)
                 end
                 if roleB and roleB:IsA("ValueObject") then
-                    AutoPosition.RoleConnB = roleB.Changed:Connect(function()
+                    AutoPosition.RoleConnB = AzlLife.Connect(roleB.Changed, function()
                         if AutoPosition.Enabled then
                             task.wait(0.05)
                             AP_AttemptSelect()
@@ -2197,7 +2396,7 @@ do
         AutoPosition.Enabled = true
 
         if AutoPosition.Connection then AutoPosition.Connection:Disconnect() end
-        AutoPosition.Connection = Player.CharacterAdded:Connect(function()
+        AutoPosition.Connection = AzlLife.Connect(Player.CharacterAdded, function()
             task.wait(0.3)
             if AutoPosition.Enabled then
                 AP_AttemptSelect()
@@ -2207,7 +2406,7 @@ do
         if AutoPosition.GuiConnection then AutoPosition.GuiConnection:Disconnect() end
         local pGui = Player:FindFirstChild("PlayerGui")
         if pGui then
-            AutoPosition.GuiConnection = pGui.ChildAdded:Connect(function(child)
+            AutoPosition.GuiConnection = AzlLife.Connect(pGui.ChildAdded, function(child)
                 if child.Name == "Select" and AutoPosition.Enabled then
                     task.wait(0.05)
                     AP_AttemptSelect()
@@ -2217,8 +2416,8 @@ do
 
         AP_HookOwnerRole()
 
-        if AutoPosition.LoopThread then task.cancel(AutoPosition.LoopThread) end
-        AutoPosition.LoopThread = task.spawn(function()
+        if AutoPosition.LoopThread then AzlLife.Cancel(AutoPosition.LoopThread) end
+        AutoPosition.LoopThread = AzlLife.Spawn(function()
             while AutoPosition.Enabled do
                 AP_AttemptSelect()
                 task.wait(0.4)
@@ -2230,6 +2429,7 @@ do
             2, "Enable")
     end
 
+    AzlLife.RegisterStop(function() if AutoPosition.Enabled or AutoPosition.enabled then AutoPosition.Stop() end end)
     function AutoPosition.Stop()
         AutoPosition.Enabled = false
         if AutoPosition.Connection then
@@ -2249,7 +2449,7 @@ do
             AutoPosition.RoleConnB = nil
         end
         if AutoPosition.LoopThread then
-            task.cancel(AutoPosition.LoopThread)
+            AzlLife.Cancel(AutoPosition.LoopThread)
             AutoPosition.LoopThread = nil
         end
         SafeNotify("Auto Choose Disabled", 2, "Disable")
@@ -2398,6 +2598,7 @@ function AntiCounter.SetupTackleBlock()
 
     local oldNamecall
     local function onNamecall(self, ...)
+        if not AzlLife.Active then return oldNamecall(self, ...) end
         local method = getnamecallmethod()
         if method == "FireServer" and AntiCounter.TackleBlocked then
             if tick() >= AntiCounter.BlockUntil then
@@ -2410,7 +2611,14 @@ function AntiCounter.SetupTackleBlock()
         end
         return oldNamecall(self, ...)
     end
-    oldNamecall = hookmetamethod(game, "__namecall", newcclosure and newcclosure(onNamecall) or onNamecall)
+    local installed = newcclosure and newcclosure(onNamecall) or onNamecall
+    oldNamecall = hookmetamethod(game, "__namecall", installed)
+    table.insert(AzlLife.Hooks, function()
+        -- Do not overwrite a hook installed by another script after ours.
+        if getrawmetatable and getrawmetatable(game).__namecall == installed then
+            hookmetamethod(game, "__namecall", oldNamecall)
+        end
+    end)
     AntiCounter.NamecallHook = oldNamecall
 end
 
@@ -2450,7 +2658,7 @@ function AntiCounter.OnEnemyCounterSound(sound)
         AntiCounter.BlockDuration
     AntiCounter.BlockUntil = math.max(AntiCounter.BlockUntil, now + bDuration)
     AntiCounter.TackleBlocked = true
-    task.spawn(function()
+    AzlLife.Spawn(function()
         task.wait(bDuration + 0.05)
         if tick() >= AntiCounter.BlockUntil then AntiCounter.TackleBlocked = false end
     end)
@@ -2458,12 +2666,12 @@ end
 
 function AntiCounter.HookSound(sound)
     if not sound or not sound:IsA("Sound") or AntiCounter.SoundHooks[sound] then return end
-    local played = sound.Played:Connect(function() AntiCounter.OnEnemyCounterSound(sound) end)
-    local prop = sound:GetPropertyChangedSignal("IsPlaying"):Connect(function()
+    local played = AzlLife.Connect(sound.Played, function() AntiCounter.OnEnemyCounterSound(sound) end)
+    local prop = AzlLife.Connect(sound:GetPropertyChangedSignal("IsPlaying"), function()
         if sound.IsPlaying then AntiCounter.OnEnemyCounterSound(sound) end
     end)
     local destroy
-    destroy = sound.Destroying:Connect(function()
+    destroy = AzlLife.Connect(sound.Destroying, function()
         pcall(function() played:Disconnect() end)
         pcall(function() prop:Disconnect() end)
         pcall(function() destroy:Disconnect() end)
@@ -2479,7 +2687,7 @@ function AntiCounter.HookHRP(hrp)
     for _, s in ipairs(hrp:GetChildren()) do
         if s:IsA("Sound") then AntiCounter.HookSound(s) end
     end
-    hrp.ChildAdded:Connect(function(child)
+    AzlLife.Connect(hrp.ChildAdded, function(child)
         if AntiCounter.Enabled and child:IsA("Sound") then AntiCounter.HookSound(child) end
     end)
 end
@@ -2488,7 +2696,7 @@ function AntiCounter.HookCharacter(char)
     if not char or char.Name == Player.Name then return end
     local hrp = char:FindFirstChild("HumanoidRootPart")
     if hrp then AntiCounter.HookHRP(hrp) end
-    char.ChildAdded:Connect(function(child)
+    AzlLife.Connect(char.ChildAdded, function(child)
         if AntiCounter.Enabled and child.Name == "HumanoidRootPart" then
             AntiCounter.HookHRP(child)
         end
@@ -2501,7 +2709,7 @@ function AntiCounter.InitHooks()
     for _, c in ipairs(chars:GetChildren()) do
         AntiCounter.HookCharacter(c)
     end
-    chars.ChildAdded:Connect(function(c)
+    AzlLife.Connect(chars.ChildAdded, function(c)
         if AntiCounter.Enabled then AntiCounter.HookCharacter(c) end
     end)
 end
@@ -2513,6 +2721,7 @@ function AntiCounter.Start()
     SafeNotify("Anti Counter Enabled", 2, "Enable")
 end
 
+AzlLife.RegisterStop(function() if AntiCounter.Enabled or AntiCounter.enabled then AntiCounter.Stop() end end)
 function AntiCounter.Stop()
     AntiCounter.Enabled = false
     AntiCounter.TackleBlocked = false
@@ -2580,10 +2789,11 @@ end
 function AntiPriceCheck.Start()
     AntiPriceCheck.Enabled = true
     AntiPriceCheck.IsCompensating = false
-    AntiPriceCheck.Connection = RunService.Heartbeat:Connect(AntiPriceCheck.Process)
+    AntiPriceCheck.Connection = AzlLife.Connect(RunService.Heartbeat, AntiPriceCheck.Process)
     SafeNotify("Anti Price Check Enabled", 2, "Enable")
 end
 
+AzlLife.RegisterStop(function() if AntiPriceCheck.Enabled or AntiPriceCheck.enabled then AntiPriceCheck.Stop() end end)
 function AntiPriceCheck.Stop()
     AntiPriceCheck.Enabled = false
     if AntiPriceCheck.Connection then
@@ -2670,35 +2880,35 @@ do
 
     local function FP_StartRange()
         if FastPickup.RangeFolder then return end
-        local folder = Instance.new("Folder")
+        local folder = AzlLife.New("Folder")
         folder.Name, folder.Parent = "FastPickup_Range", Workspace
 
-        local base = Instance.new("Part")
+        local base = AzlLife.New("Part")
         base.Anchored, base.CanCollide, base.CanQuery, base.Transparency = true, false, false, 1
         base.Size = Vector3.new(FastPickup.PickupRange * 2, 0.05, FastPickup.PickupRange * 2)
         base.Parent = folder
 
-        local gui = Instance.new("SurfaceGui")
+        local gui = AzlLife.New("SurfaceGui")
         gui.Face, gui.LightInfluence, gui.AlwaysOnTop = Enum.NormalId.Top, 0, true
         gui.PixelsPerStud, gui.SizingMode, gui.CanvasSize = 100, Enum.SurfaceGuiSizingMode.FixedSize,
             Vector2.new(200, 200)
         gui.Parent = base
 
-        local circle = Instance.new("Frame")
+        local circle = AzlLife.New("Frame")
         circle.AnchorPoint, circle.Position, circle.Size = Vector2.new(0.5, 0.5), UDim2.fromScale(0.5, 0.5),
             UDim2.fromScale(0.92, 0.92)
         circle.BackgroundColor3, circle.BackgroundTransparency, circle.BorderSizePixel = Color3.fromRGB(70, 190, 255),
             0.82,
             0
         circle.Parent = gui
-        Instance.new("UICorner", circle).CornerRadius = UDim.new(1, 0)
+        AzlLife.New("UICorner", circle).CornerRadius = UDim.new(1, 0)
 
-        local stroke = Instance.new("UIStroke")
+        local stroke = AzlLife.New("UIStroke")
         stroke.Color, stroke.Thickness, stroke.Transparency = Color3.fromRGB(150, 235, 255), 3, 0
         stroke.Parent = circle
 
         FastPickup.RangeFolder, FastPickup.RangeBase = folder, base
-        FastPickup.RangeConnection = RunService.RenderStepped:Connect(function()
+        FastPickup.RangeConnection = AzlLife.Connect(RunService.RenderStepped, function()
             local hrp = Player.Character and Player.Character:FindFirstChild("HumanoidRootPart")
             if not hrp or not FastPickup.ShowRange then return end
             if base.Parent ~= folder then base.Parent = folder end
@@ -2769,10 +2979,11 @@ do
         FastPickup.CachedChars = Workspace:FindFirstChild("characters")
         FastPickup.Enabled = true
         FP_FindBall()
-        FastPickup.Connection = RunService.Heartbeat:Connect(FastPickup.Process)
+        FastPickup.Connection = AzlLife.Connect(RunService.Heartbeat, FastPickup.Process)
         SafeNotify("Fast Auto-Pickup Enabled", 2, "Enable")
     end
 
+    AzlLife.RegisterStop(function() if FastPickup.Enabled or FastPickup.enabled then FastPickup.Stop() end end)
     function FastPickup.Stop()
         FastPickup.Enabled = false
         if FastPickup.Connection then
@@ -2910,9 +3121,9 @@ do
                         local keyCode = keyText and Enum.KeyCode[keyText]
                         if keyCode then
                             pcall(function()
-                                VIM:SendKeyEvent(true, keyCode, false, game)
+                                AzlLife.Key(VIM, true, keyCode, false, game)
                                 task.wait(0.05)
-                                VIM:SendKeyEvent(false, keyCode, false, game)
+                                AzlLife.Key(VIM, false, keyCode, false, game)
                             end)
                         end
                     end
@@ -2928,10 +3139,11 @@ do
     function AutoQTE.Start()
         if AutoQTE.Connection then AutoQTE.Connection:Disconnect() end
         AutoQTE.Enabled = true
-        AutoQTE.Connection = RunService.RenderStepped:Connect(AutoQTE.CheckQTE)
+        AutoQTE.Connection = AzlLife.Connect(RunService.RenderStepped, AutoQTE.CheckQTE)
         SafeNotify("Auto QTE Enabled", 2, "Enable")
     end
 
+    AzlLife.RegisterStop(function() if AutoQTE.Enabled or AutoQTE.enabled then AutoQTE.Stop() end end)
     function AutoQTE.Stop()
         AutoQTE.Enabled = false
         if AutoQTE.Connection then
@@ -2967,14 +3179,15 @@ function LegitNoStun.Start()
     if LegitNoStun.Enabled then return end
     LegitNoStun.Enabled = true
     LegitNoStun.Token = LegitNoStun.Token + 1
-    if Player.Character then task.spawn(LegitNoStun.Run, Player.Character, LegitNoStun.Token) end
+    if Player.Character then AzlLife.Spawn(LegitNoStun.Run, Player.Character, LegitNoStun.Token) end
     if LegitNoStun.CharacterConnection then LegitNoStun.CharacterConnection:Disconnect() end
-    LegitNoStun.CharacterConnection = Player.CharacterAdded:Connect(function(character)
-        task.spawn(LegitNoStun.Run, character, LegitNoStun.Token)
+    LegitNoStun.CharacterConnection = AzlLife.Connect(Player.CharacterAdded, function(character)
+        AzlLife.Spawn(LegitNoStun.Run, character, LegitNoStun.Token)
     end)
     SafeNotify("Legit No Stun Enabled", 2, "Enable")
 end
 
+AzlLife.RegisterStop(function() if LegitNoStun.Enabled or LegitNoStun.enabled then LegitNoStun.Stop() end end)
 function LegitNoStun.Stop()
     LegitNoStun.Enabled = false
     LegitNoStun.Token = LegitNoStun.Token + 1
@@ -3008,14 +3221,14 @@ function HideBlackGUI.Start()
     HideBlackGUI.DestroyBlack()
     local gui = Player:FindFirstChild("PlayerGui")
     if gui then
-        local conn = gui.ChildAdded:Connect(function(child)
+        local conn = AzlLife.Connect(gui.ChildAdded, function(child)
             if child.Name == "Black" and child:IsA("ScreenGui") then
                 child:Destroy()
             end
         end)
         table.insert(HideBlackGUI.Connections, conn)
     end
-    local hb = RunService.Heartbeat:Connect(function()
+    local hb = AzlLife.Connect(RunService.Heartbeat, function()
         if not HideBlackGUI.Enabled then return end
         HideBlackGUI.DestroyBlack()
     end)
@@ -3023,6 +3236,7 @@ function HideBlackGUI.Start()
     SafeNotify("Hide Black GUI Enabled", 2, "Enable")
 end
 
+AzlLife.RegisterStop(function() if HideBlackGUI.Enabled or HideBlackGUI.enabled then HideBlackGUI.Stop() end end)
 function HideBlackGUI.Stop()
     if not HideBlackGUI.Enabled then return end
     HideBlackGUI.Enabled = false
@@ -3117,13 +3331,13 @@ do
         if not char then return end
         local hum = char:FindFirstChild("Humanoid")
         if not hum then return end
-        local anim = Instance.new("Animation")
+        local anim = AzlLife.New("Animation")
         anim.AnimationId = "rbxassetid://76587445975710"
-        AirDribble.CurrentTrack = hum:LoadAnimation(anim)
+        AirDribble.CurrentTrack = AzlLife.LoadAnimation(hum, anim)
         AirDribble.CurrentTrack:Play()
         AirDribble.IsPlayingAnimation = true
         AirDribble.JumpAfterKick = true
-        task.delay(AirDribble.AnimationDuration, function()
+        AzlLife.Delay(AirDribble.AnimationDuration, function()
             if AirDribble.Enabled then AirDribble.IsPlayingAnimation = false end
         end)
     end
@@ -3192,7 +3406,7 @@ do
         end)
         AirDribble.KickCount = AirDribble.KickCount + 1
         if AirDribble.AutoJumpEnabled then
-            task.spawn(function()
+            AzlLife.Spawn(function()
                 if AirDribble.JumpCount == 0 then
                     task.wait(0.15)
                 end
@@ -3225,6 +3439,7 @@ do
         SafeNotify("Air Dribble Enabled", 2, "Enable")
     end
 
+    AzlLife.RegisterStop(function() if AirDribble.Enabled or AirDribble.enabled then AirDribble.Stop() end end)
     function AirDribble.Stop()
         AirDribble.Enabled = false
         AirDribble.IsActive = false
@@ -3294,9 +3509,9 @@ do
             if active then
                 if AirDribble.Keybind and AirDribble.Keybind.Mode == "Toggle" then
                     if not AD_IsCutsceneActive() and AD_HasBall() and not AirDribble.IsPlayingAnimation then
-                        task.spawn(AirDribble.ExecuteDribble)
+                        AzlLife.Spawn(AirDribble.ExecuteDribble)
                     end
-                    task.spawn(function()
+                    AzlLife.Spawn(function()
                         task.wait(0.1)
                         if AirDribble.Keybind then
                             AirDribble.Keybind.Active = false
@@ -3305,7 +3520,7 @@ do
                 else
                     AirDribble.IsKeyHeld = true
                     AirDribble.IsActive = true
-                    task.spawn(AirDribble.CheckKeyHold)
+                    AzlLife.Spawn(AirDribble.CheckKeyHold)
                 end
             else
                 AirDribble.IsKeyHeld = false
@@ -3479,7 +3694,7 @@ do
         end
 
         local endTime = tick() + (duration or 0.45)
-        AutoVariantSteal.AimConn = RunService.RenderStepped:Connect(function()
+        AutoVariantSteal.AimConn = AzlLife.Connect(RunService.RenderStepped, function()
             if tick() > endTime or not targetPart or not targetPart.Parent then
                 if AutoVariantSteal.AimConn then
                     pcall(function() AutoVariantSteal.AimConn:Disconnect() end)
@@ -3591,13 +3806,14 @@ do
         AutoVariantSteal.HasReached100 = false
         AutoVariantSteal.WaitingForCooldown = false
         AutoVariantSteal.LastPressTime = 0
-        AutoVariantSteal.Connection = RunService.Heartbeat:Connect(function()
+        AutoVariantSteal.Connection = AzlLife.Connect(RunService.Heartbeat, function()
             if not AutoVariantSteal.Enabled then return end
             AutoVariantSteal.Process()
         end)
         SafeNotify("Auto Variant Steal Enabled", 2, "Enable")
     end
 
+    AzlLife.RegisterStop(function() if AutoVariantSteal.Enabled or AutoVariantSteal.enabled then AutoVariantSteal.Stop() end end)
     function AutoVariantSteal.Stop()
         AutoVariantSteal.Enabled = false
         if AutoVariantSteal.Connection then
@@ -3761,13 +3977,13 @@ do
     local spPointsBuffer = table.create(ShotPredictor.MaxPoints)
 
     local spEffectsFolder = Workspace:FindFirstChild("Effects") or Workspace
-    local spLineModel = Instance.new("Model")
+    local spLineModel = AzlLife.New("Model")
     spLineModel.Name = "AzureLockShotPrediction"
     spLineModel.Parent = spEffectsFolder
 
     local spPartPool = table.create(ShotPredictor.MaxPoints)
     for i = 1, ShotPredictor.MaxPoints do
-        local p = Instance.new("Part")
+        local p = AzlLife.New("Part")
         p.Name = "Trace_" .. i
         p.Anchored = true
         p.CanCollide = false
@@ -3782,7 +3998,7 @@ do
         spPartPool[i] = p
     end
 
-    local spLandingMarker = Instance.new("Part")
+    local spLandingMarker = AzlLife.New("Part")
     spLandingMarker.Name = "LandingMarker"
     spLandingMarker.Anchored = true
     spLandingMarker.CanCollide = false
@@ -4102,6 +4318,195 @@ do
         maxTime = 3.5,
     }
 
+    -- Rin: Celeron TRJ1 recordings, decoded and resampled offline to 44 points.
+    -- Coordinates are relative to HumanoidRootPart, not the ball origin.
+    local spRinAnchors = {
+        { pitch = 3.00, points = {
+            sp_v3_new(4.12265839, 2.70000000, 12.23371112), sp_v3_new(7.86581801, 4.34093023, 20.01993761), sp_v3_new(15.71896479, 7.71720930, 37.88976282),
+            sp_v3_new(21.27441597, 10.04744186, 51.89739390), sp_v3_new(26.66889844, 12.25069767, 67.26226552), sp_v3_new(30.78395815, 13.83860465, 81.02664578),
+            sp_v3_new(33.60364653, 14.84604651, 92.58698674), sp_v3_new(35.48339349, 15.43209302, 102.21105063), sp_v3_new(37.01047621, 15.77232558, 113.44787908),
+            sp_v3_new(37.72577419, 15.76674419, 122.96306824), sp_v3_new(37.82355599, 15.45837209, 131.80098541), sp_v3_new(37.39744973, 14.90116279, 139.92645926),
+            sp_v3_new(36.67882792, 14.26418605, 146.30727492), sp_v3_new(35.18568185, 13.16604651, 154.27785529), sp_v3_new(33.27158549, 11.87302326, 161.49465285),
+            sp_v3_new(30.94337637, 10.38511628, 168.11473091), sp_v3_new(27.85165251, 8.48883721, 175.07025063), sp_v3_new(24.45680641, 6.46046512, 181.33574412),
+            sp_v3_new(21.15539932, 4.51627907, 186.71942882), sp_v3_new(19.18369352, 3.35953488, 189.83619282), sp_v3_new(18.62368787, 3.02581395, 190.72530791),
+            sp_v3_new(13.72632844, 1.87511628, 196.12293227), sp_v3_new(6.13122505, 0.67372093, 204.42841126), sp_v3_new(0.97330483, 0.81697674, 210.10067273),
+            sp_v3_new(-2.92673137, 1.40418605, 214.41819397), sp_v3_new(-6.27937395, 1.78790698, 218.13006503), sp_v3_new(-9.38106254, 1.87837209, 221.56556576),
+            sp_v3_new(-12.34623821, 1.68116279, 224.85001564), sp_v3_new(-15.16604219, 1.17534884, 227.97144539), sp_v3_new(-17.96224011, 0.33209302, 231.07080965),
+            sp_v3_new(-20.55769264, -0.75953488, 233.95107973), sp_v3_new(-22.64084262, -1.58976744, 236.25797138), sp_v3_new(-24.74635804, -1.64720930, 238.58897637),
+            sp_v3_new(-26.75122903, -1.22023256, 240.81147131), sp_v3_new(-28.69616069, -0.99418605, 242.96934248), sp_v3_new(-30.77260105, -1.07697674, 245.26900012),
+            sp_v3_new(-32.67113497, -1.45790698, 247.37346202), sp_v3_new(-34.09071348, -1.90302326, 248.94606057), sp_v3_new(-35.83007031, -1.84953488, 250.87092531),
+            sp_v3_new(-36.91828060, -1.77651163, 252.08384012), sp_v3_new(-38.17389272, -1.85604651, 253.46805067), sp_v3_new(-39.28836153, -2.06767442, 254.70057079),
+            sp_v3_new(-40.54249706, -2.02139535, 256.09310382), sp_v3_new(-41.66861336, -2.08000000, 257.33769809),
+        } },
+        { pitch = 27.52, points = {
+            sp_v3_new(4.23538574, 4.81000000, 11.64505507), sp_v3_new(7.93775552, 7.71000000, 18.84404514), sp_v3_new(15.37655023, 13.69000000, 34.51255283),
+            sp_v3_new(20.57346833, 18.02000000, 46.54678078), sp_v3_new(25.68472871, 22.44000000, 59.67245857), sp_v3_new(30.91143295, 27.32000000, 75.70737555),
+            sp_v3_new(33.82498853, 30.26000000, 86.32405083), sp_v3_new(36.07471310, 32.91000000, 97.37779406), sp_v3_new(37.64056731, 35.05000000, 107.27822842),
+            sp_v3_new(38.29150331, 36.47000000, 115.36898749), sp_v3_new(38.47036678, 37.72000000, 124.02996364), sp_v3_new(38.01425626, 38.64000000, 132.73346082),
+            sp_v3_new(37.02309111, 39.13000000, 140.26234464), sp_v3_new(35.30019435, 39.30000000, 148.29379076), sp_v3_new(32.44943820, 39.00000000, 157.17748872),
+            sp_v3_new(30.23371017, 38.53000000, 162.40008858), sp_v3_new(26.44042589, 37.51000000, 169.63328942), sp_v3_new(23.64064086, 36.64000000, 174.02898092),
+            sp_v3_new(19.89149457, 35.35000000, 179.10622447), sp_v3_new(15.42612540, 33.71000000, 184.32497702), sp_v3_new(11.44419252, 32.08000000, 188.59289344),
+            sp_v3_new(7.63810571, 30.33000000, 192.62934029), sp_v3_new(3.15566499, 27.85000000, 197.38150035), sp_v3_new(-0.94515539, 25.22000000, 201.71549068),
+            sp_v3_new(-4.07696079, 22.90000000, 205.02644144), sp_v3_new(-6.93152590, 20.56000000, 208.05377658), sp_v3_new(-9.70484212, 18.02000000, 210.98212374),
+            sp_v3_new(-13.92960832, 13.66000000, 215.45481316), sp_v3_new(-16.45296041, 10.70000000, 218.11554505), sp_v3_new(-18.62138873, 7.86000000, 220.42509449),
+            sp_v3_new(-21.08662311, 4.38000000, 223.02240454), sp_v3_new(-23.51479845, 0.60000000, 225.60164174), sp_v3_new(-25.41991435, -1.08000000, 227.61008228),
+            sp_v3_new(-27.17380827, -0.14000000, 229.46382339), sp_v3_new(-28.85209121, 1.30000000, 231.24021478), sp_v3_new(-30.82303521, 2.88000000, 233.32393255),
+            sp_v3_new(-32.65254012, 3.97000000, 235.25502338), sp_v3_new(-34.14668703, 4.59000000, 236.83907673), sp_v3_new(-35.42378386, 4.85000000, 238.19315342),
+            sp_v3_new(-36.67567702, 4.88000000, 239.52144688), sp_v3_new(-37.96255673, 4.60000000, 240.87759607), sp_v3_new(-39.11570773, 4.09000000, 242.09297369),
+            sp_v3_new(-40.20866853, 3.32000000, 243.25471234), sp_v3_new(-40.42571861, 3.14000000, 243.48468899),
+        } },
+        { pitch = 31.34, points = {
+            sp_v3_new(4.15405609, 5.20000000, 11.44878675), sp_v3_new(9.50225327, 9.82976744, 22.01869851), sp_v3_new(14.95660436, 14.67883721, 33.51034563),
+            sp_v3_new(20.93640036, 20.21232558, 47.41373752), sp_v3_new(27.31832187, 26.50534884, 64.46174445), sp_v3_new(31.25193035, 30.50348837, 75.64999303),
+            sp_v3_new(32.02535361, 31.29418605, 77.87001485), sp_v3_new(32.13557189, 31.40860465, 78.19649552), sp_v3_new(33.85455865, 34.17930233, 88.94684780),
+            sp_v3_new(36.48960545, 39.12720930, 109.50583404), sp_v3_new(37.53670994, 42.04279070, 123.15003835), sp_v3_new(37.02427619, 43.49534884, 133.04348999),
+            sp_v3_new(35.91982834, 44.17767442, 140.30850829), sp_v3_new(34.20855291, 44.49441860, 147.27005181), sp_v3_new(31.55484172, 44.42837209, 154.89038562),
+            sp_v3_new(28.86446583, 44.09302326, 161.05588996), sp_v3_new(26.28639453, 43.58581395, 165.89867704), sp_v3_new(23.21006446, 42.81976744, 170.72685686),
+            sp_v3_new(19.56563762, 41.76813953, 175.65207377), sp_v3_new(15.49391760, 40.46627907, 180.43288094), sp_v3_new(10.67217360, 38.69069767, 185.56718527),
+            sp_v3_new(5.99277819, 36.68186047, 190.40897475), sp_v3_new(2.48438268, 34.90906977, 194.02652956), sp_v3_new(-0.73300105, 32.99093023, 197.34702292),
+            sp_v3_new(-4.72555508, 30.24767442, 201.46797205), sp_v3_new(-8.44576094, 27.39139535, 205.30376426), sp_v3_new(-11.27015083, 24.89372093, 208.21506387),
+            sp_v3_new(-14.33545199, 21.84116279, 211.37608698), sp_v3_new(-17.16569828, 18.70930233, 214.29938948), sp_v3_new(-19.56328027, 15.73674419, 216.77325062),
+            sp_v3_new(-22.07418389, 12.31558140, 219.35939767), sp_v3_new(-24.38222396, 8.86906977, 221.73756355), sp_v3_new(-26.36426940, 5.59465116, 223.78340112),
+            sp_v3_new(-28.34116594, 2.11325581, 225.82028352), sp_v3_new(-30.33979249, -0.77790698, 227.88564280), sp_v3_new(-31.98333912, -0.48348837, 229.58427379),
+            sp_v3_new(-33.51483809, 1.03372093, 231.16494620), sp_v3_new(-35.03732050, 2.58255814, 232.73452681), sp_v3_new(-36.58734929, 3.87581395, 234.32782690),
+            sp_v3_new(-37.96649236, 4.73209302, 235.74808102), sp_v3_new(-39.32023714, 5.25186047, 237.14553663), sp_v3_new(-40.44694562, 5.40488372, 238.30518472),
+            sp_v3_new(-41.60913099, 5.29604651, 239.50834314), sp_v3_new(-42.10841710, 5.13000000, 240.01850035),
+        } },
+        { pitch = 52.20, points = {
+            sp_v3_new(4.16891057, 6.57000000, 10.73861651), sp_v3_new(7.77925219, 10.51604651, 17.30346021), sp_v3_new(14.88664329, 18.59069767, 31.27558539),
+            sp_v3_new(20.67853174, 25.51953488, 43.75153099), sp_v3_new(26.76840671, 33.35651163, 58.64224392), sp_v3_new(30.67318544, 38.90860465, 69.86904858),
+            sp_v3_new(33.21930711, 43.03348837, 78.81377926), sp_v3_new(35.46645733, 47.37581395, 88.94588163), sp_v3_new(36.72570876, 50.44604651, 96.66635651),
+            sp_v3_new(37.50006813, 53.21767442, 104.23980339), sp_v3_new(37.77975730, 55.91279070, 112.38326273), sp_v3_new(37.55583630, 58.06069767, 119.62817110),
+            sp_v3_new(36.81383505, 59.77674419, 126.37575414), sp_v3_new(35.44207405, 61.19581395, 133.21188701), sp_v3_new(33.33519010, 62.32488372, 140.33002789),
+            sp_v3_new(30.81384301, 63.00209302, 146.71215189), sp_v3_new(27.83095062, 63.26162791, 152.53611440), sp_v3_new(24.54191178, 63.20116279, 157.83915142),
+            sp_v3_new(20.98276097, 62.85093023, 162.65775013), sp_v3_new(16.77396193, 62.16441860, 167.49966655), sp_v3_new(12.46802912, 61.23976744, 171.93349329),
+            sp_v3_new(8.25107106, 60.06395349, 176.03476606), sp_v3_new(4.18042352, 58.64767442, 179.96261736), sp_v3_new(0.61442644, 57.11651163, 183.40554556),
+            sp_v3_new(-2.80040818, 55.37511628, 186.70658321), sp_v3_new(-6.38063874, 53.23186047, 190.16337561), sp_v3_new(-10.23868752, 50.45767442, 193.88463795),
+            sp_v3_new(-13.79246131, 47.52697674, 197.31316738), sp_v3_new(-16.19400269, 45.22813953, 199.63379780), sp_v3_new(-18.35054257, 42.92627907, 201.71502328),
+            sp_v3_new(-20.68130046, 40.17395349, 203.96332492), sp_v3_new(-23.30416463, 36.74697674, 206.48854715), sp_v3_new(-25.57952273, 33.45720930, 208.69120773),
+            sp_v3_new(-27.29622514, 30.69767442, 210.35195626), sp_v3_new(-29.25457293, 27.27558140, 212.24191758), sp_v3_new(-31.15211308, 23.62627907, 214.06873519),
+            sp_v3_new(-32.88757192, 19.99116279, 215.74214513), sp_v3_new(-34.21109364, 16.99395349, 217.01865247), sp_v3_new(-35.84978670, 12.95325581, 218.60296722),
+            sp_v3_new(-37.19695313, 9.31651163, 219.90525680), sp_v3_new(-38.61796540, 5.18906977, 221.27884555), sp_v3_new(-39.91810970, 1.21093023, 222.53057574),
+            sp_v3_new(-41.08290425, -0.80767442, 223.65698052), sp_v3_new(-41.60647879, -0.29000000, 224.16409843),
+        } },
+        { pitch = 56.62, points = {
+            sp_v3_new(4.09480538, 6.65000000, 10.51444572), sp_v3_new(7.72004791, 10.69000000, 17.00376900), sp_v3_new(13.93816716, 17.70000000, 28.37922473),
+            sp_v3_new(20.22209099, 25.57000000, 42.25311392), sp_v3_new(24.46835161, 31.11000000, 52.29951978), sp_v3_new(29.28960998, 37.94000000, 65.33346269),
+            sp_v3_new(33.51249514, 44.72000000, 79.15617013), sp_v3_new(35.68969506, 49.23000000, 89.36501926), sp_v3_new(36.96972952, 52.51000000, 97.26235500),
+            sp_v3_new(37.69072667, 55.53000000, 105.27491783), sp_v3_new(37.84057168, 58.16000000, 112.98984793), sp_v3_new(37.55358531, 60.25000000, 119.75964400),
+            sp_v3_new(36.77081094, 61.83000000, 125.79555025), sp_v3_new(35.19835607, 63.73000000, 134.02485676), sp_v3_new(34.61024391, 64.39000000, 136.94624754),
+            sp_v3_new(34.49119300, 64.53000000, 137.56108645), sp_v3_new(34.46665804, 64.55000000, 137.66595797), sp_v3_new(24.00964957, 65.37000000, 156.66098821),
+            sp_v3_new(19.49048384, 65.06000000, 162.86975146), sp_v3_new(15.11919668, 64.37000000, 167.72093158), sp_v3_new(10.94631196, 63.47000000, 171.81373418),
+            sp_v3_new(6.43464120, 62.18000000, 176.14004057), sp_v3_new(2.35337549, 60.63000000, 180.03686879), sp_v3_new(-1.54967189, 58.83000000, 183.77514662),
+            sp_v3_new(-4.79078050, 57.04000000, 186.87684212), sp_v3_new(-8.22687846, 54.83000000, 190.15986372), sp_v3_new(-11.31792760, 52.53000000, 193.11739905),
+            sp_v3_new(-14.60396609, 49.70000000, 196.25626047), sp_v3_new(-16.77638623, 47.57000000, 198.33594572), sp_v3_new(-19.22226762, 44.94000000, 200.67967443),
+            sp_v3_new(-21.91645374, 41.67000000, 203.25328301), sp_v3_new(-24.27397654, 38.47000000, 205.51279319), sp_v3_new(-26.32449608, 35.39000000, 207.46270847),
+            sp_v3_new(-28.36362776, 32.01000000, 209.42100926), sp_v3_new(-30.57109110, 27.95000000, 211.53635926), sp_v3_new(-32.08307365, 24.91000000, 212.96957549),
+            sp_v3_new(-33.86701627, 20.99000000, 214.67672186), sp_v3_new(-35.33256777, 17.45000000, 216.08265885), sp_v3_new(-36.80800594, 13.62000000, 217.49009701),
+            sp_v3_new(-38.23851424, 9.55000000, 218.86036925), sp_v3_new(-39.51896307, 5.64000000, 220.08648132), sp_v3_new(-40.67601012, 1.81000000, 221.19271010),
+            sp_v3_new(-41.52305156, -0.75000000, 222.00911736), sp_v3_new(-41.52305156, -0.75000000, 222.00911736),
+        } },
+        { pitch = 68.57, points = {
+            sp_v3_new(4.09019190, 6.94000000, 10.31202842), sp_v3_new(8.06407327, 11.57000000, 17.31061877), sp_v3_new(16.28903695, 21.75000000, 33.39951160),
+            sp_v3_new(21.98756363, 29.14000000, 45.49570909), sp_v3_new(27.34484959, 36.78000000, 58.74674630), sp_v3_new(31.04686711, 42.61000000, 69.40275241),
+            sp_v3_new(34.03321464, 48.06000000, 80.06281472), sp_v3_new(36.04066075, 52.50000000, 89.34957735), sp_v3_new(37.14409458, 55.87000000, 96.99084255),
+            sp_v3_new(37.82805397, 59.56000000, 106.11002560), sp_v3_new(38.16900457, 62.18000000, 112.79315755), sp_v3_new(37.29813707, 64.41000000, 120.15134278),
+            sp_v3_new(36.11446605, 66.28000000, 126.97599829), sp_v3_new(34.23208333, 67.89000000, 134.08491068), sp_v3_new(32.17568914, 68.91000000, 139.80464344),
+            sp_v3_new(29.52724321, 69.59000000, 145.47170037), sp_v3_new(26.35625928, 69.93000000, 150.92555780), sp_v3_new(23.04111880, 69.93000000, 155.67222438),
+            sp_v3_new(18.29319869, 69.54000000, 161.40567487), sp_v3_new(14.16767789, 68.91000000, 165.59396548), sp_v3_new(9.41677994, 67.89000000, 170.08705670),
+            sp_v3_new(5.34309748, 66.71000000, 173.90533002), sp_v3_new(1.19799088, 65.18000000, 177.79359330), sp_v3_new(-2.57876798, 63.45000000, 181.34050638),
+            sp_v3_new(-5.83441754, 61.65000000, 184.40477562), sp_v3_new(-8.92142010, 59.69000000, 187.29538372), sp_v3_new(-11.79283653, 57.56000000, 189.98593529),
+            sp_v3_new(-14.46586597, 55.32000000, 192.49888447), sp_v3_new(-16.99604715, 52.90000000, 194.87185374), sp_v3_new(-19.46340379, 50.28000000, 197.18606014),
+            sp_v3_new(-21.24828994, 48.20000000, 198.86510195), sp_v3_new(-24.18121717, 44.39000000, 201.62432972), sp_v3_new(-26.03884120, 41.65000000, 203.36344816),
+            sp_v3_new(-28.19207508, 38.16000000, 205.38384017), sp_v3_new(-29.89693753, 35.15000000, 206.98166495), sp_v3_new(-31.87889692, 31.28000000, 208.84822248),
+            sp_v3_new(-33.52093481, 27.78000000, 210.38728438), sp_v3_new(-35.11006149, 24.08000000, 211.86889716), sp_v3_new(-36.56231198, 20.36000000, 213.24158376),
+            sp_v3_new(-38.06018787, 16.22000000, 214.65057908), sp_v3_new(-39.33519179, 12.41000000, 215.83837747), sp_v3_new(-40.54605741, 8.46000000, 216.97732630),
+            sp_v3_new(-41.61276102, 4.71000000, 217.98620855), sp_v3_new(-41.61276102, 4.71000000, 217.98620855),
+        } },
+        { pitch = 80.00, points = {
+            sp_v3_new(4.43848561, 7.15000000, 10.19063519), sp_v3_new(10.30726686, 13.86023256, 19.94551575), sp_v3_new(16.59829617, 21.40000000, 31.32572005),
+            sp_v3_new(25.15736753, 32.30883721, 48.58204826), sp_v3_new(29.50183862, 38.27883721, 58.51620841), sp_v3_new(33.66691684, 44.64255814, 69.79411165),
+            sp_v3_new(36.76281122, 50.08232558, 80.11338452), sp_v3_new(38.98095119, 54.95069767, 90.13078497), sp_v3_new(40.27489194, 58.60697674, 98.21910816),
+            sp_v3_new(40.85253023, 62.13813953, 106.99313758), sp_v3_new(40.88578007, 64.45023256, 113.23814417), sp_v3_new(40.28611770, 66.70604651, 120.22839536),
+            sp_v3_new(38.97776399, 68.72581395, 127.62324694), sp_v3_new(37.24945600, 70.18395349, 134.10788738), sp_v3_new(35.05639609, 71.13976744, 139.89059009),
+            sp_v3_new(32.41025752, 71.73558140, 145.34721338), sp_v3_new(29.45387187, 72.00418605, 150.37094211), sp_v3_new(26.04840019, 71.96930233, 155.22494562),
+            sp_v3_new(22.44631284, 71.67162791, 159.63741438), sp_v3_new(18.66500133, 71.12604651, 163.67432585), sp_v3_new(14.53275866, 70.27372093, 167.80424046),
+            sp_v3_new(10.51009062, 69.16581395, 171.77172857), sp_v3_new(6.90166181, 67.88139535, 175.32252271), sp_v3_new(3.40152176, 66.33209302, 178.76574423),
+            sp_v3_new(0.14740307, 64.61558140, 181.97020896), sp_v3_new(-2.74729101, 62.81279070, 184.81752011), sp_v3_new(-5.76778507, 60.63395349, 187.78963700),
+            sp_v3_new(-8.66338301, 58.25395349, 190.64446555), sp_v3_new(-11.05837943, 56.00186047, 192.99954288), sp_v3_new(-13.47353130, 53.43302326, 195.37062890),
+            sp_v3_new(-16.22147911, 50.12395349, 198.07497605), sp_v3_new(-19.04520002, 46.32023256, 200.85329368), sp_v3_new(-20.87449348, 43.51000000, 202.64956801),
+            sp_v3_new(-22.69392754, 40.46069767, 204.43983338), sp_v3_new(-24.57520207, 36.96953488, 206.29266497), sp_v3_new(-26.41848320, 33.20581395, 208.11013573),
+            sp_v3_new(-27.97840594, 29.73837209, 209.64351042), sp_v3_new(-29.37057198, 26.36860465, 211.01319496), sp_v3_new(-30.69159079, 22.91627907, 212.30944637),
+            sp_v3_new(-32.12287089, 18.82697674, 213.72225648), sp_v3_new(-33.48475335, 14.61302326, 215.06337998), sp_v3_new(-34.27804438, 11.94465116, 215.85063782),
+            sp_v3_new(-35.31063009, 8.28116279, 216.86199323), sp_v3_new(-36.07405880, 5.39000000, 217.60720021),
+        } },
+    }
+    local spRinRayParams = RaycastParams.new()
+    spRinRayParams.FilterType = Enum.RaycastFilterType.Exclude
+    spRinRayParams.RespectCanCollide = true
+
+    local function spPredictRin(targetChar, targetHrp, isEnemy)
+        local cam = Workspace.CurrentCamera
+        local look = (not isEnemy and cam) and cam.CFrame.LookVector or targetHrp.CFrame.LookVector
+        local forward = sp_v3_new(look.X, 0, look.Z)
+        if forward.Magnitude < 0.001 then return 0 end
+        forward = forward.Unit
+        local right = sp_v3_new(-forward.Z, 0, forward.X)
+        local pitch = math.clamp(math.deg(math.asin(math.clamp(look.Y, -1, 1))),
+            spRinAnchors[1].pitch, spRinAnchors[#spRinAnchors].pitch)
+        local low, high = spRinAnchors[1], spRinAnchors[1]
+        for i = 1, #spRinAnchors - 1 do
+            if pitch <= spRinAnchors[i + 1].pitch then
+                low, high = spRinAnchors[i], spRinAnchors[i + 1]
+                break
+            end
+        end
+        local alpha = high.pitch > low.pitch and (pitch - low.pitch) / (high.pitch - low.pitch) or 0
+        local ignore = {spLineModel, targetChar}
+        local map = Workspace:FindFirstChild("map")
+        local barriers = map and map:FindFirstChild("gkbarriar")
+        if barriers then
+            for _, name in ipairs({"Abarriar", "Bbarriar"}) do
+                local barrier = barriers:FindFirstChild(name)
+                if barrier then table.insert(ignore, barrier) end
+            end
+        end
+        spRinRayParams.FilterDescendantsInstances = ignore
+        local origin = targetHrp.Position
+        local travelled = 0
+        local n = math.min(#low.points, ShotPredictor.MaxPoints)
+        for i = 1, n do
+            local q = low.points[i]:Lerp(high.points[i], alpha)
+            local point = origin + right * q.X + sp_v3_new(0, q.Y, 0) + forward * q.Z
+            if i > 1 then
+                local previous = spPointsBuffer[i - 1]
+                local step = point - previous
+                local distance = step.Magnitude
+                local capped = travelled + distance > 180
+                if capped then point = previous + step.Unit * (180 - travelled) end
+                if (point - previous).Magnitude > 0.0001 then
+                    for _ = 1, 5 do
+                        local hit = Workspace:Raycast(previous, point - previous, spRinRayParams)
+                        if not hit then break end
+                        if hit.Instance.Parent ~= Workspace.Terrain then
+                            spPointsBuffer[i] = hit.Position
+                            return i
+                        end
+                        table.insert(ignore, hit.Instance)
+                        spRinRayParams.FilterDescendantsInstances = ignore
+                    end
+                end
+                if capped then
+                    spPointsBuffer[i] = point
+                    return i
+                end
+                travelled = travelled + distance
+            end
+            spPointsBuffer[i] = point
+        end
+        return n
+    end
+
     local function spHideVisuals()
         for i = 1, ShotPredictor.MaxPoints do
             local part = spPartPool[i]
@@ -4281,7 +4686,12 @@ do
         spShotParamsObj.maxTime = targetConfig.MaxTime
         spShotParamsObj.NoY = isEnemy
 
-        local pointsCount = spSimulateTrajectory(spShotParamsObj)
+        local pointsCount
+        if targetConfig == STYLES_CONFIG["rin"] then
+            pointsCount = spPredictRin(targetChar, targetHrp, isEnemy)
+        else
+            pointsCount = spSimulateTrajectory(spShotParamsObj)
+        end
         if pointsCount < 2 then
             spHideVisuals()
             return
@@ -4330,13 +4740,14 @@ do
     function ShotPredictor.Start()
         if ShotPredictor.Connection then ShotPredictor.Connection:Disconnect() end
         ShotPredictor.Enabled = true
-        ShotPredictor.Connection = RunService.RenderStepped:Connect(ShotPredictor.Update)
-        task.spawn(function()
+        ShotPredictor.Connection = AzlLife.Connect(RunService.RenderStepped, ShotPredictor.Update)
+        AzlLife.Spawn(function()
             task.wait(0.5)
             SafeNotify("Shot Predictor Enabled", 2, "Enable")
         end)
     end
 
+    AzlLife.RegisterStop(function() if ShotPredictor.Enabled or ShotPredictor.enabled then ShotPredictor.Stop() end end)
     function ShotPredictor.Stop()
         ShotPredictor.Enabled = false
         if ShotPredictor.Connection then
@@ -4385,6 +4796,8 @@ AutoLineUps = {
     Connection = nil,
     AnimConnection = nil,
     Markers = {},
+    MarkersByRecord = {},
+    ManualMisses = setmetatable({}, { __mode = "k" }),
     IsExecuting = false,
     CurrentTeam = nil,
     CurrentStyle = nil,
@@ -4405,11 +4818,16 @@ AutoLineUps = {
     IsAssistingWalk = false,
     Config = {
         mode = "Old",
+        shootingMode = "Automatic Shooting",
+        autoUpdateScoredLineups = true,
         positionTolerance = 4.5,
         centerSnapRadius = 4.5,
         nearBallStick = false,
         nearBallRadius = 30,
         nearBallWait = 2,
+        spinBeforeShot = true,
+        spinSpeed = 1.0,
+        spinProfiles = {},
         useAccuracy = false,
         accuracy = 100,
         markerSize = Vector3.new(4, 8, 4),
@@ -4662,7 +5080,7 @@ function AutoLineUps.UpdateFlowState()
     AutoLineUps.FlowState.LastFlowValue = value
 end
 
-task.spawn(function()
+AzlLife.Spawn(function()
     while true do
         task.wait(0.05)
         pcall(AutoLineUps.UpdateFlowState)
@@ -4724,6 +5142,29 @@ function AutoLineUps.SetMarkerColor(marker, color)
     end
 end
 
+-- A failed manual shot colors only its original saved record, not nearby points.
+function AutoLineUps.ManualMarkerColor(record, baseColor)
+    if record and AutoLineUps.ManualMisses[record] then
+        -- Red styles use bright yellow so the warning is still distinguishable.
+        if baseColor.R > 0.4 and baseColor.R > baseColor.G * 1.4 and baseColor.R > baseColor.B * 1.4 then
+            return Color3.fromRGB(255, 235, 0)
+        end
+        return Color3.fromRGB(255, 25, 25)
+    end
+    return baseColor
+end
+
+function AutoLineUps.SetManualMiss(record, missed)
+    if not record then return end
+    AutoLineUps.ManualMisses[record] = missed and true or nil
+    local marker = AutoLineUps.MarkersByRecord[record]
+    if marker and marker.Parent then
+        local baseColor = marker:GetAttribute("BaseColor")
+        if baseColor then AutoLineUps.SetMarkerColor(marker, AutoLineUps.ManualMarkerColor(record, baseColor)) end
+        marker.Transparency = missed and 0.1 or 0.5
+    end
+end
+
 function AutoLineUps.GetMarkerPosition(marker)
     if marker:IsA("BasePart") then return marker.Position end
     return Vector3.new(marker:GetAttribute("TargetX") or 0, marker:GetAttribute("TargetY") or 3,
@@ -4731,7 +5172,7 @@ function AutoLineUps.GetMarkerPosition(marker)
 end
 
 function AutoLineUps.CreateMarker(pos, color, index)
-    local marker = Instance.new("Part")
+    local marker = AzlLife.New("Part")
     marker.Name = "LineUpMarker_" .. index
     marker.Size = AutoLineUps.Config.markerSize
     marker.Shape = Enum.PartType.Cylinder
@@ -4756,7 +5197,10 @@ function AutoLineUps.CreateMarkers()
     local generation = AutoLineUps.MarkerGeneration
     for _, m in pairs(AutoLineUps.Markers) do if m and m.Parent then m:Destroy() end end
     AutoLineUps.Markers = {}
+    AutoLineUps.MarkersByRecord = {}
     AutoLineUps.NewMarkerElements = {}
+    if not LineUpCreator or not LineUpCreator.ActivePitch
+        or LineUpCreator.PitchMap ~= Workspace:FindFirstChild("map") then return end
     local style = AutoLineUps.GetStyle()
     local team = AutoLineUps.GetTeam()
     if not style or not team then return end
@@ -4812,17 +5256,24 @@ function AutoLineUps.CreateMarkers()
         local c = cfgData.config
         local color = cfgData.isReo and AutoLineUps.ReoMarkerColor or c.markerColor
         for _, pt in ipairs(c.points[team]) do
-            if not AutoLineUps.Config.disableBasicLineups or pt.isCustom then
-                jobs[#jobs + 1] = { position = pt.targetPosition, color = color }
+            if pt.isCustom then
+                jobs[#jobs + 1] = { position = pt.targetPosition, color = color, record = pt.savedRecord }
             end
         end
     end
 
     -- Spread visual construction across frames without delaying lineup detection.
-    task.spawn(function()
+    AzlLife.Spawn(function()
         for index, job in ipairs(jobs) do
             if not AutoLineUps.Enabled or generation ~= AutoLineUps.MarkerGeneration then return end
-            AutoLineUps.Markers[index] = AutoLineUps.CreateMarker(job.position, job.color, index)
+            local marker = AutoLineUps.CreateMarker(job.position, job.color, index)
+            AutoLineUps.Markers[index] = marker
+            if job.record then
+                AutoLineUps.MarkersByRecord[job.record] = marker
+                if AutoLineUps.ManualMisses[job.record] then
+                    AutoLineUps.SetManualMiss(job.record, true)
+                end
+            end
             if index % 16 == 0 and index < #jobs then
                 RunService.Heartbeat:Wait()
             end
@@ -4918,7 +5369,7 @@ function AutoLineUps.GetActivePoint()
 
     for _, c in ipairs(configsToCheck) do
         for _, pt in ipairs(c.points[team]) do
-            if not AutoLineUps.Config.disableBasicLineups or pt.isCustom then
+            if pt.isCustom then
                 local dx = hrpPos.X - pt.targetPosition.X
                 local dz = hrpPos.Z - pt.targetPosition.Z
                 local distSquared = dx * dx + dz * dz
@@ -4968,6 +5419,8 @@ function AutoLineUps.UnlockCharacter()
     AutoLineUps.OriginalJumpHeight = nil
     AutoLineUps.OriginalAutoRotate = nil
     AutoLineUps.BodyLocked = false
+    AutoLineUps.Spinning = false
+    AutoLineUps.WindupSpin = nil
     AutoLineUps.Frozen = false
 end
 
@@ -5015,6 +5468,7 @@ function AutoLineUps.ApplyLineupAim()
     end
 
     if AutoLineUps.Frozen and AutoLineUps.BodyHumanoid == hum and AutoLineUps.BodyPose then
+        if AutoLineUps.WindupSpin then AutoLineUps.UpdateWindupSpin() end
         hum.WalkSpeed = 0
         hum.JumpPower = 0
         hum.JumpHeight = 0
@@ -5035,10 +5489,166 @@ function AutoLineUps.ApplyLineupAim()
 end
 
 function AutoLineUps.ToggleBodyAim()
-    if not AutoLineUps.Frozen then return end
+    if not AutoLineUps.Frozen or AutoLineUps.Spinning then return end
     -- Toggling alignment off retains the last facing and keeps movement frozen.
     AutoLineUps.BodyLocked = not AutoLineUps.BodyLocked
     AutoLineUps.ApplyLineupAim()
+end
+
+-- Visible wind-up measurements from the seven 60 FPS recordings.
+-- Unrecorded characters keep their prior estimates; alternate moves share
+-- their base character's timing and speed (not independently measured).
+AutoLineUps.WindupTimes = {
+    sae = 25 / 60, rin = 27 / 60, isagi = 43 / 60,
+    barou = 28 / 60, yukimiya = 33 / 60, kaiser = 27 / 60,
+    otoya = 27 / 60,
+    nagi = 0.10, hiori = 0.10,
+    bachira = 0.30, chigiri = 0.30, kunigami = 0.30,
+    shidou = 0.60,
+}
+
+AutoLineUps.SpinReleaseLead = 3 / 60
+AutoLineUps.SpinStyleAliases = {
+    rin_flow = "rin", yukimiya_flow = "yukimiya",
+    barou_curve = "barou", masterykaiser = "kaiser",
+    kaiser_flow = "kaiser", masterykaiser_flow = "kaiser",
+    nelisagi = "isagi", kiyora_strong = "kiyora",
+}
+
+function AutoLineUps.GetSpinStyle(cfg)
+    local style
+    if cfg.isReo then
+        style = AutoLineUps.ReoSkillMapping[AutoLineUps.GetReoSkill4Name() or ""]
+    else
+        for name, candidate in pairs(AutoLineUps.StylesConfig) do
+            if candidate == cfg then style = name; break end
+        end
+    end
+    return style or AutoLineUps.CurrentStyle or ""
+end
+
+function AutoLineUps.GetSpinProfile(style)
+    local settings = AutoLineUps.Config
+    local baseStyle = AutoLineUps.SpinStyleAliases[style] or style
+    local profile = settings.spinProfiles[baseStyle] or {}
+    local windup = AutoLineUps.WindupTimes[baseStyle] or 0.25
+    local speed = profile.speed or 0
+    if speed <= 0 then speed = settings.spinSpeed or 1 end
+    return math.clamp(windup, 0.08, 2.5), math.clamp(speed, 0.25, 4)
+end
+
+function AutoLineUps.GetWindupTime(cfg)
+    local windup = AutoLineUps.GetSpinProfile(AutoLineUps.GetSpinStyle(cfg))
+    return windup
+end
+
+-- Speed is relative to one revolution in the available wind-up window.
+-- During the last 20%, blend smoothly to the closest complete revolution.
+-- A slower setting may produce a partial turn and return rather than a full spin.
+function AutoLineUps.GetSpinAngle(alpha, speed)
+    local turns = alpha * speed
+    if alpha > 0.8 then
+        local t = math.clamp((alpha - 0.8) / 0.2, 0, 1)
+        local blend = t * t * (3 - 2 * t)
+        local finalTurns = math.floor(speed + 0.5)
+        turns = turns + (finalTurns - speed) * blend
+    end
+    return turns * 2 * math.pi
+end
+
+-- Smooth angular variation only; the envelope is zero at both ends and
+-- fully settles during the final aim alignment portion of the wind-up.
+function AutoLineUps.GetSpinJitter(alpha, spin)
+    local a = math.clamp(alpha, 0, 1)
+    if a >= 0.85 then return 0 end
+    local rise = math.clamp(a / 0.12, 0, 1)
+    local fall = math.clamp((0.85 - a) / 0.25, 0, 1)
+    local envelope = rise * rise * (3 - 2 * rise) * fall * fall * (3 - 2 * fall)
+    local wave = 0.7 * math.sin(2 * math.pi * spin.jitterFrequency * a + spin.jitterPhase)
+        + 0.3 * math.sin(2 * math.pi * (spin.jitterFrequency * 2.1) * a + spin.jitterPhase2)
+    return spin.jitterAmplitude * envelope * wave
+end
+
+-- Called at the first actual skill dispatch, never waits before sending it.
+-- Start facing the saved aim so immediate direction sampling remains possible.
+function AutoLineUps.BeginWindupSpin(cfg, startedWithBall)
+    if not AutoLineUps.Config.spinBeforeShot then return end
+    local pose = AutoLineUps.BodyPose
+    local cam = Workspace.CurrentCamera
+    if not pose or not cam or not AutoLineUps.Frozen then return end
+    local look = cam.CFrame.LookVector
+    local flat = Vector3.new(look.X, 0, look.Z)
+    if flat.Magnitude < 0.0001 then return end
+    local position = pose.Position
+    local finalPose = CFrame.lookAt(position, position + flat)
+    local windup, speed = AutoLineUps.GetSpinProfile(AutoLineUps.GetSpinStyle(cfg))
+    local lead = math.min(AutoLineUps.SpinReleaseLead, windup * 0.4)
+    AutoLineUps.BodyPose = finalPose
+    AutoLineUps.BodyLocked = false
+    local spin = {
+        position = position,
+        yaw = math.atan2(-flat.X, -flat.Z),
+        finalPose = finalPose,
+        duration = math.max(0.04, windup - lead),
+        windup = windup,
+        speed = speed,
+        -- Sample once per shot, not per frame, for continuous motion.
+        jitterAmplitude = math.rad(3 + math.random() * 4),
+        jitterFrequency = 1.5 + math.random() * 1.5,
+        jitterPhase = math.random() * 2 * math.pi,
+        jitterPhase2 = math.random() * 2 * math.pi,
+        hadBall = startedWithBall,
+        released = false,
+        finished = false,
+        start = nil,
+    }
+    AutoLineUps.WindupSpin = spin
+    AutoLineUps.Spinning = true
+    AutoLineUps.ApplyLineupAim()
+    spin.start = os.clock()
+end
+
+-- Run on the existing camera render step, with no extra persistent connection.
+function AutoLineUps.UpdateWindupSpin()
+    local spin = AutoLineUps.WindupSpin
+    if not spin or not spin.start then return end
+    if not spin.released then
+        local hasBall = HasBall()
+        if hasBall then
+            spin.hadBall = true
+        elseif spin.hadBall then
+            spin.released = true
+        end
+    end
+    if spin.finished then return end
+    local alpha = math.clamp((os.clock() - spin.start) / spin.duration, 0, 1)
+    if spin.released or not AutoLineUps.Config.spinBeforeShot or alpha >= 1 then
+        AutoLineUps.BodyPose = spin.finalPose
+        AutoLineUps.Spinning = false
+        spin.finished = true
+    else
+        local angle = AutoLineUps.GetSpinAngle(alpha, spin.speed) + AutoLineUps.GetSpinJitter(alpha, spin)
+        AutoLineUps.BodyPose = CFrame.new(spin.position) * CFrame.Angles(0, spin.yaw + angle, 0)
+    end
+end
+
+-- A cooldown can register well before the ball leaves. Keep the final aim
+-- through the remaining estimated wind-up even for ordinary non-flow shots.
+function AutoLineUps.WaitForWindupSpin(isCancelled)
+    local spin = AutoLineUps.WindupSpin
+    if not spin or not spin.start then return end
+    while not isCancelled() and AutoLineUps.WindupSpin == spin do
+        AutoLineUps.ApplyLineupAim()
+        if spin.released or not AutoLineUps.Config.spinBeforeShot
+            or os.clock() - spin.start >= spin.windup + 0.05 then break end
+        RunService.Heartbeat:Wait()
+    end
+    if not isCancelled() and AutoLineUps.WindupSpin == spin then
+        AutoLineUps.BodyPose = spin.finalPose
+        AutoLineUps.Spinning = false
+        spin.finished = true
+        AutoLineUps.ApplyLineupAim()
+    end
 end
 
 function AutoLineUps.AimCamera(pt, cfg)
@@ -5049,7 +5659,7 @@ function AutoLineUps.AimCamera(pt, cfg)
     local direction = pt.lookVector
 
     -- Preserve the existing optional accuracy setting, sampled once per entry.
-    if AutoLineUps.Config.useAccuracy and AutoLineUps.Config.accuracy < 100 then
+    if AutoLineUps.Config.shootingMode ~= "Aim Only" and AutoLineUps.Config.useAccuracy and AutoLineUps.Config.accuracy < 100 then
         local miss = 100 - AutoLineUps.Config.accuracy
         if math.random(1, 100) <= miss then
             local offset = (miss / 50) * 15
@@ -5097,8 +5707,15 @@ function AutoLineUps.UnlockMouse()
     end
 end
 
-function AutoLineUps.PerformAction(cfg, isCancelled)
+function AutoLineUps.PerformAction(cfg, isCancelled, onFirstDispatch)
+    if AutoLineUps.Config.shootingMode == "Aim Only" then return false end
     isCancelled = isCancelled or function() return shared.CancelAutoLineUps end
+    local dispatched = false
+    local function beforeDispatch()
+        if dispatched then return end
+        dispatched = true
+        if onFirstDispatch then onFirstDispatch() end
+    end
     local function executeSkillTrigger(name, key, isHold)
         local byteNet = ReplicatedStorage:FindFirstChild("ByteNetReliable")
         if byteNet then
@@ -5145,9 +5762,9 @@ function AutoLineUps.PerformAction(cfg, isCancelled)
                 pcall(function()
                     local VIM = game:GetService("VirtualInputManager")
                     if VIM then
-                        VIM:SendKeyEvent(true, key, false, game)
-                        task.delay(0.04, function()
-                            pcall(function() VIM:SendKeyEvent(false, key, false, game) end)
+                        AzlLife.Key(VIM, true, key, false, game)
+                        AzlLife.Delay(0.04, function()
+                            pcall(function() AzlLife.Key(VIM, false, key, false, game) end)
                         end)
                     end
                 end)
@@ -5161,6 +5778,7 @@ function AutoLineUps.PerformAction(cfg, isCancelled)
         end
         local delayAmount = cfg.followUpDelay or 0.1
 
+        beforeDispatch()
         BN_SendClientCFrame()
         executeSkillTrigger(cfg.skillName, cfg.requiredKey, false)
         task.wait(delayAmount)
@@ -5178,6 +5796,7 @@ function AutoLineUps.PerformAction(cfg, isCancelled)
     local cooldownDetected = false
     while tick() - startTime < 1.0 do
         if isCancelled() then return false end
+        beforeDispatch()
         BN_SendClientCFrame()
         executeSkillTrigger(cfg.skillName, cfg.requiredKey, false)
         if AutoLineUps.IsSkillOnCooldown(cfg.skillName) then
@@ -5268,6 +5887,11 @@ function AutoLineUps.IsLooseBallNear(radius)
 end
 
 function AutoLineUps.Execute(dt)
+    if not LineUpCreator or not LineUpCreator.ActivePitch
+        or LineUpCreator.PitchMap ~= Workspace:FindFirstChild("map") then
+        if AutoLineUps.CurrentPoint then AutoLineUps.SafeRestore() end
+        return
+    end
     if not AutoLineUps.IsHoldKeyActive() then
         if AutoLineUps.CurrentPoint then AutoLineUps.SafeRestore() end
         return
@@ -5284,6 +5908,21 @@ function AutoLineUps.Execute(dt)
         AutoLineUps.ReleasedPoint = nil
     end
     local hasBall = HasBall()
+    if AutoLineUps.Config.shootingMode == "Aim Only" then
+        -- One snap per entry. Restore mouse and movement immediately so the
+        -- player can correct the aim before manually using a skill.
+        if not hasBall or AutoLineUps.CalibrationAttempt then return end
+        local pt, cfg = AutoLineUps.GetActivePoint()
+        if not pt or not cfg or pt == AutoLineUps.ReleasedPoint then return end
+        AutoLineUps.SafeRestore()
+        if not AutoLineUps.AimCamera(pt, cfg) then return end
+        AutoLineUps.SafeRestore()
+        AutoLineUps.ReleasedPoint = pt
+        if AutoLineUps.Config.autoUpdateScoredLineups then
+            LineUpCreator.ArmCalibration(pt)
+        end
+        return
+    end
     local ballNear = false
     if not hasBall then
         if AutoLineUps.Config.nearBallStick then
@@ -5333,7 +5972,7 @@ function AutoLineUps.Execute(dt)
         AutoLineUps.NearBallWaitStart = AutoLineUps.NearBallWaitStart or tick()
     end
 
-    -- Center and freeze on entry, without auto-facing or a pre-shot aiming delay.
+    -- Center and freeze on entry; optional body spin occurs only when a shot is ready.
     if AutoLineUps.IsSkillOnCooldown(cfg.skillName) then return end
     if cfg.followUpSkill and AutoLineUps.IsSkillOnCooldown(cfg.followUpSkill) then return end
     if tick() - AutoLineUps.LastExecutionTime < 0.3 then return end
@@ -5387,6 +6026,8 @@ function AutoLineUps.Execute(dt)
     local generation = AutoLineUps.AimGeneration
     local function isCancelled()
         return not AutoLineUps.Enabled or shared.CancelAutoLineUps
+            or AutoLineUps.Config.shootingMode == "Aim Only"
+            or not LineUpCreator.ActivePitch or LineUpCreator.PitchMap ~= Workspace:FindFirstChild("map")
             or generation ~= AutoLineUps.AimGeneration
     end
     local isReoFlowLineup = cfg.isReoFlow
@@ -5394,7 +6035,7 @@ function AutoLineUps.Execute(dt)
     local actionConfirmed = false
     local workerDone = false
 
-    task.spawn(function()
+    AzlLife.Spawn(function()
         local cancelAnims = {
             ["134609545061747"] = true,
             ["128821996857876"] = true,
@@ -5425,7 +6066,9 @@ function AutoLineUps.Execute(dt)
         AutoLineUps.ApplyLineupAim()
         local isKill = (cfg.skillName == "skill4" and (AutoLineUps.CurrentStyle == "rin" or cfg.flow or AutoLineUps.CurrentReoSkill == "Kill."))
         -- PerformAction dispatches the first attempt synchronously.
-        actionConfirmed = AutoLineUps.PerformAction(cfg, isCancelled) == true
+        actionConfirmed = AutoLineUps.PerformAction(cfg, isCancelled, function()
+            AutoLineUps.BeginWindupSpin(cfg, startedWithBall)
+        end) == true
         if isCancelled() then return end
         -- A rejected early attempt should not consume the lineup or hold its pose.
         if not startedWithBall and not actionConfirmed then return end
@@ -5481,6 +6124,8 @@ function AutoLineUps.Execute(dt)
             end
         end
 
+        AutoLineUps.WaitForWindupSpin(isCancelled)
+
         if not isCancelled() and isReoFlowLineup then
             AutoLineUps.ReoFlowUsedThisCycle = true
             AutoLineUps.CreateMarkers()
@@ -5521,7 +6166,7 @@ function AutoLineUps.Start()
     AutoLineUps.ReoFlowUsedThisCycle = false
     AutoLineUps.CreateMarkers()
 
-    AutoLineUps.Connection = RunService.Heartbeat:Connect(function(dt)
+    AutoLineUps.Connection = AzlLife.Connect(RunService.Heartbeat, function(dt)
         if not AutoLineUps.Enabled then return end
         local newTeam = AutoLineUps.GetTeam()
         local newStyle = AutoLineUps.GetStyle()
@@ -5542,14 +6187,17 @@ function AutoLineUps.Start()
             AutoLineUps.LastFlowState = AutoLineUps.FlowState.HasFlow
             AutoLineUps.CreateMarkers()
         end
+        if AutoLineUps.CalibrationAttempt then LineUpCreator.TickCalibration() end
         AutoLineUps.Execute(dt)
     end)
     SafeNotify("Auto Line Ups Enabled", 2, "Enable")
 end
 
+AzlLife.RegisterStop(function() AutoLineUps.Stop() end)
 function AutoLineUps.Stop()
     StopAssistWalk()
     AutoLineUps.Enabled = false
+    AutoLineUps.CalibrationAttempt = nil
     AutoLineUps.MarkerGeneration = (AutoLineUps.MarkerGeneration or 0) + 1
     AutoLineUps.AnimLoopActive = false
     if AutoLineUps.Connection then
@@ -5562,6 +6210,7 @@ function AutoLineUps.Stop()
     end
     for _, m in pairs(AutoLineUps.Markers) do if m and m.Parent then m:Destroy() end end
     AutoLineUps.Markers = {}
+    AutoLineUps.MarkersByRecord = {}
     AutoLineUps.NewMarkerElements = {}
     AutoLineUps.CurrentPoint = nil
     AutoLineUps.SafeRestore()
@@ -5587,6 +6236,41 @@ Library:CreateDropdown(AutoLineUpsSection, {
     Default = AutoLineUps.Config.mode or "Old",
     Callback = function(v)
         AutoLineUps.Config.mode = v
+    end
+})
+
+Library:CreateDropdown(AutoLineUpsSection, {
+    Name = "Shooting Mode",
+    Options = { "Automatic Shooting", "Aim Only" },
+    Default = AutoLineUps.Config.shootingMode,
+    Callback = function(v)
+        if v ~= "Automatic Shooting" and v ~= "Aim Only" then return end
+        if AutoLineUps.Config.shootingMode == v then return end
+        AutoLineUps.Config.shootingMode = v
+        AutoLineUps.CalibrationAttempt = nil
+        AutoLineUps.ReleasedPoint = nil
+        shared.CancelAutoLineUps = true
+        AutoLineUps.SafeRestore()
+    end
+})
+
+Library:CreateToggle(AutoLineUpsSection, {
+    Name = "Update Lineup On Manual Goal",
+    Default = true,
+    Callback = function(v)
+        AutoLineUps.Config.autoUpdateScoredLineups = v
+        if not v then AutoLineUps.CalibrationAttempt = nil end
+    end
+})
+
+Library:CreateButton(AutoLineUpsSection, {
+    Name = "Cancel Selected Lineup",
+    Callback = function()
+        local a = AutoLineUps.CalibrationAttempt
+        if not a then SafeNotify("No lineup selected", 2); return end
+        AutoLineUps.CalibrationAttempt = nil
+        AutoLineUps.ReleasedPoint = a.point
+        SafeNotify("Calibration cancelled; lineup unchanged", 2)
     end
 })
 
@@ -5642,6 +6326,50 @@ Library:CreateSlider(AutoLineUpsSection, {
 })
 
 Library:CreateToggle(AutoLineUpsSection, {
+    Name = "Spin During Shot",
+    Default = true,
+    Callback = function(v) AutoLineUps.Config.spinBeforeShot = v end
+})
+
+Library:CreateSlider(AutoLineUpsSection, {
+    Name = "Global Spin Speed",
+    Min = 25,
+    Max = 400,
+    Default = 100,
+    Step = 5,
+    Suffix = "%",
+    Callback = function(v) AutoLineUps.Config.spinSpeed = v / 100 end
+})
+
+-- One speed override per character; zero inherits the global setting.
+-- Variant moves share the base character's profile and fixed wind-up timing.
+do
+    local cat = Window:CreateCategory(MainTab, "Lineup Spin Profiles")
+    local speedSection = Library:CreateSection(cat, "Character Speed (0 = Global)", "left")
+    local names = {
+        rin = "Rin", kaiser = "Kaiser / Mastery", sae = "Sae",
+        yukimiya = "Yukimiya", karasu = "Karasu", isagi = "Isagi",
+        barou = "Barou", bachira = "Bachira", kunigami = "Kunigami",
+        otoya = "Otoya", kiyora = "Kiyora", shidou = "Shidou",
+    }
+    local keys = {}
+    for key in pairs(names) do
+        if AutoLineUps.StylesConfig[key] then table.insert(keys, key) end
+    end
+    table.sort(keys, function(a, b) return names[a] < names[b] end)
+    for _, key in ipairs(keys) do
+        local style = key
+        local profile = {speed = 0}
+        AutoLineUps.Config.spinProfiles[style] = profile
+        Library:CreateSlider(speedSection, {
+            Name = names[style] .. " Spin Speed",
+            Min = 0, Max = 400, Default = 0, Step = 25, Suffix = "%",
+            Callback = function(v) profile.speed = v / 100 end
+        })
+    end
+end
+
+Library:CreateToggle(AutoLineUpsSection, {
     Name = "Use Accuracy",
     Default = false,
     Callback = function(v) AutoLineUps.Config.useAccuracy = v end
@@ -5655,18 +6383,6 @@ Library:CreateSlider(AutoLineUpsSection, {
     Step = 1,
     Suffix = "%",
     Callback = function(v) AutoLineUps.Config.accuracy = v end
-})
-
-AutoLineUps.DisableBasicToggle = Library:CreateToggle(AutoLineUpsSection, {
-    Name = "Disable Basic Lineups",
-    Default = AutoLineUps.Config.disableBasicLineups or false,
-    Callback = function(v)
-        AutoLineUps.UserChangedDisableBasic = true
-        AutoLineUps.Config.disableBasicLineups = v
-        if AutoLineUps.Enabled then
-            AutoLineUps.CreateMarkers()
-        end
-    end
 })
 
 AutoLineUps.DisableRegularInFlowToggle = Library:CreateToggle(AutoLineUpsSection, {
@@ -5685,7 +6401,14 @@ LineUpCreator = {
     Connection = nil,
     LatestLineUp = nil,
     CustomLineUps = {},
-    ConfigPath = "EvoHubAlpha/lineups.json",
+    ConfigPath = nil,
+    ActivePitch = nil,
+    PitchMap = nil,
+    PitchDistance = nil,
+    PitchFiles = {
+        ["6v6"] = "EvoHubAlpha/lineups_6v6.json",
+        ["11v11"] = "EvoHubAlpha/lineups_11v11.json",
+    },
     SkillAnimations = {
         ["100709498654724"] = "kaiser",
         ["113561329577143"] = "rin",
@@ -5725,100 +6448,147 @@ LineUpCreator = {
     ShotTime = 0,
 }
 
-function LineUpCreator.LoadConfig()
-    if not ExecutorCaps.Files then return end
-    pcall(function()
-        LineUpCreator.CustomLineUps = {}
-        local duplicateBuckets = {}
-        local function bucketKey(x, y, z)
-            return x .. ":" .. y .. ":" .. z
+-- The two coordinate sets share a midfield but differ by 264 studs per end.
+-- Infer the pitch from two opposing goal/end-wall positions, never player count.
+function LineUpCreator.DetectPitch()
+    local map = Workspace:FindFirstChild("map")
+    if not map then return nil, nil, nil end
+    local goals, walls = {}, {}
+    local function add(target, pos)
+        if math.abs(pos.X + 538) <= 120 and pos.Y >= -30 and pos.Y <= 180
+            and math.abs(pos.Z - 1274) >= 300 and math.abs(pos.Z - 1274) <= 850 then
+            target[#target + 1] = pos.Z
         end
-
-        local function addIfUnique(lineup)
-            local styleBuckets = duplicateBuckets[lineup.style]
-            if not styleBuckets then
-                styleBuckets = {}
-                duplicateBuckets[lineup.style] = styleBuckets
+    end
+    local barrier = map:FindFirstChild("barriar")
+    for _, obj in ipairs(map:GetDescendants()) do
+        local name = obj.Name:lower()
+        local goalName = (name:find("goal", 1, true) or name:find("net", 1, true))
+            and not name:find("box", 1, true) and not name:find("area", 1, true)
+            and not name:find("keeper", 1, true) and not name:find("trigger", 1, true)
+        if goalName then
+            if obj:IsA("BasePart") then
+                if obj.Size.X <= 240 and obj.Size.Z <= 120 then add(goals, obj.Position) end
+            elseif obj:IsA("Model") then
+                local cf, size = obj:GetBoundingBox()
+                if size.X <= 240 and size.Z <= 120 then add(goals, cf.Position) end
             end
-            local buckets = styleBuckets[lineup.team]
-            if not buckets then
-                buckets = {}
-                styleBuckets[lineup.team] = buckets
-            end
-            local pos = lineup.targetPosition
-            local x, y, z = math.floor(pos.X), math.floor(pos.Y), math.floor(pos.Z)
-            for dx = -1, 1 do
-                for dy = -1, 1 do
-                    for dz = -1, 1 do
-                        local nearby = buckets[bucketKey(x + dx, y + dy, z + dz)]
-                        if nearby then
-                            for _, other in ipairs(nearby) do
-                                local ox, oy, oz = other.X - pos.X, other.Y - pos.Y, other.Z - pos.Z
-                                if ox * ox + oy * oy + oz * oz < 1 then return end
-                            end
-                        end
+        end
+        if obj:IsA("BasePart") and barrier and obj:IsDescendantOf(barrier) then
+            local cf, size = obj.CFrame, obj.Size
+            -- World-aligned horizontal extents also support rotated barrier parts.
+            local width = math.abs(cf.RightVector.X)*size.X + math.abs(cf.UpVector.X)*size.Y + math.abs(cf.LookVector.X)*size.Z
+            local depth = math.abs(cf.RightVector.Z)*size.X + math.abs(cf.UpVector.Z)*size.Y + math.abs(cf.LookVector.Z)*size.Z
+            if width >= 400 and depth <= 40 then add(walls, obj.Position) end
+        end
+    end
+    local function classify(points)
+        local small, large, sd, ld = false, false, nil, nil
+        local low, high = {}, {}
+        for _, z in ipairs(points) do
+            if z < 1274 then low[#low + 1] = z else high[#high + 1] = z end
+        end
+        for _, a in ipairs(low) do
+            for _, b in ipairs(high) do
+                local d = b - a
+                if math.abs((a + b)/2 - 1274) <= 100 then
+                    if d >= 650 and d <= 1050 then
+                        small, sd = true, d
+                    elseif d >= 1180 and d <= 1600 then
+                        large, ld = true, d
                     end
                 end
             end
-            local key = bucketKey(x, y, z)
-            if not buckets[key] then buckets[key] = {} end
-            table.insert(buckets[key], pos)
-            table.insert(LineUpCreator.CustomLineUps, lineup)
         end
+        if small and large then return nil, nil, true end
+        if small then return "6v6", sd, false end
+        if large then return "11v11", ld, false end
+        return nil, nil, false
+    end
+    local mode, distance, ambiguous = classify(goals)
+    if ambiguous then return nil, nil, map end
+    local wallMode, wallDistance, wallAmbiguous = classify(walls)
+    if mode and wallMode and mode ~= wallMode then return nil, nil, map end
+    if not mode and not wallAmbiguous then mode, distance = wallMode, wallDistance end
+    return mode, distance, map
+end
 
-        local function loadFile(path)
-            local content = readfile(path)
-            local data = HttpService:JSONDecode(content)
-            if data then
-                for _, lineup in ipairs(data) do
-                    if lineup.style == "masterykaiser" then
-                        lineup.style = "kaiser"
-                    elseif lineup.style == "masterykaiser_flow" then
-                        lineup.style = "kaiser_flow"
-                    end
-
-                    addIfUnique(lineup)
-                end
+function LineUpCreator.LoadConfig(mode, map, distance)
+    -- Clear the previous pitch before attempting to read the next one.
+    AutoLineUps.CalibrationAttempt = nil
+    AutoLineUps.SafeRestore()
+    AutoLineUps.ReleasedPoint = nil
+    AutoLineUps.NearBallBlocked = false
+    LineUpCreator.CustomLineUps = {}
+    LineUpCreator.LatestLineUp = nil
+    LineUpCreator.LastShotData = nil
+    LineUpCreator.WaitingForGoal = false
+    LineUpCreator.ShotTime = -1
+    LineUpCreator.ActivePitch = nil
+    LineUpCreator.ConfigPath = nil
+    LineUpCreator.PitchMap = map
+    LineUpCreator.PitchDistance = distance
+    LineUpCreator.ApplyCustomLineUps()
+    if AutoLineUps.Enabled then AutoLineUps.CreateMarkers() end
+    local path = mode and LineUpCreator.PitchFiles[mode]
+    local success, data = false, nil
+    if ExecutorCaps.Files and path then
+        success, data = pcall(function()
+            if not isfile(path) then error("Missing " .. path) end
+            return HttpService:JSONDecode(readfile(path))
+        end)
+    end
+    if success and type(data) == "table" then
+        local function validVector(v)
+            return type(v) == "table" and type(v.X) == "number" and type(v.Y) == "number" and type(v.Z) == "number"
+        end
+        local valid = true
+        for _, lineup in ipairs(data) do
+            if type(lineup) ~= "table" or type(lineup.style) ~= "string"
+                or (lineup.team ~= "A" and lineup.team ~= "B")
+                or not validVector(lineup.targetPosition) or not validVector(lineup.mouseTargetPosition)
+                or (lineup.lookVector ~= nil and not validVector(lineup.lookVector)) then
+                valid = false; break
             end
         end
-
-        if isfile(LineUpCreator.ConfigPath) then
-            pcall(loadFile, LineUpCreator.ConfigPath)
-        end
-
-        if isfolder("EvoHubAlpha") then
-            for _, file in ipairs(listfiles("EvoHubAlpha")) do
-                local name = file:match("([^/\\]+)$")
-                if name and name:match("^lineups.*%.json$") and file ~= LineUpCreator.ConfigPath and file ~= "EvoHubAlpha\\lineups.json" and file ~= "EvoHubAlpha/lineups.json" then
-                    pcall(loadFile, file)
-                end
+        if valid then
+            for _, lineup in ipairs(data) do
+                if lineup.style == "masterykaiser" then lineup.style = "kaiser"
+                elseif lineup.style == "masterykaiser_flow" then lineup.style = "kaiser_flow" end
             end
+            LineUpCreator.CustomLineUps = data
+            LineUpCreator.ActivePitch = mode
+            LineUpCreator.ConfigPath = path
+            LineUpCreator.ApplyCustomLineUps()
+            SafeNotify(string.format("%s: %d saved lineups loaded", mode, #data), 3)
+        else
+            SafeNotify("Invalid lineup file: " .. path, 3)
         end
-
-        if isfile("lineups.json") then
-            pcall(loadFile, "lineups.json")
-        end
-
-        LineUpCreator.ApplyCustomLineUps()
-
-        if #LineUpCreator.CustomLineUps > 0 and not AutoLineUps.UserChangedDisableBasic then
-            AutoLineUps.Config.disableBasicLineups = true
-            if AutoLineUps.DisableBasicToggle and AutoLineUps.DisableBasicToggle.SetValue then
-                AutoLineUps.DisableBasicToggle:SetValue(true)
-            end
-            if AutoLineUps.Enabled then
-                AutoLineUps.CreateMarkers()
-            end
-        end
-    end)
+    elseif mode then
+        SafeNotify("Lineups unavailable: " .. path, 3)
+    else
+        SafeNotify("Pitch unknown: lineups paused", 3)
+    end
+    if AutoLineUps.Enabled then AutoLineUps.CreateMarkers() end
     if LineUpCreator.RefreshDropdown then LineUpCreator.RefreshDropdown() end
 end
 
+function LineUpCreator.RefreshPitch(force)
+    local ok, mode, distance, map = pcall(LineUpCreator.DetectPitch)
+    if not ok then mode, distance, map = nil, nil, Workspace:FindFirstChild("map") end
+    if force or mode ~= LineUpCreator.LastDetectedPitch or map ~= LineUpCreator.PitchMap then
+        LineUpCreator.LastDetectedPitch = mode
+        LineUpCreator.LoadConfig(mode, map, distance)
+    end
+end
+
 function LineUpCreator.SaveConfig()
-    if not ExecutorCaps.Files then return end
+    local path = LineUpCreator.ConfigPath
+    if not ExecutorCaps.Files or not path or not LineUpCreator.ActivePitch
+        or LineUpCreator.PitchMap ~= Workspace:FindFirstChild("map") then return end
     pcall(function()
         if not isfolder("EvoHubAlpha") then makefolder("EvoHubAlpha") end
-        writefile(LineUpCreator.ConfigPath, HttpService:JSONEncode(LineUpCreator.CustomLineUps))
+        writefile(path, HttpService:JSONEncode(LineUpCreator.CustomLineUps))
     end)
 end
 
@@ -5843,6 +6613,7 @@ function LineUpCreator.ApplyCustomLineUps()
                 lookVector = lineup.lookVector and
                     Vector3.new(lineup.lookVector.X, lineup.lookVector.Y, lineup.lookVector.Z) or nil,
                 isCustom = true,
+                savedRecord = lineup,
             })
         end
     end
@@ -5931,7 +6702,266 @@ function LineUpCreator.HasFlow()
     return AutoLineUps.FlowState.HasFlow or flowObj.Value >= 100
 end
 
+-- Manual calibration is independent of the new-lineup recorder. The selected
+-- marker carries the exact JSON record, not a nearest-neighbour lookup.
+function LineUpCreator.CalibrationGoalLabel()
+    local gui = Player:FindFirstChild("PlayerGui")
+    local stats = gui and gui:FindFirstChild("playerstatsUI")
+    local frame = stats and stats:FindFirstChild("Frame")
+    local img = frame and frame:FindFirstChild("ImageLabel3")
+    local label = img and img:FindFirstChild("goname")
+    if not label or not (label:IsA("TextLabel") or label:IsA("TextButton")) then return nil, false, "" end
+    local visible = true
+    local node = label
+    while node and node ~= gui do
+        if node:IsA("GuiObject") and not node.Visible then visible = false end
+        if node:IsA("LayerCollector") and not node.Enabled then visible = false end
+        node = node.Parent
+    end
+    return label, visible, label.Text
+end
+
+function LineUpCreator.CalibrationStyle(record)
+    local style = record.style
+    if record.isFlow and not string.find(style, "_flow", 1, true) then style = style .. "_flow" end
+    return style
+end
+
+-- The pitch detector and symmetric goalboxes use this common midfield.
+-- Rotate 180 degrees about Y, not a single-axis reflection (curve handedness).
+function LineUpCreator.CalibrationMirror(v, direction)
+    if not v then return nil end
+    if direction then return {X = -v.X, Y = v.Y, Z = -v.Z} end
+    return {X = -1076 - v.X, Y = v.Y, Z = 2548 - v.Z}
+end
+
+function LineUpCreator.CalibrationPair(record)
+    if not record or not record.lookVector then return nil end
+    local function distance(a, b)
+        if not a or not b then return math.huge end
+        return math.sqrt((a.X-b.X)^2 + (a.Y-b.Y)^2 + (a.Z-b.Z)^2)
+    end
+    local function bestFor(row)
+        local p = LineUpCreator.CalibrationMirror(row.targetPosition)
+        local m = LineUpCreator.CalibrationMirror(row.mouseTargetPosition)
+        local l = LineUpCreator.CalibrationMirror(row.lookVector, true)
+        local best, bestScore, second = nil, math.huge, math.huge
+        for _, candidate in ipairs(LineUpCreator.CustomLineUps) do
+            if candidate.team ~= row.team and LineUpCreator.CalibrationStyle(candidate) == LineUpCreator.CalibrationStyle(row) then
+                local dp = distance(p, candidate.targetPosition)
+                local dl = distance(l, candidate.lookVector)
+                local dm = distance(m, candidate.mouseTargetPosition)
+                -- Do not replace a nearby shot with a different trajectory.
+                if dp <= 12 and dl <= 0.14 and dm <= 40 then
+                    local score = dp + 45 * dl + 0.12 * dm
+                    if score < bestScore then
+                        second, bestScore, best = bestScore, score, candidate
+                    elseif score < second then second = score end
+                end
+            end
+        end
+        -- Ambiguous neighbours stay independent.
+        if best and second - bestScore >= 1 then return best end
+        return nil
+    end
+    local partner = bestFor(record)
+    if partner and bestFor(partner) == record then return partner end
+    return nil
+end
+
+function LineUpCreator.ArmCalibration(pt)
+    local record = pt.savedRecord
+    if not record or not table.find(LineUpCreator.CustomLineUps, record) then return end
+    local label, visible, text = LineUpCreator.CalibrationGoalLabel()
+    local anim = LineUpCreator.GetCurrentAnimationId()
+    AutoLineUps.CalibrationAttempt = {
+        point = pt, record = record, partner = LineUpCreator.CalibrationPair(record), style = LineUpCreator.CalibrationStyle(record),
+        team = record.team, pitch = LineUpCreator.ActivePitch, map = LineUpCreator.PitchMap,
+        path = LineUpCreator.ConfigPath, character = Player.Character,
+        priorAnim = anim, goalLabel = label, goalVisible = visible, goalText = text,
+        hadBall = HasBall(),
+    }
+    local cam = Workspace.CurrentCamera
+    local a = AutoLineUps.CalibrationAttempt
+    local root = a.character and a.character:FindFirstChild("HumanoidRootPart")
+    a.lastPosition = root and root.Position
+    a.lastMouse = LineUpCreator.GetMouseTarget()
+    a.lastLook = cam and cam.CFrame.LookVector
+    SafeNotify("Lineup selected: " .. record.style .. " " .. record.team .. (a.partner and " (A+B linked; score to save)" or " (no safe opposite match; score to save)"), 3)
+end
+
+function LineUpCreator.CommitCalibration(a)
+    if a.pitch ~= LineUpCreator.ActivePitch or a.map ~= LineUpCreator.PitchMap
+        or a.map ~= Workspace:FindFirstChild("map") or a.path ~= LineUpCreator.ConfigPath
+        or not table.find(LineUpCreator.CustomLineUps, a.record) or not a.position or not a.mouse or not a.look
+        or not ExecutorCaps.Files or not a.path then return false end
+    local row, pt = a.record, a.point
+    local partner = a.partner
+    if partner and (not table.find(LineUpCreator.CustomLineUps, partner)
+        or LineUpCreator.CalibrationPair(row) ~= partner) then partner = nil end
+    local changes = {}
+    local function stage(record, pos, mouse, look)
+        changes[#changes + 1] = {record = record, pos = record.targetPosition,
+            mouse = record.mouseTargetPosition, look = record.lookVector}
+        local function rounded(v) return math.floor(v * 100 + 0.5) / 100 end
+        record.targetPosition = {X = rounded(pos.X), Y = record.targetPosition.Y, Z = rounded(pos.Z)}
+        record.mouseTargetPosition = {X = rounded(mouse.X), Y = rounded(mouse.Y), Z = rounded(mouse.Z)}
+        record.lookVector = {X = look.X, Y = look.Y, Z = look.Z}
+    end
+    stage(row, a.position, a.mouse, a.look)
+    if partner then
+        stage(partner, LineUpCreator.CalibrationMirror(row.targetPosition),
+            LineUpCreator.CalibrationMirror(row.mouseTargetPosition), LineUpCreator.CalibrationMirror(row.lookVector, true))
+    end
+    local oldFile, wrote = nil, false
+    local ok, err = pcall(function()
+        oldFile = readfile(a.path)
+        -- Keep the previous JSON so a bad correction can be undone.
+        writefile(a.path .. ".bak", oldFile)
+        if readfile(a.path .. ".bak") ~= oldFile then error("Backup verification failed") end
+        local encoded = HttpService:JSONEncode(LineUpCreator.CustomLineUps)
+        wrote = true
+        writefile(a.path, encoded)
+        if readfile(a.path) ~= encoded then error("Lineup write verification failed") end
+    end)
+    if not ok then
+        for _, change in ipairs(changes) do
+            change.record.targetPosition, change.record.mouseTargetPosition, change.record.lookVector = change.pos, change.mouse, change.look
+        end
+        if wrote and oldFile then pcall(writefile, a.path, oldFile) end
+        warn("[Lineup calibration] " .. tostring(err))
+        return false
+    end
+    local function refresh(point, record)
+        point.targetPosition = Vector3.new(record.targetPosition.X, record.targetPosition.Y, record.targetPosition.Z)
+        point.mouseTargetPosition = Vector3.new(record.mouseTargetPosition.X, record.mouseTargetPosition.Y, record.mouseTargetPosition.Z)
+        point.lookAtHeight = record.mouseTargetPosition.Y
+        point.lookVector = Vector3.new(record.lookVector.X, record.lookVector.Y, record.lookVector.Z)
+    end
+    refresh(pt, row)
+    AutoLineUps.SetManualMiss(row, false)
+    if partner then
+        local cfg = AutoLineUps.StylesConfig and AutoLineUps.StylesConfig[LineUpCreator.CalibrationStyle(partner)]
+        for _, point in ipairs(cfg and cfg.points[partner.team] or {}) do
+            if point.savedRecord == partner then refresh(point, partner) end
+        end
+        AutoLineUps.SetManualMiss(partner, false)
+    end
+    a.mirrored = partner ~= nil
+    if AutoLineUps.Enabled then AutoLineUps.CreateMarkers() end
+    return true
+end
+
+function LineUpCreator.TickCalibration()
+    local a = AutoLineUps.CalibrationAttempt
+    if not a then return end
+    local function finish(message)
+        AutoLineUps.CalibrationAttempt = nil
+        if message then SafeNotify(message, 3) end
+    end
+    local function retry(message, missed)
+        if missed and a.releasedAt then AutoLineUps.SetManualMiss(a.record, true) end
+        -- Keep the selected record, discard only this shot's measurements.
+        a.animAt, a.delay, a.position, a.mouse, a.look = nil, nil, nil, nil, nil
+        a.captured, a.releasedAt = nil, nil
+        a.lastPosition, a.lastMouse, a.lastLook = nil, nil, nil
+        a.priorAnim = LineUpCreator.GetCurrentAnimationId()
+        a.hadBall = HasBall()
+        if message then SafeNotify(message .. "; lineup still selected", 3) end
+    end
+    local now = tick()
+    if AutoLineUps.Config.shootingMode ~= "Aim Only" or not AutoLineUps.Config.autoUpdateScoredLineups
+        or a.pitch ~= LineUpCreator.ActivePitch or a.map ~= LineUpCreator.PitchMap
+        or a.map ~= Workspace:FindFirstChild("map") or a.path ~= LineUpCreator.ConfigPath
+        or a.character ~= Player.Character or a.team ~= AutoLineUps.GetTeam()
+        or not table.find(LineUpCreator.CustomLineUps, a.record) then finish(); return end
+    local label, visible, text = LineUpCreator.CalibrationGoalLabel()
+    local freshGoal = label and visible and text ~= "" and
+        (label ~= a.goalLabel or not a.goalVisible or text ~= a.goalText)
+    a.goalLabel, a.goalVisible, a.goalText = label, visible, text
+    local hasBall = HasBall()
+    if not a.releasedAt then
+        local root = a.character and a.character:FindFirstChild("HumanoidRootPart")
+        local cam = Workspace.CurrentCamera
+        if not root or not cam then finish(); return end
+        -- The original marker is only an identity anchor. Movement and time
+        -- spent adjusting do not change the record selected for calibration.
+        local anim, style = LineUpCreator.GetCurrentAnimationId()
+        if not anim then a.priorAnim = nil end
+        -- Match the actual skill, including normal/Flow variants. Shared
+        -- animation variants use the existing recorder's cooldown rule.
+        if anim == "98869531447623" and style == "barou" and LineUpCreator.IsTspecialerOnCooldown() then style = "barou_curve" end
+        if anim == "114955963969575" and style == "kiyora" and LineUpCreator.IsTspecialerOnCooldown() then style = "kiyora_strong" end
+        if not a.animAt and anim and anim ~= a.priorAnim and style == a.style and a.hadBall then
+            a.animAt = now
+            a.delay = LineUpCreator.AnimationDelays[anim] or 0
+            -- Match the existing recorder's sampling: last pre-animation
+            -- frame for instant skills, delayed frame for wind-up skills.
+            a.position = a.lastPosition or root.Position
+            a.mouse = a.lastMouse or LineUpCreator.GetMouseTarget()
+            a.look = a.lastLook or cam.CFrame.LookVector
+            a.captured = a.delay == 0
+        end
+        if a.animAt and not a.captured and now - a.animAt >= a.delay then
+            a.position = root.Position
+            a.mouse = LineUpCreator.GetMouseTarget()
+            a.look = cam.CFrame.LookVector
+            a.captured = true
+        end
+        if hasBall then
+            if a.animAt and now - a.animAt > 5 then
+                retry("Shot did not release")
+            elseif not a.animAt then
+                a.lastPosition = root.Position
+                a.lastMouse = LineUpCreator.GetMouseTarget()
+                a.lastLook = cam.CFrame.LookVector
+                a.priorAnim = anim
+            end
+            a.hadBall = true
+            return
+        end
+        if not a.animAt or not a.captured or not a.position or not a.mouse or not a.look then
+            if a.hadBall or a.animAt then
+                retry("No matching manual shot captured; no changes")
+            else
+                a.priorAnim = anim
+            end
+            a.hadBall = false
+            return
+        end
+        a.hadBall = false
+        a.releasedAt = now
+        -- The original creator may also be enabled; suppress its duplicate
+        -- capture only for this specific calibration style and time window.
+        LineUpCreator.CalibrationSuppressStyle = a.style
+        LineUpCreator.CalibrationSuppressUntil = now + 8
+    end
+    if freshGoal then
+        local mine = text == Player.Name or (NameProtect and NameProtect.Enabled and text == NameProtect.FakeName)
+        if mine and LineUpCreator.CommitCalibration(a) then
+            AutoLineUps.ReleasedPoint = a.point
+            finish("Goal confirmed: " .. a.pitch .. (a.mirrored and " A+B lineups updated" or " " .. a.team .. " lineup updated (no safe opposite match)"))
+        elseif mine then
+            retry("Goal confirmed, but save failed; no changes")
+        else
+            retry("Different scorer; no changes", true)
+        end
+        return
+    end
+    local folder = ReplicatedStorage:FindFirstChild("workspace")
+    local holder = folder and folder:FindFirstChild("ballHolder")
+    if holder and holder:IsA("ObjectValue") and holder.Value then
+        retry("Possession changed; no changes", true)
+    elseif hasBall or now - a.releasedAt > 8 then
+        retry("No confirmed goal; no changes", true)
+    end
+end
+
 function LineUpCreator.OnShotDetected(styleName, savedPosition, savedMouseTarget, savedLookVector)
+    local calibration = AutoLineUps.CalibrationAttempt
+    if (calibration and calibration.style == styleName)
+        or (LineUpCreator.CalibrationSuppressStyle == styleName and tick() < (LineUpCreator.CalibrationSuppressUntil or 0)) then return end
+    if not LineUpCreator.ActivePitch or LineUpCreator.PitchMap ~= Workspace:FindFirstChild("map") then return end
     local team = AutoLineUps.GetTeam()
     local isFlow = string.find(styleName, "_flow") ~= nil
     if not savedPosition or not savedMouseTarget or not team then return end
@@ -5948,7 +6978,7 @@ function LineUpCreator.OnShotDetected(styleName, savedPosition, savedMouseTarget
     LineUpCreator.WaitingForGoal = true
     LineUpCreator.ShotTime = tick()
 
-    task.spawn(function()
+    AzlLife.Spawn(function()
         local myShotTime = LineUpCreator.ShotTime
         for _ = 1, 12 do
             task.wait(0.5)
@@ -5967,6 +6997,9 @@ function LineUpCreator.OnShotDetected(styleName, savedPosition, savedMouseTarget
 end
 
 function LineUpCreator.SaveLatest()
+    if not LineUpCreator.ActivePitch or LineUpCreator.PitchMap ~= Workspace:FindFirstChild("map") then
+        SafeNotify("Pitch unknown: cannot save lineups", 2); return
+    end
     if not LineUpCreator.LatestLineUp then
         SafeNotify("No lineup to save!", 2)
         return
@@ -5987,6 +7020,7 @@ function LineUpCreator.SaveLatest()
             lookVector = lineup.lookVector and Vector3.new(lineup.lookVector.X, lineup.lookVector.Y, lineup.lookVector.Z) or
                 nil,
             isCustom = true,
+            savedRecord = lineup,
         })
     end
     SafeNotify("LineUp saved: " .. lineup.style .. " " .. lineup.team, 3)
@@ -6037,6 +7071,8 @@ function LineUpCreator.Start()
     local animStartTime, coordsSaved = 0, false
     local lastGoodTarget, lastGoodLookVector, lastGoodPosition = nil, nil, nil
     local kiyoraStrongSoundDetected = false
+    local recordedPitch = LineUpCreator.ActivePitch
+    local recordedMap = LineUpCreator.PitchMap
     local soundConns = {}
 
     local function hookHRP(hrp)
@@ -6048,10 +7084,10 @@ function LineUpCreator.Start()
                 local sid = tostring(s.SoundId or "")
                 if sid:find("133444704350985") then
                     kiyoraStrongSoundDetected = true
-                    local pConn = s.Played:Connect(function()
+                    local pConn = AzlLife.Connect(s.Played, function()
                         kiyoraStrongSoundDetected = true
                     end)
-                    local propConn = s:GetPropertyChangedSignal("IsPlaying"):Connect(function()
+                    local propConn = AzlLife.Connect(s:GetPropertyChangedSignal("IsPlaying"), function()
                         if s.IsPlaying then kiyoraStrongSoundDetected = true end
                     end)
                     table.insert(soundConns, pConn)
@@ -6060,12 +7096,12 @@ function LineUpCreator.Start()
             end
         end
         for _, s in ipairs(hrp:GetChildren()) do checkSound(s) end
-        local cAdded = hrp.ChildAdded:Connect(checkSound)
+        local cAdded = AzlLife.Connect(hrp.ChildAdded, checkSound)
         table.insert(soundConns, cAdded)
     end
 
     LineUpCreator.SoundConns = soundConns
-    LineUpCreator.CharAddedConn = Player.CharacterAdded:Connect(function(newChar)
+    LineUpCreator.CharAddedConn = AzlLife.Connect(Player.CharacterAdded, function(newChar)
         local hrp = newChar:WaitForChild("HumanoidRootPart", 5)
         if hrp then hookHRP(hrp) end
     end)
@@ -6073,8 +7109,16 @@ function LineUpCreator.Start()
         hookHRP(Player.Character.HumanoidRootPart)
     end
 
-    LineUpCreator.Connection = RunService.Heartbeat:Connect(function()
+    LineUpCreator.Connection = AzlLife.Connect(RunService.Heartbeat, function()
         if not LineUpCreator.Enabled then return end
+        if recordedPitch ~= LineUpCreator.ActivePitch or recordedMap ~= LineUpCreator.PitchMap then
+            recordedPitch, recordedMap = LineUpCreator.ActivePitch, LineUpCreator.PitchMap
+            lastAnimId, lastAnimStyle = nil, nil
+            savedPosition, savedMouseTarget, savedLookVector = nil, nil, nil
+            lastGoodTarget, lastGoodLookVector, lastGoodPosition = nil, nil, nil
+            coordsSaved, hadBall = false, HasBall()
+        end
+        if not recordedPitch then return end
         local hasBall = HasBall()
         local animId, animStyle = LineUpCreator.GetCurrentAnimationId()
 
@@ -6177,6 +7221,7 @@ function LineUpCreator.Start()
     SafeNotify("LineUp Creator Enabled", 3, "Enable")
 end
 
+AzlLife.RegisterStop(function() if LineUpCreator.Enabled or LineUpCreator.enabled then LineUpCreator.Stop() end end)
 function LineUpCreator.Stop()
     LineUpCreator.Enabled = false
     if LineUpCreator.Connection then
@@ -6194,7 +7239,18 @@ function LineUpCreator.Stop()
     SafeNotify("LineUp Creator Disabled", 2, "Disable")
 end
 
-pcall(function() LineUpCreator.LoadConfig() end)
+pcall(function() LineUpCreator.RefreshPitch(true) end)
+-- Poll at a low frequency; no JSON parsing or marker rebuild on an unchanged pitch.
+AzlLife.Spawn(function()
+    while AzlLife.Active do
+        task.wait(3)
+        if AzlLife.Active then LineUpCreator.RefreshPitch(false) end
+    end
+end)
+Library:CreateButton(AutoLineUpsSection, {
+    Name = "Recheck Pitch / Reload JSON",
+    Callback = function() LineUpCreator.RefreshPitch(true) end
+})
 
 Library:CreateToggle(LineUpCreatorSection, {
     Name = "LineUp Creator",
@@ -6250,24 +7306,15 @@ local LineUpDropdown = Library:CreateDropdown(LineUpCreatorSection, {
         SelectedLineUpIndex = displayIdx and LineUpIndexMap[displayIdx]
         if SelectedLineUpIndex and LineUpCreator.CustomLineUps[SelectedLineUpIndex] then
             local lineup = LineUpCreator.CustomLineUps[SelectedLineUpIndex]
-            local lineupPos = Vector3.new(lineup.targetPosition.X, lineup.targetPosition.Y, lineup.targetPosition.Z)
-            for _, marker in pairs(AutoLineUps.Markers) do
-                if marker and marker.Parent then
-                    local markerPos = AutoLineUps.GetMarkerPosition(marker)
-                    if (Vector3.new(markerPos.X, 3, markerPos.Z) - lineupPos).Magnitude < 2 then
-                        local origColor = marker:GetAttribute("BaseColor")
-                        if not origColor and marker:IsA("BasePart") then origColor = marker.Color end
-                        origColor = origColor or Color3.fromRGB(70, 190, 255)
-                        AutoLineUps.SetMarkerColor(marker, Color3.fromRGB(0, 255, 0))
-                        task.delay(0.3, function()
-                            if marker and marker.Parent then AutoLineUps.SetMarkerColor(marker, Color3.fromRGB(0, 255, 0)) end
-                        end)
-                        task.delay(0.6, function()
-                            if marker and marker.Parent then AutoLineUps.SetMarkerColor(marker, origColor) end
-                        end)
-                        break
+            local marker = AutoLineUps.MarkersByRecord[lineup]
+            if marker and marker.Parent then
+                AutoLineUps.SetMarkerColor(marker, Color3.fromRGB(0, 255, 0))
+                AzlLife.Delay(0.6, function()
+                    if marker and marker.Parent then
+                        local baseColor = marker:GetAttribute("BaseColor")
+                        if baseColor then AutoLineUps.SetMarkerColor(marker, AutoLineUps.ManualMarkerColor(lineup, baseColor)) end
                     end
-                end
+                end)
             end
         end
     end
@@ -6281,7 +7328,7 @@ LineUpCreator.RefreshDropdown = function()
     end
 end
 
-Player:GetAttributeChangedSignal("style"):Connect(function()
+AzlLife.Connect(Player:GetAttributeChangedSignal("style"), function()
     if LineUpCreator.RefreshDropdown then LineUpCreator.RefreshDropdown() end
 end)
 
@@ -6406,7 +7453,7 @@ function OffBallAwk.ProcessDefense()
                 if OffBallAwk.lastBallOwnerTeam and myTeam and OffBallAwk.lastBallOwnerTeam ~= "lobby" and myTeam ~= "lobby" and OffBallAwk.lastBallOwnerTeam ~= myTeam then
                     if (not OffBallAwk.GoalboxOnly or OffBallAwk.IsInGoalbox(hrp.Position, myTeam)) and tick() - OffBallAwk.LastDefenseTime > 2 then
                         OffBallAwk.LastDefenseTime = tick()
-                        task.spawn(OffBallAwk.SpamBaseAwaken)
+                        AzlLife.Spawn(OffBallAwk.SpamBaseAwaken)
                     end
                 end
             end
@@ -6416,10 +7463,11 @@ end
 
 function OffBallAwk.Start()
     OffBallAwk.Enabled = true
-    OffBallAwk.Connection = RunService.Heartbeat:Connect(OffBallAwk.ProcessDefense)
+    OffBallAwk.Connection = AzlLife.Connect(RunService.Heartbeat, OffBallAwk.ProcessDefense)
     SafeNotify("Off Ball Awk Enabled", 2, "Enable")
 end
 
+AzlLife.RegisterStop(function() if OffBallAwk.Enabled or OffBallAwk.enabled then OffBallAwk.Stop() end end)
 function OffBallAwk.Stop()
     OffBallAwk.Enabled = false
     if OffBallAwk.Connection then
@@ -6553,7 +7601,7 @@ function InfPassRange.Execute()
         })
     end)
 
-    task.delay(0.1, function()
+    AzlLife.Delay(0.1, function()
         InfPassRange.Busy = false
     end)
 end
@@ -6564,6 +7612,7 @@ function InfPassRange.Start()
     SafeNotify("Inf Pass Range Enabled", 2, "Enable")
 end
 
+AzlLife.RegisterStop(function() if InfPassRange.Enabled or InfPassRange.enabled then InfPassRange.Stop() end end)
 function InfPassRange.Stop()
     InfPassRange.Enabled = false
     InfPassRange.Busy = false
@@ -6586,7 +7635,7 @@ InfPassRange.Keybind = Library:CreateKeybind(DubSection, {
         if active then
             InfPassRange.Execute()
             if InfPassRange.Keybind and InfPassRange.Keybind.Mode == "Toggle" then
-                task.spawn(function()
+                AzlLife.Spawn(function()
                     task.wait(0.1)
                     if InfPassRange.Keybind then
                         InfPassRange.Keybind.Active = false
@@ -6639,7 +7688,7 @@ else
         end
     })
 
-    task.spawn(function()
+    AzlLife.Spawn(function()
         local recheck = false
         pcall(function()
             recheck = MarketplaceService:UserOwnsGamePassAsync(Player.UserId, 1672150010)
@@ -6709,7 +7758,7 @@ function NameProtect.MonitorObject(obj)
     if obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox") then
         NameProtect.ProcessedObjects[obj] = true
         NameProtect.SpoofText(obj)
-        local conn = obj:GetPropertyChangedSignal("Text"):Connect(function()
+        local conn = AzlLife.Connect(obj:GetPropertyChangedSignal("Text"), function()
             NameProtect.SpoofText(obj)
         end)
         table.insert(NameProtect.Connections, conn)
@@ -6722,7 +7771,7 @@ function NameProtect.MonitorCharacter(char)
         if NameProtect.Enabled then
             humanoid.DisplayName = NameProtect.FakeDisplay
         end
-        local conn = humanoid:GetPropertyChangedSignal("DisplayName"):Connect(function()
+        local conn = AzlLife.Connect(humanoid:GetPropertyChangedSignal("DisplayName"), function()
             if NameProtect.Enabled and humanoid.DisplayName ~= NameProtect.FakeDisplay then
                 humanoid.DisplayName = NameProtect.FakeDisplay
             end
@@ -6742,6 +7791,7 @@ function NameProtect.RemoveBackDecal()
     end
 end
 
+AzlLife.RegisterStop(function() NameProtect.Enabled = false end)
 function NameProtect.Init()
     if NameProtect.Initialized then return end
     NameProtect.Initialized = true
@@ -6749,22 +7799,22 @@ function NameProtect.Init()
     for _, v in ipairs(Player.PlayerGui:GetDescendants()) do
         NameProtect.MonitorObject(v)
     end
-    table.insert(NameProtect.Connections, Player.PlayerGui.DescendantAdded:Connect(NameProtect.MonitorObject))
+    table.insert(NameProtect.Connections, AzlLife.Connect(Player.PlayerGui.DescendantAdded, NameProtect.MonitorObject))
 
     pcall(function()
         local CoreGui = game:GetService("CoreGui")
         for _, v in ipairs(CoreGui:GetDescendants()) do
             NameProtect.MonitorObject(v)
         end
-        table.insert(NameProtect.Connections, CoreGui.DescendantAdded:Connect(NameProtect.MonitorObject))
+        table.insert(NameProtect.Connections, AzlLife.Connect(CoreGui.DescendantAdded, NameProtect.MonitorObject))
     end)
 
     if Player.Character then
         NameProtect.MonitorCharacter(Player.Character)
     end
-    table.insert(NameProtect.Connections, Player.CharacterAdded:Connect(NameProtect.MonitorCharacter))
+    table.insert(NameProtect.Connections, AzlLife.Connect(Player.CharacterAdded, NameProtect.MonitorCharacter))
 
-    table.insert(NameProtect.Connections, RunService.Heartbeat:Connect(function()
+    table.insert(NameProtect.Connections, AzlLife.Connect(RunService.Heartbeat, function()
         if NameProtect.Enabled then
             NameProtect.RemoveBackDecal()
         end
@@ -6909,9 +7959,9 @@ function SkillAimbot.Create(section, config)
         end
         data.velocity = Vector3.new(0, 0, 0)
         if data.connections.aim then data.connections.aim:Disconnect() end
-        data.connections.aim = RunService.RenderStepped:Connect(AimTick)
+        data.connections.aim = AzlLife.Connect(RunService.RenderStepped, AimTick)
         if data.connections.hb then data.connections.hb:Disconnect() end
-        data.connections.hb = RunService.Heartbeat:Connect(HeartbeatUpdate)
+        data.connections.hb = AzlLife.Connect(RunService.Heartbeat, HeartbeatUpdate)
     end
 
     local function StopAiming()
@@ -6951,7 +8001,7 @@ function SkillAimbot.Create(section, config)
         if hum then
             data.animator = hum:WaitForChild("Animator", 5)
             if data.connections.animator then data.connections.animator:Disconnect() end
-            data.connections.animator = RunService.Heartbeat:Connect(AnimatorUpdate)
+            data.connections.animator = AzlLife.Connect(RunService.Heartbeat, AnimatorUpdate)
         end
     end
 
@@ -6960,7 +8010,7 @@ function SkillAimbot.Create(section, config)
         data.enabled = true
         if Player.Character then SetupCharacter(Player.Character) end
         if data.connections.char then data.connections.char:Disconnect() end
-        data.connections.char = Player.CharacterAdded:Connect(function(c)
+        data.connections.char = AzlLife.Connect(Player.CharacterAdded, function(c)
             task.wait(1)
             if data.enabled then SetupCharacter(c) end
         end)
@@ -6977,6 +8027,7 @@ function SkillAimbot.Create(section, config)
         SafeNotify(data.name .. " Disabled", 2, "Disable")
     end
 
+    AzlLife.RegisterStop(function() if data.enabled then Stop() end end)
     data.toggle = Library:CreateToggle(section, {
         Name = data.name,
         Default = false,
@@ -7093,7 +8144,7 @@ do
                 local hrp = char:FindFirstChild("HumanoidRootPart")
                 if hrp then data.LastPosition = hrp.Position end
             end
-            data.Connection = RunService.Heartbeat:Connect(function()
+            data.Connection = AzlLife.Connect(RunService.Heartbeat, function()
                 if not data.IsActive or not TH_IsPlayingTargetAnimation() then
                     data.StopMagnet()
                     return
@@ -7111,7 +8162,7 @@ do
                     if hrp then data.LastPosition = hrp.Position end
                 end
             end)
-            task.delay(data.MAGNET_DURATION + 0.1, function() data.StopMagnet() end)
+            AzlLife.Delay(data.MAGNET_DURATION + 0.1, function() data.StopMagnet() end)
         end
 
         function data.StopMagnet()
@@ -7130,12 +8181,12 @@ do
             local hum = char:FindFirstChild("Humanoid")
             if not hum then return end
             if data.AnimationConnection then data.AnimationConnection:Disconnect() end
-            data.AnimationConnection = hum.AnimationPlayed:Connect(function(track)
+            data.AnimationConnection = AzlLife.Connect(hum.AnimationPlayed, function(track)
                 if not data.Enabled then return end
                 if track.Animation then
                     local animId = tostring(track.Animation.AnimationId)
                     if animId:find(data.ANIMATION_ID) then
-                        task.delay(data.ACTIVATION_DELAY, function()
+                        AzlLife.Delay(data.ACTIVATION_DELAY, function()
                             if TH_IsPlayingTargetAnimation() then
                                 local ball = TH_GetBall()
                                 if TH_CanActivateMagnet(ball) then data.StartMagnet() end
@@ -7146,7 +8197,7 @@ do
             end)
             for _, track in ipairs(hum:GetPlayingAnimationTracks()) do
                 if track.Animation and tostring(track.Animation.AnimationId):find(data.ANIMATION_ID) then
-                    task.delay(0.3, function()
+                    AzlLife.Delay(0.3, function()
                         if TH_IsPlayingTargetAnimation() then
                             local ball = TH_GetBall()
                             if TH_CanActivateMagnet(ball) then data.StartMagnet() end
@@ -7159,7 +8210,7 @@ do
         function data.Start()
             data.Enabled = true
             data.SetupAnimationMonitor()
-            data.CharacterConnection = Player.CharacterAdded:Connect(function(newChar)
+            data.CharacterConnection = AzlLife.Connect(Player.CharacterAdded, function(newChar)
                 data.StopMagnet()
                 task.wait(1)
                 if newChar:FindFirstChild("HumanoidRootPart") then
@@ -7169,6 +8220,7 @@ do
             SafeNotify(data.name .. " Trap Helper Enabled", 2, "Enable")
         end
 
+        AzlLife.RegisterStop(function() if data.Enabled or data.enabled then data.Stop() end end)
         function data.Stop()
             data.Enabled = false
             data.StopMagnet()
@@ -7220,6 +8272,7 @@ MoveBuff = {
     AnimConn = nil
 }
 
+AzlLife.RegisterStop(function() MoveBuff.StopAll() end)
 function MoveBuff.StopAll()
     table.clear(MoveBuff.ActiveDashes)
     if MoveBuff.RenderConn then
@@ -7336,7 +8389,7 @@ local function startDash(hrp, buff, track, directionName)
     if buff.lastTrigger and (now - buff.lastTrigger) < (buff.cooldown or 0.15) then return end
     buff.lastTrigger = now
 
-    task.delay(buff.delay or 0, function()
+    AzlLife.Delay(buff.delay or 0, function()
         if not hrp or not hrp.Parent then return end
         if not buff.enabled then return end
         if AutoLineUps and (AutoLineUps.IsExecuting or AutoLineUps.Frozen) then return end
@@ -7376,7 +8429,7 @@ local function startDash(hrp, buff, track, directionName)
 
         if track then
             local stoppedConn
-            stoppedConn = track.Stopped:Connect(function()
+            stoppedConn = AzlLife.Connect(track.Stopped, function()
                 dash.remaining = 0
                 if stoppedConn then stoppedConn:Disconnect() end
             end)
@@ -7384,7 +8437,7 @@ local function startDash(hrp, buff, track, directionName)
 
         table.insert(MoveBuff.ActiveDashes, dash)
         if not MoveBuff.RenderConn then
-            MoveBuff.RenderConn = RunService.RenderStepped:Connect(updateDashes)
+            MoveBuff.RenderConn = AzlLife.Connect(RunService.RenderStepped, updateDashes)
         end
     end)
 end
@@ -7442,11 +8495,11 @@ function MoveBuff.SetupCharacter(char)
     local hum = char:WaitForChild("Humanoid", 5)
     if not hum then return end
     local animator = hum:WaitForChild("Animator", 5) or hum
-    MoveBuff.AnimConn = animator.AnimationPlayed:Connect(MoveBuff.OnAnimationPlayed)
+    MoveBuff.AnimConn = AzlLife.Connect(animator.AnimationPlayed, MoveBuff.OnAnimationPlayed)
 end
 
-if Player.Character then task.spawn(MoveBuff.SetupCharacter, Player.Character) end
-Player.CharacterAdded:Connect(MoveBuff.SetupCharacter)
+if Player.Character then AzlLife.Spawn(MoveBuff.SetupCharacter, Player.Character) end
+AzlLife.Connect(Player.CharacterAdded, MoveBuff.SetupCharacter)
 
 function MoveBuff.Create(section, config)
     local stopAnimIds = nil
@@ -7782,7 +8835,7 @@ function AutoDefensive.CheckAnyEnabled()
 
     if anyEnabled and not AutoDefensive.Enabled then
         AutoDefensive.Enabled = true
-        AutoDefensive.Connection = RunService.RenderStepped:Connect(AD_Update)
+        AutoDefensive.Connection = AzlLife.Connect(RunService.RenderStepped, AD_Update)
     elseif not anyEnabled and AutoDefensive.Enabled then
         AutoDefensive.Enabled = false
         if AutoDefensive.Connection then
@@ -7840,7 +8893,7 @@ SecretAwakening = {
 local function SetupSecretAwakening(char)
     local hum = char:WaitForChild("Humanoid", 10)
     if hum then
-        hum.AnimationPlayed:Connect(function(track)
+        AzlLife.Connect(hum.AnimationPlayed, function(track)
             if track.Animation and tostring(track.Animation.AnimationId):match("110173493094070") then
                 SecretAwakening.Active = true
                 SecretAwakening.ExpiresAt = tick() + 45
@@ -7849,8 +8902,8 @@ local function SetupSecretAwakening(char)
         end)
     end
 end
-Player.CharacterAdded:Connect(SetupSecretAwakening)
-if Player.Character then task.spawn(SetupSecretAwakening, Player.Character) end
+AzlLife.Connect(Player.CharacterAdded, SetupSecretAwakening)
+if Player.Character then AzlLife.Spawn(SetupSecretAwakening, Player.Character) end
 
 local InstantSkill = {}
 
@@ -7859,10 +8912,10 @@ function InstantSkill.PlayAnim(data)
     local char = Player.Character
     local hum = char and char:FindFirstChildOfClass("Humanoid")
     if not hum or not data.playAnimId then return end
-    local anim = Instance.new("Animation")
+    local anim = AzlLife.New("Animation")
     anim.AnimationId = "rbxassetid://" .. data.playAnimId
     local animator = hum:FindFirstChildOfClass("Animator") or hum
-    data.track = animator:LoadAnimation(anim)
+    data.track = AzlLife.LoadAnimation(animator, anim)
     data.track:Play()
 end
 
@@ -8076,14 +9129,15 @@ function InstantSkill.Create(section, config)
         if data.enabled then return end
         data.enabled = true
         data.Reset()
-        data.connections.heartbeat = RunService.Heartbeat:Connect(data.Tick)
-        data.connections.character = Player.CharacterAdded:Connect(function()
+        data.connections.heartbeat = AzlLife.Connect(RunService.Heartbeat, data.Tick)
+        data.connections.character = AzlLife.Connect(Player.CharacterAdded, function()
             task.wait(1)
             data.Reset()
         end)
         SafeNotify(data.name .. " Enabled", 2, "Enable")
     end
 
+    AzlLife.RegisterStop(function() if data.Enabled or data.enabled then data.Stop() end end)
     function data.Stop()
         data.enabled = false
         InstantSkill.StopAnim(data)
@@ -8229,9 +9283,9 @@ do
         if not char then return end
         local hum = char:FindFirstChild("Humanoid")
         if not hum then return end
-        local anim = Instance.new("Animation")
+        local anim = AzlLife.New("Animation")
         anim.AnimationId = "rbxassetid://76587445975710"
-        Formless.CurrentTrack = hum:LoadAnimation(anim)
+        Formless.CurrentTrack = AzlLife.LoadAnimation(hum, anim)
         Formless.CurrentTrack:Play()
     end
 
@@ -8245,7 +9299,7 @@ do
     function Formless.StartMoving()
         if Formless.IsMoving then return end
         Formless.IsMoving = true
-        Formless.MoveThread = task.spawn(function()
+        Formless.MoveThread = AzlLife.Spawn(function()
             while Formless.IsMoving do
                 local char = Player.Character
                 local hrp = char and char:FindFirstChild("HumanoidRootPart")
@@ -8262,7 +9316,7 @@ do
     function Formless.StopMoving()
         Formless.IsMoving = false
         if Formless.MoveThread then
-            pcall(function() task.cancel(Formless.MoveThread) end)
+            pcall(function() AzlLife.Cancel(Formless.MoveThread) end)
             Formless.MoveThread = nil
         end
     end
@@ -8304,7 +9358,7 @@ do
         local cam = Workspace.CurrentCamera
         cam.CameraType = Enum.CameraType.Scriptable
         cam.CFrame = hrp.CFrame + Vector3.new(0, 2, 0)
-        task.delay(0.1, function()
+        AzlLife.Delay(0.1, function()
             if char and char:FindFirstChildOfClass("Humanoid") then
                 cam.CameraSubject = char:FindFirstChildOfClass("Humanoid")
                 cam.CameraType = Enum.CameraType.Custom
@@ -8338,6 +9392,7 @@ do
             "Enable")
     end
 
+    AzlLife.RegisterStop(function() if Formless.Enabled or Formless.enabled then Formless.Stop() end end)
     function Formless.Stop()
         Formless.Enabled = false
         Formless.StopMoving()
@@ -8572,13 +9627,13 @@ do
         end
 
         local VIM = game:GetService("VirtualInputManager")
-        VIM:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
+        AzlLife.Key(VIM, true, Enum.KeyCode.Space, false, game)
         task.wait(0.02)
-        VIM:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
+        AzlLife.Key(VIM, false, Enum.KeyCode.Space, false, game)
         task.wait(0.01)
-        VIM:SendKeyEvent(true, Enum.KeyCode.Four, false, game)
+        AzlLife.Key(VIM, true, Enum.KeyCode.Four, false, game)
         task.wait(0.05)
-        VIM:SendKeyEvent(false, Enum.KeyCode.Four, false, game)
+        AzlLife.Key(VIM, false, Enum.KeyCode.Four, false, game)
         return true
     end
 
@@ -8665,10 +9720,11 @@ do
 
     function JusticeHeaderDefense.Start()
         JusticeHeaderDefense.Enabled = true
-        JusticeHeaderDefense.Connection = RunService.Heartbeat:Connect(JHD_Update)
+        JusticeHeaderDefense.Connection = AzlLife.Connect(RunService.Heartbeat, JHD_Update)
         SafeNotify("Justice Header Defense Enabled", 2, "Enable")
     end
 
+    AzlLife.RegisterStop(function() if JusticeHeaderDefense.Enabled or JusticeHeaderDefense.enabled then JusticeHeaderDefense.Stop() end end)
     function JusticeHeaderDefense.Stop()
         JusticeHeaderDefense.Enabled = false
         if JusticeHeaderDefense.Connection then
@@ -8769,7 +9825,7 @@ do
         end
     end
 
-    task.spawn(function()
+    AzlLife.Spawn(function()
         local shown = false
         while true do
             task.wait(1)
@@ -9005,13 +10061,13 @@ do
         end
 
         local VIM = game:GetService("VirtualInputManager")
-        VIM:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
+        AzlLife.Key(VIM, true, Enum.KeyCode.Space, false, game)
         task.wait(0.02)
-        VIM:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
+        AzlLife.Key(VIM, false, Enum.KeyCode.Space, false, game)
         task.wait(0.01)
-        VIM:SendKeyEvent(true, Enum.KeyCode.Four, false, game)
+        AzlLife.Key(VIM, true, Enum.KeyCode.Four, false, game)
         task.wait(0.05)
-        VIM:SendKeyEvent(false, Enum.KeyCode.Four, false, game)
+        AzlLife.Key(VIM, false, Enum.KeyCode.Four, false, game)
         return true
     end
 
@@ -9098,10 +10154,11 @@ do
 
     function SilentStealDefense.Start()
         SilentStealDefense.Enabled = true
-        SilentStealDefense.Connection = RunService.Heartbeat:Connect(KHD_Update)
+        SilentStealDefense.Connection = AzlLife.Connect(RunService.Heartbeat, KHD_Update)
         SafeNotify("Silent Steal Defense Enabled", 2, "Enable")
     end
 
+    AzlLife.RegisterStop(function() if SilentStealDefense.Enabled or SilentStealDefense.enabled then SilentStealDefense.Stop() end end)
     function SilentStealDefense.Stop()
         SilentStealDefense.Enabled = false
         if SilentStealDefense.Connection then
@@ -9202,7 +10259,7 @@ do
         end
     end
 
-    task.spawn(function()
+    AzlLife.Spawn(function()
         local shown = false
         while true do
             task.wait(1)
@@ -9289,7 +10346,7 @@ do
         KFA.Aiming = true
         KFA.CurrentTarget = KFA.GetClosestEnemy()
         if KFA.AimConnection then KFA.AimConnection:Disconnect() end
-        KFA.AimConnection = RunService.RenderStepped:Connect(KFA.AimTick)
+        KFA.AimConnection = AzlLife.Connect(RunService.RenderStepped, KFA.AimTick)
     end
 
     function KFA.StopAiming()
@@ -9323,7 +10380,7 @@ do
         local animator = hum:WaitForChild("Animator")
         KFA.Animator = animator
         if KFA.AnimatorConnection then KFA.AnimatorConnection:Disconnect() end
-        KFA.AnimatorConnection = RunService.Heartbeat:Connect(KFA.AnimatorUpdate)
+        KFA.AnimatorConnection = AzlLife.Connect(RunService.Heartbeat, KFA.AnimatorUpdate)
     end
 
     function KFA.Start()
@@ -9331,13 +10388,14 @@ do
         KFA.Enabled = true
         if Player.Character then KFA.SetupCharacter(Player.Character) end
         if KFA.CharacterConnection then KFA.CharacterConnection:Disconnect() end
-        KFA.CharacterConnection = Player.CharacterAdded:Connect(function(c)
+        KFA.CharacterConnection = AzlLife.Connect(Player.CharacterAdded, function(c)
             task.wait(1)
             if KFA.Enabled then KFA.SetupCharacter(c) end
         end)
         SafeNotify("Flow Aimbot Enabled", 2, "Enable")
     end
 
+    AzlLife.RegisterStop(function() if KFA.Enabled or KFA.enabled then KFA.Stop() end end)
     function KFA.Stop()
         KFA.Enabled = false
         KFA.StopAiming()
@@ -9512,9 +10570,9 @@ do
             pcall(function()
                 local vim = game:GetService("VirtualInputManager")
                 local keyCode = isReo and Enum.KeyCode.Four or Enum.KeyCode.Three
-                vim:SendKeyEvent(true, keyCode, false, game)
-                task.delay(0.03, function()
-                    pcall(function() vim:SendKeyEvent(false, keyCode, false, game) end)
+                AzlLife.Key(vim, true, keyCode, false, game)
+                AzlLife.Delay(0.03, function()
+                    pcall(function() AzlLife.Key(vim, false, keyCode, false, game) end)
                 end)
             end)
 
@@ -9620,7 +10678,7 @@ do
         end
     })
 
-    task.spawn(function()
+    AzlLife.Spawn(function()
         local shown = false
         while true do
             local isAiku = VenomTrap.isSupported(Player:GetAttribute("style"))
@@ -9704,7 +10762,7 @@ do
         Callback = function(v) SaeRabonaNutmeg.Enabled = v end
     })
 
-    task.spawn(function()
+    AzlLife.Spawn(function()
         local targetEnemy = nil
         local hasCheckedSounds = false
         local tackleAnimId = "109744655458082"
@@ -9843,6 +10901,7 @@ do
         SafeNotify("Old Sae OST Enabled", 2, "Enable")
     end
 
+    AzlLife.RegisterStop(function() if OldSaeOST.Enabled or OldSaeOST.enabled then OldSaeOST.Stop() end end)
     function OldSaeOST.Stop()
         if not OldSaeOST.Enabled then return end
         OldSaeOST.Enabled = false
@@ -9871,6 +10930,7 @@ do
         SafeNotify("Sae Run Up OST Enabled", 2, "Enable")
     end
 
+    AzlLife.RegisterStop(function() if SaeRunUpOST.Enabled or SaeRunUpOST.enabled then SaeRunUpOST.Stop() end end)
     function SaeRunUpOST.Stop()
         if not SaeRunUpOST.Enabled then return end
         SaeRunUpOST.Enabled = false
@@ -10075,7 +11135,7 @@ do
         end
     })
 
-    task.spawn(function()
+    AzlLife.Spawn(function()
         local shown = false
         while true do
             local isSae = SaeAutoVolley.isSupported(Player:GetAttribute("style"))
@@ -10493,7 +11553,7 @@ do
         end
     })
 
-    task.spawn(function()
+    AzlLife.Spawn(function()
         local shown = false
         while true do
             local isDL = AutoDefense.isSupported(Player:GetAttribute("style"))
@@ -10604,15 +11664,16 @@ do
         if AutoFinalMatchup.GetFlow() ~= 100 then return end
         if not AutoFinalMatchup.FindEnemySaeWithBall() then return end
         if AutoFinalMatchup.HasFlowLock() then return end
-        task.spawn(AutoFinalMatchup.SpamBaseAwaken)
+        AzlLife.Spawn(AutoFinalMatchup.SpamBaseAwaken)
     end
 
     function AutoFinalMatchup.Start()
         AutoFinalMatchup.Enabled = true
-        AutoFinalMatchup.Connection = RunService.Heartbeat:Connect(AutoFinalMatchup.Process)
+        AutoFinalMatchup.Connection = AzlLife.Connect(RunService.Heartbeat, AutoFinalMatchup.Process)
         SafeNotify("Auto Final Matchup Enabled", 2, "Enable")
     end
 
+    AzlLife.RegisterStop(function() if AutoFinalMatchup.Enabled or AutoFinalMatchup.enabled then AutoFinalMatchup.Stop() end end)
     function AutoFinalMatchup.Stop()
         AutoFinalMatchup.Enabled = false
         if AutoFinalMatchup.Connection then
@@ -10776,7 +11837,7 @@ do
         end
     })
 
-    task.spawn(function()
+    AzlLife.Spawn(function()
         local shown = false
         while true do
             local isKaiser = KaiserAutoVolley.isSupported(Player:GetAttribute("style"))
@@ -11084,7 +12145,7 @@ do
         end
     })
 
-    task.spawn(function()
+    AzlLife.Spawn(function()
         local shown = false
         while true do
             local isNel = AutoVolley.isSupported(Player:GetAttribute("style"))
@@ -11203,9 +12264,9 @@ do
             pcall(function()
                 local vim = game:GetService("VirtualInputManager")
                 local keyToSend = isReo and Enum.KeyCode.Four or Enum.KeyCode.Two
-                vim:SendKeyEvent(true, keyToSend, false, game)
-                task.delay(0.03, function()
-                    pcall(function() vim:SendKeyEvent(false, keyToSend, false, game) end)
+                AzlLife.Key(vim, true, keyToSend, false, game)
+                AzlLife.Delay(0.03, function()
+                    pcall(function() AzlLife.Key(vim, false, keyToSend, false, game) end)
                 end)
             end)
 
@@ -11305,7 +12366,7 @@ do
         end
     })
 
-    task.spawn(function()
+    AzlLife.Spawn(function()
         local shown = false
         while true do
             local isHiori = FrostGuard.isSupported(Player:GetAttribute("style"))
@@ -11333,7 +12394,7 @@ end
 
 do
     local ESPCamera = Workspace.CurrentCamera
-    Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
+    AzlLife.Connect(Workspace:GetPropertyChangedSignal("CurrentCamera"), function()
         ESPCamera = Workspace.CurrentCamera
     end)
 
@@ -11418,7 +12479,7 @@ do
     }
 
     local function siMakeLine(color, thickness)
-        local l = Drawing.new("Line")
+        local l = AzlLife.Draw("Line")
         l.Visible = false; l.Thickness = thickness or 1
         l.Color = color or Color3.new(1, 1, 1); l.Transparency = 1
         return l
@@ -11472,19 +12533,19 @@ do
         if not ExecutorCaps.Drawing then return end
         if plr == Player then return end
         if StyleIndicator.Cache[plr] then return end
-        local label = Drawing.new("Text")
+        local label = AzlLife.Draw("Text")
         label.Size = 18; label.Center = true; label.Outline = true
         label.OutlineColor = Color3.new(0, 0, 0)
         label.Color = Color3.new(1, 1, 1); label.Visible = false
-        local iframeLabel = Drawing.new("Text")
+        local iframeLabel = AzlLife.Draw("Text")
         iframeLabel.Size = 18; iframeLabel.Center = true; iframeLabel.Outline = true
         iframeLabel.OutlineColor = Color3.new(0, 0, 0)
         iframeLabel.Color = Color3.fromRGB(0, 255, 0); iframeLabel.Visible = false
-        local flowLabel = Drawing.new("Text")
+        local flowLabel = AzlLife.Draw("Text")
         flowLabel.Size = 18; flowLabel.Center = true; flowLabel.Outline = true
         flowLabel.OutlineColor = Color3.new(0, 0, 0)
         flowLabel.Color = Color3.fromRGB(255, 255, 0); flowLabel.Visible = false
-        local cooldownLabel = Drawing.new("Text")
+        local cooldownLabel = AzlLife.Draw("Text")
         cooldownLabel.Size = 18; cooldownLabel.Center = true; cooldownLabel.Outline = true
         cooldownLabel.OutlineColor = Color3.new(0, 0, 0)
         cooldownLabel.Color = Color3.fromRGB(180, 220, 255); cooldownLabel.Visible = false
@@ -11516,7 +12577,7 @@ do
         cache.WatchedChar = char
         local hum = char and char:FindFirstChildOfClass("Humanoid")
         if not hum then return end
-        cache.CooldownConn = hum.AnimationPlayed:Connect(function(track)
+        cache.CooldownConn = AzlLife.Connect(hum.AnimationPlayed, function(track)
             local id = track.Animation and tostring(track.Animation.AnimationId):match("%d+")
             StyleIndicator.StartCooldown(cache, id)
         end)
@@ -11529,32 +12590,32 @@ do
             if c.label then
                 pcall(function()
                     c.label.Visible = false
-                    c.label:Remove()
+                    AzlLife.RemoveDrawing(c.label)
                 end)
             end
             if c.iframeLabel then
                 pcall(function()
                     c.iframeLabel.Visible = false
-                    c.iframeLabel:Remove()
+                    AzlLife.RemoveDrawing(c.iframeLabel)
                 end)
             end
             if c.flowLabel then
                 pcall(function()
                     c.flowLabel.Visible = false
-                    c.flowLabel:Remove()
+                    AzlLife.RemoveDrawing(c.flowLabel)
                 end)
             end
             if c.cooldownLabel then
                 pcall(function()
                     c.cooldownLabel.Visible = false
-                    c.cooldownLabel:Remove()
+                    AzlLife.RemoveDrawing(c.cooldownLabel)
                 end)
             end
             if c.boxLines then
                 for i = 1, 8 do
                     pcall(function()
                         c.boxLines[i].Visible = false
-                        c.boxLines[i]:Remove()
+                        AzlLife.RemoveDrawing(c.boxLines[i])
                     end)
                 end
             end
@@ -11716,15 +12777,16 @@ do
         if StyleIndicator.Enabled or not ExecutorCaps.Drawing then return end
         StyleIndicator.Enabled = true
         for _, plr in ipairs(Players:GetPlayers()) do StyleIndicator.AddPlayer(plr) end
-        table.insert(StyleIndicator.Connections, Players.PlayerAdded:Connect(function(plr)
+        table.insert(StyleIndicator.Connections, AzlLife.Connect(Players.PlayerAdded, function(plr)
             if StyleIndicator.Enabled then StyleIndicator.AddPlayer(plr) end
         end))
-        table.insert(StyleIndicator.Connections, Players.PlayerRemoving:Connect(function(plr)
+        table.insert(StyleIndicator.Connections, AzlLife.Connect(Players.PlayerRemoving, function(plr)
             StyleIndicator.RemovePlayer(plr)
         end))
         SafeNotify("Indicators Enabled", 2, "Enable")
     end
 
+    AzlLife.RegisterStop(function() if StyleIndicator.Enabled or StyleIndicator.enabled then StyleIndicator.Stop() end end)
     function StyleIndicator.Stop()
         if not StyleIndicator.Enabled then return end
         StyleIndicator.Enabled = false
@@ -11834,14 +12896,14 @@ do
         local state = character and character:FindFirstChild("state")
         local roleValue = state and state:FindFirstChild("role")
         if roleValue and roleValue:IsA("StringValue") then
-            table.insert(PlayerAimBeam.BeamConnections, roleValue.Changed:Connect(function(v)
+            table.insert(PlayerAimBeam.BeamConnections, AzlLife.Connect(roleValue.Changed, function(v)
                 PlayerAimBeam.LocalPlayerRole, PlayerAimBeam.RoleCheckAttempts = v, 0
             end))
         end
     end
 
     function PlayerAimBeam.TrackPlayers()
-        table.insert(PlayerAimBeam.BeamConnections, Player.CharacterAdded:Connect(function()
+        table.insert(PlayerAimBeam.BeamConnections, AzlLife.Connect(Player.CharacterAdded, function()
             task.wait(1)
             PlayerAimBeam.LocalPlayerRole, PlayerAimBeam.RoleCheckAttempts = nil, 0
             PlayerAimBeam.TrackRole()
@@ -11850,15 +12912,15 @@ do
         for _, plr in ipairs(Players:GetPlayers()) do
             if plr ~= Player then
                 table.insert(PlayerAimBeam.BeamConnections,
-                    plr.CharacterAdded:Connect(function()
+                    AzlLife.Connect(plr.CharacterAdded, function()
                         PlayerAimBeam.CachedBallOwner, PlayerAimBeam.CachedCharacter =
                             nil, nil
                     end))
             end
         end
-        table.insert(PlayerAimBeam.BeamConnections, Players.PlayerAdded:Connect(function(plr)
+        table.insert(PlayerAimBeam.BeamConnections, AzlLife.Connect(Players.PlayerAdded, function(plr)
             table.insert(PlayerAimBeam.BeamConnections,
-                plr.CharacterAdded:Connect(function()
+                AzlLife.Connect(plr.CharacterAdded, function()
                     PlayerAimBeam.CachedBallOwner, PlayerAimBeam.CachedCharacter = nil,
                         nil
                 end))
@@ -11869,7 +12931,7 @@ do
         if PlayerAimBeam.Enabled then return end
         PlayerAimBeam.Enabled = true
         if PlayerAimBeam.Beam then pcall(function() PlayerAimBeam.Beam:Destroy() end) end
-        PlayerAimBeam.Beam = Instance.new("Part")
+        PlayerAimBeam.Beam = AzlLife.New("Part")
         PlayerAimBeam.Beam.Name = "PlayerAimBeamPart"
         PlayerAimBeam.Beam.Material = Enum.Material.Neon
         PlayerAimBeam.Beam.Color = Color3.fromRGB(128, 128, 128)
@@ -11879,10 +12941,11 @@ do
         PlayerAimBeam.Beam.Parent = Workspace.Terrain
         PlayerAimBeam.Hide()
         PlayerAimBeam.TrackPlayers()
-        PlayerAimBeam.Connection = RunService.RenderStepped:Connect(PlayerAimBeam.UpdateBeam)
+        PlayerAimBeam.Connection = AzlLife.Connect(RunService.RenderStepped, PlayerAimBeam.UpdateBeam)
         SafeNotify("Player Aim Beam Enabled", 2, "Enable")
     end
 
+    AzlLife.RegisterStop(function() if PlayerAimBeam.Enabled or PlayerAimBeam.enabled then PlayerAimBeam.Stop() end end)
     function PlayerAimBeam.Stop()
         PlayerAimBeam.Enabled = false
         if PlayerAimBeam.Connection then
@@ -11989,11 +13052,11 @@ do
         SelfChams.Enabled = true
         SelfChams.Apply()
         if SelfChams.Cache.charAdded then SelfChams.Cache.charAdded:Disconnect() end
-        SelfChams.Cache.charAdded = Player.CharacterAdded:Connect(function()
+        SelfChams.Cache.charAdded = AzlLife.Connect(Player.CharacterAdded, function()
             task.wait(0.5)
             if SelfChams.Enabled then SelfChams.Apply() end
         end)
-        SelfChams.Cache._selfHeartbeat = RunService.RenderStepped:Connect(function()
+        SelfChams.Cache._selfHeartbeat = AzlLife.Connect(RunService.RenderStepped, function()
             if SelfChams.Enabled then
                 SelfChams
                     .Apply()
@@ -12002,6 +13065,7 @@ do
         SafeNotify("Self Chams Enabled", 2, "Enable")
     end
 
+    AzlLife.RegisterStop(function() if SelfChams.Enabled or SelfChams.enabled then SelfChams.Stop() end end)
     function SelfChams.Stop()
         SelfChams.Enabled = false
         chamsRestoreAll(SelfChams.Cache)
@@ -12012,7 +13076,7 @@ do
         SafeNotify("Self Chams Disabled", 2, "Disable")
     end
 
-    RunService.Heartbeat:Connect(function()
+    AzlLife.Connect(RunService.Heartbeat, function()
         if not ESPCamera then return end
         if not StyleIndicator.Enabled then return end
         local camPos = ESPCamera.CFrame.Position
@@ -12161,7 +13225,7 @@ do
             p.Transparency = 0
             return p
         end
-        local p = Instance.new("Part")
+        local p = AzlLife.New("Part")
         p.Anchored = true; p.CanCollide = false; p.CastShadow = false
         p.Material = Enum.Material.Neon; p.Color = BallMetavision.LINE_COLOR
         return p
@@ -12255,6 +13319,7 @@ do
         SafeNotify("Ball Metavision Enabled", 2, "Enable")
     end
 
+    AzlLife.RegisterStop(function() if BallMetavision.Enabled or BallMetavision.enabled then BallMetavision.Stop() end end)
     function BallMetavision.Stop()
         BallMetavision.Enabled = false
         BallMetavision.StopOld()
@@ -12288,10 +13353,10 @@ do
         }
         local D = BallMetavision.OldData
 
-        D.BlueContainer = Instance.new("Folder")
+        D.BlueContainer = AzlLife.New("Folder")
         D.BlueContainer.Name = "BlueArc"
         D.BlueContainer.Parent = Workspace
-        D.GrayContainer = Instance.new("Folder")
+        D.GrayContainer = AzlLife.New("Folder")
         D.GrayContainer.Name = "GrayArc"
         D.GrayContainer.Parent = Workspace
 
@@ -12301,7 +13366,7 @@ do
                 p.Transparency = 0
                 return p
             end
-            local p = Instance.new("Part")
+            local p = AzlLife.New("Part")
             p.Anchored = true
             p.CanCollide = false
             p.CastShadow = false
@@ -12404,7 +13469,7 @@ do
             end
         end
 
-        BallMetavision.OldConnection = RunService.Heartbeat:Connect(function()
+        BallMetavision.OldConnection = AzlLife.Connect(RunService.Heartbeat, function()
             if not BallMetavision.Enabled or BallMetavision.Mode ~= "Old" then return end
             D.FrameSkipCounter = D.FrameSkipCounter + 1
             if D.FrameSkipCounter < 2 then return end
@@ -12463,6 +13528,7 @@ do
         end)
     end
 
+    AzlLife.RegisterStop(function() BallMetavision.StopOld() end)
     function BallMetavision.StopOld()
         if BallMetavision.OldConnection then
             BallMetavision.OldConnection:Disconnect()
@@ -12619,7 +13685,7 @@ local function getSilentAimTarget()
 end
 
 local function chMakeDrawing(class, props)
-    local d = Drawing.new(class)
+    local d = AzlLife.Draw(class)
     for k, v in pairs(props) do d[k] = v end
     return d
 end
@@ -12629,14 +13695,14 @@ function Crosshair.Destroy()
         Crosshair.connection:Disconnect(); Crosshair.connection = nil
     end
     if not Crosshair.drawings then return end
-    for _, d in ipairs(Crosshair.drawings.lines or {}) do d:Remove() end
-    for _, d in ipairs(Crosshair.drawings.outlineLines or {}) do d:Remove() end
-    for _, d in ipairs(Crosshair.drawings.circleSegs or {}) do d:Remove() end
-    for _, d in ipairs(Crosshair.drawings.circleOutlineSegs or {}) do d:Remove() end
-    if Crosshair.drawings.dot then Crosshair.drawings.dot:Remove() end
-    if Crosshair.drawings.dotOutline then Crosshair.drawings.dotOutline:Remove() end
-    if Crosshair.drawings.textEvo then Crosshair.drawings.textEvo:Remove() end
-    if Crosshair.drawings.textHub then Crosshair.drawings.textHub:Remove() end
+    for _, d in ipairs(Crosshair.drawings.lines or {}) do AzlLife.RemoveDrawing(d) end
+    for _, d in ipairs(Crosshair.drawings.outlineLines or {}) do AzlLife.RemoveDrawing(d) end
+    for _, d in ipairs(Crosshair.drawings.circleSegs or {}) do AzlLife.RemoveDrawing(d) end
+    for _, d in ipairs(Crosshair.drawings.circleOutlineSegs or {}) do AzlLife.RemoveDrawing(d) end
+    if Crosshair.drawings.dot then AzlLife.RemoveDrawing(Crosshair.drawings.dot) end
+    if Crosshair.drawings.dotOutline then AzlLife.RemoveDrawing(Crosshair.drawings.dotOutline) end
+    if Crosshair.drawings.textEvo then AzlLife.RemoveDrawing(Crosshair.drawings.textEvo) end
+    if Crosshair.drawings.textHub then AzlLife.RemoveDrawing(Crosshair.drawings.textHub) end
     Crosshair.drawings = nil
 end
 
@@ -12740,7 +13806,7 @@ local STYLE_CIRCLE = {
 
 function Crosshair.StartRender()
     if Crosshair.connection then Crosshair.connection:Disconnect() end
-    Crosshair.connection = RunService.RenderStepped:Connect(function()
+    Crosshair.connection = AzlLife.Connect(RunService.RenderStepped, function()
         local d = Crosshair.drawings
         if not d then return end
         if not Crosshair.Enabled then
@@ -12878,6 +13944,7 @@ function Crosshair.Start()
     SafeNotify("Crosshair Enabled", 2, "Enable")
 end
 
+AzlLife.RegisterStop(function() if Crosshair.Enabled or Crosshair.enabled then Crosshair.Stop() end end)
 function Crosshair.Stop()
     Crosshair.Enabled = false
     if Crosshair.drawings then hideAllCrosshair(Crosshair.drawings) end
@@ -13040,7 +14107,7 @@ if not IS_MOBILE then
     pcall(function() Crosshair.Start() end)
 end
 
-task.spawn(function()
+AzlLife.Spawn(function()
     task.wait(1.2)
     if Window and Window.Watermark and Window.Watermark.SetVisible then
         pcall(function() Window.Watermark.SetVisible(UISettings.Watermark) end)
@@ -13055,7 +14122,7 @@ end)
 if ExecutorCaps.Files then Library.ConfigSystem.Load("azl") end
 Library.ConfigSystem.AutoSave = ExecutorCaps.Files
 
-task.spawn(function()
+AzlLife.Spawn(function()
     task.wait(0.5)
     if _G.__UIKeybind and _G.__UIKeybind.Key then
         local key = _G.__UIKeybind.Key
@@ -13064,3 +14131,12 @@ task.spawn(function()
         end
     end
 end)
+
+
+Library:CreateButton(MiscUISection, {
+    Name = "Unload Script",
+    Callback = function()
+        task.defer(function() AzlLife.Unload() end)
+    end
+})
+AzlLife.Boot = nil
