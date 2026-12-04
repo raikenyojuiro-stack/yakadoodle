@@ -2609,6 +2609,9 @@ function AntiCounter.SetupTackleBlock()
                 end
             end
         end
+        if method == "FireServer" and AntiCounter.OtoyaTimingObserver then
+            pcall(AntiCounter.OtoyaTimingObserver, self, ...)
+        end
         return oldNamecall(self, ...)
     end
     local installed = newcclosure and newcclosure(onNamecall) or onNamecall
@@ -3887,15 +3890,18 @@ do
         },
         ["rin"] = {
             Curve = "right",
-            CurvePower = 1.20,
-            CurveTime = 0.45,
-            DefaultShotPower = 129.7,
-            DefaultSpeed = 1.85,
-            MaxTime = 2.8,
-            MinElevationY = 0.192,
-            MaxElevationY = 0.593,
-            ElevationPower = 0.80,
-            MinCamY = 0.24,
+            InitialCurve = 0.4753,
+            CurveAccel = 1.2181,
+            CurvePower = 1.0,
+            CurveTime = 0.5379,
+            DefaultShotPower = 137.39,
+            DefaultSpeed = 1.2477,
+            MaxTime = 3.2,
+            TailCut = 0.20,
+            MinElevationY = 0.2598,
+            MaxElevationY = 0.7433,
+            ElevationPower = 0.9,
+            MinCamY = 0.04,
             LineColor = Color3.fromRGB(0, 220, 160),
             SecondaryColor = Color3.fromRGB(0, 255, 200),
             LandingMarkerColor = Color3.fromRGB(0, 240, 180),
@@ -3910,6 +3916,155 @@ do
             LineColor = Color3.fromRGB(83, 76, 144),
             SecondaryColor = Color3.fromRGB(83, 76, 144),
             LandingMarkerColor = Color3.fromRGB(83, 76, 144),
+        },
+        ["barou"] = {
+            Curve = "right",
+            InitialCurve = 0.1674,
+            CurveAccel = 0.7529,
+            CurvePower = 1.0,
+            CurveTime = 0.470,
+            DefaultShotPower = 126.02,
+            DefaultSpeed = 1.406,
+            MaxTime = 3.2,
+            TailCut = 0.20,
+            MinElevationY = 0.1541,
+            MaxElevationY = 0.7393,
+            ElevationPower = 1.002,
+            MinCamY = 0.04,
+            LineColor = Color3.fromRGB(200, 30, 30),
+            SecondaryColor = Color3.fromRGB(255, 95, 95),
+            LandingMarkerColor = Color3.fromRGB(255, 50, 50),
+        },
+        ["shidou"] = {
+            Curve = "right",
+            InitialCurve = 0.4473,
+            CurveAccel = 0.7963,
+            CurvePower = 1.0,
+            CurveTime = 0.5700,
+            DefaultShotPower = 113.76,
+            DefaultSpeed = 1.4314,
+            MaxTime = 3.2,
+            TailCut = 0.20,
+            MinElevationY = 0.2916,
+            MaxElevationY = 0.7400,
+            ElevationPower = 0.90,
+            MinCamY = 0.04,
+            LineColor = Color3.fromRGB(242, 85, 139),
+            SecondaryColor = Color3.fromRGB(255, 140, 185),
+            LandingMarkerColor = Color3.fromRGB(255, 70, 140),
+        },
+        ["nagi"] = {
+            Curve = nil,
+            CurvePower = 0,
+            CurveTime = 0,
+            DefaultShotPower = 123.46,
+            DefaultSpeed = 1.4423,
+            MaxTime = 3.2,
+            TailCut = 0.20,
+            MinElevationY = 0.1200,
+            MaxElevationY = 0.7676,
+            ElevationPower = 0.90,
+            MinCamY = 0.04,
+            LineColor = Color3.fromRGB(230, 235, 250),
+            SecondaryColor = Color3.fromRGB(160, 185, 255),
+            LandingMarkerColor = Color3.fromRGB(180, 200, 255),
+        },
+        ["otoya"] = {
+            Curve = nil,
+            CurvePower = 0,
+            CurveTime = 0,
+            DefaultShotPower = 110.0,
+            CritShotPower = 134.04,
+            DefaultSpeed = 1.4668,
+            MaxTime = 3.2,
+            TailCut = 0.20,
+            MinElevationY = 0.1200,
+            MaxElevationY = 0.7800,
+            ElevationPower = 0.90,
+            MinCamY = 0.04,
+            LineColor = Color3.fromRGB(135, 195, 124),
+            SecondaryColor = Color3.fromRGB(185, 240, 170),
+            LandingMarkerColor = Color3.fromRGB(120, 235, 130),
+        },
+        ["isagi"] = {
+            Curve = nil,
+            CurvePower = 0,
+            CurveTime = 0,
+            DefaultShotPower = 135.16,
+            DefaultSpeed = 1.4696,
+            MaxTime = 3.2,
+            TailCut = 0.20,
+            MinElevationY = 0.1200,
+            MaxElevationY = 0.8561,
+            ElevationPower = 0.90,
+            MinCamY = 0.04,
+            LineColor = Color3.fromRGB(60, 130, 255),
+            SecondaryColor = Color3.fromRGB(130, 185, 255),
+            LandingMarkerColor = Color3.fromRGB(80, 160, 255),
+        },
+        ["nelisagi"] = {
+            Curve = nil,
+            CurvePower = 0,
+            CurveTime = 0,
+            DefaultShotPower = 141.61,
+            DefaultSpeed = 1.4584,
+            MaxTime = 3.2,
+            TailCut = 0.20,
+            MinElevationY = 0.1200,
+            MaxElevationY = 0.7900,
+            ElevationPower = 0.90,
+            MinCamY = 0.04,
+            LineColor = Color3.fromRGB(0, 180, 255),
+            SecondaryColor = Color3.fromRGB(110, 220, 255),
+            LandingMarkerColor = Color3.fromRGB(40, 200, 255),
+        },
+        ["kunigami"] = {
+            Curve = nil,
+            CurvePower = 0,
+            CurveTime = 0,
+            DefaultShotPower = 128.07,
+            DefaultSpeed = 1.4599,
+            MaxTime = 3.2,
+            TailCut = 0.20,
+            MinElevationY = 0.1200,
+            MaxElevationY = 0.8059,
+            ElevationPower = 0.90,
+            MinCamY = 0.04,
+            LineColor = Color3.fromRGB(255, 125, 40),
+            SecondaryColor = Color3.fromRGB(255, 180, 100),
+            LandingMarkerColor = Color3.fromRGB(255, 110, 30),
+        },
+        ["chigiri"] = {
+            Curve = nil,
+            CurvePower = 0,
+            CurveTime = 0,
+            DefaultShotPower = 125.43,
+            DefaultSpeed = 1.4795,
+            MaxTime = 3.2,
+            TailCut = 0.20,
+            MinElevationY = 0.1200,
+            MaxElevationY = 0.7713,
+            ElevationPower = 0.90,
+            MinCamY = 0.04,
+            LineColor = Color3.fromRGB(255, 75, 130),
+            SecondaryColor = Color3.fromRGB(255, 145, 185),
+            LandingMarkerColor = Color3.fromRGB(255, 60, 120),
+        },
+        ["reo"] = {
+            Curve = nil,
+            CurvePower = 0,
+            CurveTime = 0,
+            DefaultShotPower = 131.37,
+            DefaultSpeed = 1.4723,
+            MaxTime = 3.2,
+            TailCut = 0.20,
+            MinElevationY = 0.1200,
+            MaxElevationY = 0.7776,
+            ElevationPower = 0.90,
+            MinCamY = 0.04,
+            LineColor = Color3.fromRGB(165, 85, 255),
+            SecondaryColor = Color3.fromRGB(205, 150, 255),
+            LandingMarkerColor = Color3.fromRGB(180, 100, 255),
         }
     }
 
@@ -3918,6 +4073,11 @@ do
         Connection = nil,
         ShowForEnemies = false,
         ShowCurveShots = true,
+        ShowNoCurveStyles = false,
+        GoalColorHighlight = true,
+        UseRecordedRin = false,
+        StraightLineTransparency = 0.38,
+        LastUpdate = 0,
         ShowStraightShots = true,
         StraightShotPower = 110,
         OnlyNearEnemyGoalBox = false,
@@ -3934,6 +4094,11 @@ do
             B = { minX = -858.61, maxX = -217.91, minZ = 841.90, maxZ = 1041.18 },
         }
     }
+
+    STYLES_CONFIG.sae_reflex = table.clone(STYLES_CONFIG.sae)
+    STYLES_CONFIG.sae_reflex.Curve = nil
+    STYLES_CONFIG.sae_reflex.CurvePower = 0
+    STYLES_CONFIG.sae_reflex.CurveTime = 0
 
     local spStraightConfig = {
         SkillNumber = 1,
@@ -3966,7 +4131,7 @@ do
     local spActiveConfig = nil
     local spCurrentShotPower = 0
     local spCurrentSpeed = 1.5
-    local spLastStyleCheck = 0
+    local spLastStyleCheck = -math.huge
 
     local spRayParams = RaycastParams.new()
     spRayParams.FilterType = Enum.RaycastFilterType.Include
@@ -4060,6 +4225,45 @@ do
         return nil
     end
 
+    -- Straight predictions are for the supported Flow shots only.
+    local spStraightFlowStyles = {
+        sae = true, kaiser = true, masterykaiser = true,
+        isagi = true, nelisagi = true, rin = true, bachira = true, karasu = true, kunigami = true, reo = true, kiyora = true, otoya = true,
+    }
+    local spEnemyFlow = setmetatable({}, { __mode = "k" })
+
+    local function spCanPredictStraightFlow(character, style, isEnemy)
+        if not ShotPredictor.ShowStraightShots or not spStraightFlowStyles[style] then return false end
+        local state = character:FindFirstChild("state")
+        local flow = state and state:FindFirstChild("flow")
+        local value = tonumber(flow and flow.Value) or tonumber(character:GetAttribute("flow"))
+        if value and (value <= 0 or value >= 100) then
+            spEnemyFlow[character] = nil
+            return false
+        end
+        local explicit = character:GetAttribute("FlowActive")
+        if type(explicit) == "boolean" then return explicit end
+        if not isEnemy then return IsInFlow() == true end
+        if not value then return false end
+
+        -- Enemy Flow is inferred from replicated meter changes or lastAwaken.
+        local previous = spEnemyFlow[character]
+        local active = previous and previous.active or false
+        if previous and value < previous.value then
+            active = true
+        elseif previous and value > previous.value then
+            active = false
+        elseif not previous then
+            local folder = ReplicatedStorage:FindFirstChild("workspace")
+            local lastAwaken = folder and folder:FindFirstChild("lastAwaken")
+            local who = lastAwaken and lastAwaken.Value
+            active = who == character or who == character.Name
+                or (typeof(who) == "Instance" and who.Name == character.Name)
+        end
+        spEnemyFlow[character] = { value = value, active = active }
+        return active
+    end
+
     local function spUpdateActiveStyle(character, now)
         if (now - spLastStyleCheck) < 0.5 then return end
         spLastStyleCheck = now
@@ -4092,7 +4296,7 @@ do
         local startCF = params.CFrame
         local startPos = startCF.Position
         local noY = params.NoY == true
-        local gravityY = noY and 0 or (-196.2 * 2.5)
+        local gravityY = noY and 0 or (-196.2 * (params.GravityMult or 2.5))
         local speed = params.Speed
         local maxTime = params.maxTime
         local curveTime = params.curveTime
@@ -4107,7 +4311,10 @@ do
         local loopHeight = params.LoopHeight or 2
 
         local vel = params.Velocity
-        local curveVelMag = vel.Magnitude * curveTime
+        local baseVelMag = vel.Magnitude
+        local initCurve = params.InitialCurve or curveTime
+        local curveAccel = params.CurveAccel
+        local curveVelMag = baseVelMag * initCurve
         local rightVec = -startCF.RightVector
 
         if isCurve and not doLoopty then
@@ -4115,9 +4322,9 @@ do
                 curveVelMag = curveVelMag * 0.5
             else
                 if isLeft then
-                    vel = vel + (-startCF.RightVector * curveVelMag)
+                    vel = vel + (rightVec * curveVelMag)
                 else
-                    vel = vel + (startCF.RightVector * curveVelMag)
+                    vel = vel - (rightVec * curveVelMag)
                 end
             end
         end
@@ -4134,16 +4341,22 @@ do
         local currentVelZ = vel.Z
 
         local curTime = 0
-        local stepDt = 1 / 45
+        local stepDt = 1 / 60
         local curveElapsed = 0
         local bounceLimit = 5
         local groundLevel = 0.85
+        local hasBarrier = spBarrier ~= nil
+        local maxPoints = ShotPredictor.MaxPoints
+        local totalSteps = math.max(1, math.ceil(maxTime / stepDt))
+        local recordStride = math.max(1, math.ceil(totalSteps / (maxPoints - 1)))
+        local stepIdx = 0
 
         while curTime < maxTime do
             local remaining = maxTime - curTime
             local dt = remaining < stepDt and remaining or stepDt
             curTime = curTime + dt
             if dt <= 0 then break end
+            stepIdx = stepIdx + 1
 
             local scaledDt = dt / speed
 
@@ -4165,10 +4378,10 @@ do
             local horizVelZ = currentVelZ
             local vertVelY = noY and 0 or currentVelY
 
-            if spBarrier then
+            if hasBarrier and (horizVelX ~= 0 or horizVelZ ~= 0) then
+                local originV3 = sp_v3_new(currentPosX, currentPosY, currentPosZ)
                 local moveStep = sp_v3_new(horizVelX * scaledDt, 0, horizVelZ * scaledDt)
-                local currentPosV3 = sp_v3_new(currentPosX, currentPosY, currentPosZ)
-                local rayHit = Workspace:Raycast(currentPosV3, moveStep, spRayParams)
+                local rayHit = Workspace:Raycast(originV3, moveStep, spRayParams)
                 if rayHit then
                     local norm = rayHit.Normal
                     local dot = horizVelX * norm.X + horizVelZ * norm.Z
@@ -4193,7 +4406,7 @@ do
                 end
             elseif isCurve and curveElapsed < curveTime then
                 curveElapsed = sp_m_clamp(curveElapsed + scaledDt, 0, curveTime)
-                local offsetMag = (curveVelMag * curvePower * 2) * scaledDt
+                local offsetMag = (curveAccel and (baseVelMag * curveAccel) or (curveVelMag * curvePower * 2)) * scaledDt
                 if isLeft then
                     horizVelX = horizVelX - rightVec.X * offsetMag
                     horizVelZ = horizVelZ - rightVec.Z * offsetMag
@@ -4206,7 +4419,7 @@ do
             if doLoopty and (horizVelX * horizVelX + horizVelZ * horizVelZ) > 0.01 and currentPosY > 0.9 then
                 local loopAngle = curTime * loopSpeed
                 local hUnit = sp_v3_new(horizVelX, 0, horizVelZ).Unit
-                local unitCross1 = hUnit:Cross(sp_v3_new(0, 1, 0)).Unit
+                local unitCross1 = hUnit:Cross(Vector3.yAxis).Unit
                 local unitCross2 = unitCross1:Cross(hUnit).Unit
                 local loopOffset = unitCross1 * (sp_m_sin(loopAngle) * loopRadius * loopWidth) +
                     unitCross2 * (sp_m_cos(loopAngle) * loopRadius * loopHeight)
@@ -4244,10 +4457,13 @@ do
             end
             currentVelZ = horizVelZ
 
-            pointsCount = pointsCount + 1
-            spPointsBuffer[pointsCount] = sp_v3_new(currentPosX, currentPosY, currentPosZ)
+            local stopped = (velMagSq < 0.01 and (noY or currentPosY < 1.85))
+            if (stepIdx % recordStride == 0) or curTime >= maxTime or stopped then
+                pointsCount = pointsCount + 1
+                spPointsBuffer[pointsCount] = sp_v3_new(currentPosX, currentPosY, currentPosZ)
+            end
 
-            if pointsCount >= ShotPredictor.MaxPoints or (velMagSq < 0.01 and (noY or currentPosY < 1.85)) then
+            if pointsCount >= maxPoints or stopped then
                 break
             end
         end
@@ -4612,12 +4828,83 @@ do
         return nil, nil
     end
 
-    local function spRenderPath(pointsCount, pool, marker, config, colors, isEnemy)
+    local function spSegmentHitsGoal(p1, p2, goalData)
+        local l1 = goalData.cf:PointToObjectSpace(p1)
+        local l2 = goalData.cf:PointToObjectSpace(p2)
+        local h = goalData.half
+        local dx = l2.X - l1.X
+        local dy = l2.Y - l1.Y
+        local dz = l2.Z - l1.Z
+        local tmin = 0
+        local tmax = 1
+
+        if sp_m_abs(dx) < 1e-6 then
+            if l1.X < -h.X or l1.X > h.X then return nil end
+        else
+            local t1 = (-h.X - l1.X) / dx
+            local t2 = (h.X - l1.X) / dx
+            if t1 > t2 then t1, t2 = t2, t1 end
+            if t1 > tmin then tmin = t1 end
+            if t2 < tmax then tmax = t2 end
+            if tmin > tmax then return nil end
+        end
+
+        if sp_m_abs(dy) < 1e-6 then
+            if l1.Y < -h.Y or l1.Y > h.Y then return nil end
+        else
+            local t1 = (-h.Y - l1.Y) / dy
+            local t2 = (h.Y - l1.Y) / dy
+            if t1 > t2 then t1, t2 = t2, t1 end
+            if t1 > tmin then tmin = t1 end
+            if t2 < tmax then tmax = t2 end
+            if tmin > tmax then return nil end
+        end
+
+        if sp_m_abs(dz) < 1e-6 then
+            if l1.Z < -h.Z or l1.Z > h.Z then return nil end
+        else
+            local t1 = (-h.Z - l1.Z) / dz
+            local t2 = (h.Z - l1.Z) / dz
+            if t1 > t2 then t1, t2 = t2, t1 end
+            if t1 > tmin then tmin = t1 end
+            if t2 < tmax then tmax = t2 end
+            if tmin > tmax then return nil end
+        end
+
+        local lx = l1.X + dx * tmin
+        local ly = l1.Y + dy * tmin
+        local isTopBin = ly >= h.Y * 0.60 and sp_m_abs(lx) >= h.X * 0.60
+        return p1:Lerp(p2, tmin), isTopBin
+    end
+
+    local function spFindGoalHit(pointsCount, team)
+        local map = Workspace:FindFirstChild("map")
+        local goalPart = map and map:FindFirstChild(team == "A" and "Bgoal" or team == "B" and "Agoal" or "")
+        if not goalPart or not goalPart:IsA("BasePart") then return nil end
+        local size = goalPart.Size
+        local goalData = { cf = goalPart.CFrame, half = sp_v3_new(math.max(0.01, size.X * 0.5 - 0.85), math.max(0.01, size.Y * 0.5 - 0.85), size.Z * 0.5) }
+        for i = 1, pointsCount - 1 do
+            local hit, top = spSegmentHitsGoal(spPointsBuffer[i], spPointsBuffer[i + 1], goalData)
+            if hit then return i, hit, top end
+        end
+    end
+
+    local function spRenderPath(pointsCount, pool, marker, config, colors, isEnemy, straight, team)
         if pointsCount < 2 then
             spHidePool(pool, marker)
             return
         end
+        local highlight
+        if ShotPredictor.GoalColorHighlight and not isEnemy then
+            local idx, pos, top = spFindGoalHit(pointsCount, team)
+            if idx then
+                pointsCount = idx + 1
+                spPointsBuffer[pointsCount] = pos
+                highlight = top and Color3.fromRGB(255, 215, 0) or Color3.fromRGB(0, 255, 90)
+            end
+        end
         local segCount = pointsCount - 1
+        local opacity = (straight and not highlight) and ShotPredictor.StraightLineTransparency or ShotPredictor.LineTransparency
         for i = 1, segCount do
             local p1 = spPointsBuffer[i]
             local p2 = spPointsBuffer[i + 1]
@@ -4630,8 +4917,8 @@ do
             if dist > 0.02 then
                 part.Size = sp_v3_new(ShotPredictor.LineThickness, ShotPredictor.LineThickness, dist)
                 part.CFrame = sp_cf_lookAt(p1, p2) * sp_cf_new(0, 0, -dist * 0.5)
-                part.Color = (colors and colors[i]) or config.LineColor
-                part.Transparency = ShotPredictor.LineTransparency
+                part.Color = highlight or (colors and colors[i]) or config.LineColor
+                part.Transparency = opacity
             else
                 part.Transparency = 1
             end
@@ -4652,14 +4939,19 @@ do
             end
         else
             local lastPos = spPointsBuffer[pointsCount]
+            marker.Color = highlight or config.LandingMarkerColor
             marker.Transparency = 0.35
             marker.CFrame = sp_cf_new(lastPos.X, lastPos.Y + 0.08, lastPos.Z) * sp_cf_angles(0, 0, sp_m_rad(90))
         end
     end
 
-    local function spPredictPath(targetChar, targetHrp, targetConfig, isEnemy, straight)
+    local function spPredictPath(targetChar, targetHrp, targetConfig, isEnemy, straight, profile)
         local dir, vel, startPos, startCF
-        local power = straight and ShotPredictor.StraightShotPower or (isEnemy and (targetConfig.DefaultShotPower or 110) or spCurrentShotPower)
+        profile = profile or targetConfig
+        local power = straight and ShotPredictor.StraightShotPower or (targetConfig.DefaultShotPower or 110)
+        if not isEnemy and profile == STYLES_CONFIG.otoya and AntiCounter.OtoyaTimingPredictor then
+            power = profile.CritShotPower or power
+        end
         local baseSpeed = (power / 10) * 50
 
         if isEnemy then
@@ -4674,7 +4966,7 @@ do
             startPos = targetHrp.Position
             startCF = sp_cf_lookAt(startPos, startPos + dir)
         else
-            dir = spResolveDirection(targetHrp, targetConfig)
+            dir = spResolveDirection(targetHrp, profile)
             vel = dir * baseSpeed
             startPos = spGetBallOrigin(targetChar, targetHrp, dir)
             startCF = sp_cf_lookAt(startPos, startPos + dir)
@@ -4686,17 +4978,36 @@ do
         spShotParamsObj.Velocity = vel
         spShotParamsObj.CFrame = startCF
         spShotParamsObj.IsCurve = curveVal
-        spShotParamsObj.Speed = straight and targetConfig.DefaultSpeed or (isEnemy and (targetConfig.DefaultSpeed or 1.4) or spCurrentSpeed)
+        spShotParamsObj.InitialCurve = not straight and targetConfig.InitialCurve or nil
+        spShotParamsObj.CurveAccel = not straight and targetConfig.CurveAccel or nil
+        spShotParamsObj.GravityMult = profile.GravityMult
+        spShotParamsObj.Speed = profile.DefaultSpeed or 1.4
         spShotParamsObj.curveTime = targetConfig.CurveTime
         spShotParamsObj.curvePower = targetConfig.CurvePower
         spShotParamsObj.maxTime = targetConfig.MaxTime
         spShotParamsObj.NoY = isEnemy
 
         local pointsCount
-        if not straight and targetConfig == STYLES_CONFIG["rin"] then
+        if not straight and ShotPredictor.UseRecordedRin and targetConfig == STYLES_CONFIG["rin"] then
             pointsCount = spPredictRin(targetChar, targetHrp, isEnemy)
         else
             pointsCount = spSimulateTrajectory(spShotParamsObj)
+            local cut = not straight and targetConfig.TailCut
+            if not isEnemy and cut and cut > 0 and cut < 0.9 then
+                local total = 0
+                for i = 1, pointsCount - 1 do total = total + (spPointsBuffer[i+1] - spPointsBuffer[i]).Magnitude end
+                local maxDist, acc = total * (1 - cut), 0
+                for i = 1, pointsCount - 1 do
+                    local p1, p2 = spPointsBuffer[i], spPointsBuffer[i+1]
+                    local len = (p2 - p1).Magnitude
+                    if acc + len >= maxDist and len > 0.001 then
+                        spPointsBuffer[i+1] = p1:Lerp(p2, (maxDist - acc)/len)
+                        pointsCount = i+1
+                        break
+                    end
+                    acc = acc + len
+                end
+            end
         end
         return pointsCount
     end
@@ -4727,6 +5038,16 @@ do
             return
         end
 
+        local updateNow = os.clock()
+        if updateNow - ShotPredictor.LastUpdate < 1 / 30 then return end
+        ShotPredictor.LastUpdate = updateNow
+        local map = Workspace:FindFirstChild("map")
+        local barrier = map and map:FindFirstChild("barriar")
+        if barrier ~= spBarrier then
+            spBarrier = barrier
+            spRayParams.FilterType = barrier and Enum.RaycastFilterType.Include or Enum.RaycastFilterType.Exclude
+            spRayParams.FilterDescendantsInstances = barrier and {barrier} or {char}
+        end
         local myTeam = spGetMyTeam()
 
         local targetChar = nil
@@ -4734,11 +5055,13 @@ do
         local targetConfig = nil
         local targetStyleKey = nil
         local isEnemy = false
+        local showStraightFlow = false
 
         if HasBall and HasBall(Player.Name) then
             local now = os.clock()
             spUpdateActiveStyle(char, now)
-            if (ShotPredictor.ShowCurveShots and spActiveConfig) or ShotPredictor.ShowStraightShots then
+            showStraightFlow = spCanPredictStraightFlow(char, spGetCharacterStyle(char), false)
+            if spActiveConfig or showStraightFlow then
                 local valid = true
                 if ShotPredictor.OnlyNearEnemyGoalBox and myTeam then
                     if not ShotPredictor.IsInEnemyGoalbox(hrp.Position, myTeam) then
@@ -4755,6 +5078,10 @@ do
                     targetHrp = hrp
                     targetConfig = spActiveConfig
                     targetStyleKey = spActiveStyleName
+                    if targetStyleKey == "sae" and IsSaeReflex() then
+                        targetConfig = STYLES_CONFIG.sae_reflex
+                        targetStyleKey = "sae_reflex"
+                    end
                     isEnemy = false
                 end
             end
@@ -4770,7 +5097,8 @@ do
                 if valid then
                     local enemyStyle = spGetCharacterStyle(enemyChar) or ""
                     local cfg = STYLES_CONFIG[enemyStyle]
-                    if (ShotPredictor.ShowCurveShots and cfg) or ShotPredictor.ShowStraightShots then
+                    showStraightFlow = spCanPredictStraightFlow(enemyChar, enemyStyle, true)
+                    if cfg or showStraightFlow then
                         targetChar = enemyChar
                         targetHrp = enemyHrp
                         targetConfig = cfg
@@ -4786,18 +5114,19 @@ do
             return
         end
 
-        if ShotPredictor.ShowCurveShots and targetConfig then
+        local isCurve = targetConfig and targetConfig.Curve ~= nil
+        if targetConfig and ((isCurve and ShotPredictor.ShowCurveShots) or (not isCurve and ShotPredictor.ShowNoCurveStyles)) then
             spUpdateColorGradient(targetConfig, targetStyleKey)
             local pointsCount = spPredictPath(targetChar, targetHrp, targetConfig, isEnemy, false)
-            spRenderPath(pointsCount, spPartPool, spLandingMarker, targetConfig, spCachedColors, isEnemy)
+            spRenderPath(pointsCount, spPartPool, spLandingMarker, targetConfig, spCachedColors, isEnemy, not isCurve, myTeam)
         else
             spHidePool(spPartPool, spLandingMarker)
         end
 
-        if ShotPredictor.ShowStraightShots then
+        if showStraightFlow then
             spEnsureStraightVisuals()
-            local pointsCount = spPredictPath(targetChar, targetHrp, spStraightConfig, isEnemy, true)
-            spRenderPath(pointsCount, spStraightPool, spStraightMarker, spStraightConfig, nil, isEnemy)
+            local pointsCount = spPredictPath(targetChar, targetHrp, spStraightConfig, isEnemy, true, targetConfig or spStraightConfig)
+            spRenderPath(pointsCount, spStraightPool, spStraightMarker, spStraightConfig, nil, isEnemy, true, myTeam)
         else
             spHidePool(spStraightPool, spStraightMarker)
         end
@@ -4837,7 +5166,22 @@ do
     })
 
     Library:CreateToggle(ShotPredictorSection, {
-        Name = "Straight Shots",
+        Name = "No-Curve Styles",
+        Default = false,
+        Callback = function(v) ShotPredictor.ShowNoCurveStyles = v end
+    })
+    Library:CreateToggle(ShotPredictorSection, {
+        Name = "Goal / Top Bin Highlight",
+        Default = true,
+        Callback = function(v) ShotPredictor.GoalColorHighlight = v end
+    })
+    Library:CreateToggle(ShotPredictorSection, {
+        Name = "Use Recorded Rin Predictor",
+        Default = false,
+        Callback = function(v) ShotPredictor.UseRecordedRin = v end
+    })
+    Library:CreateToggle(ShotPredictorSection, {
+        Name = "Straight Flow Shots",
         Default = true,
         Callback = function(v) ShotPredictor.ShowStraightShots = v end
     })
@@ -4968,9 +5312,21 @@ function AutoLineUps.GetReoSkill3Name()
     return tn and tn.Text or nil
 end
 
+function AutoLineUps.GetSkillToolName(skillSlot)
+    local btn = FindSkillButton(skillSlot)
+    local base = btn and btn:FindFirstChild("Base")
+    local tn = base and base:FindFirstChild("ToolName")
+    return tn and tn.Text or nil
+end
+
+function AutoLineUps.MatchesRequiredTool(cfg)
+    return cfg ~= nil and (not cfg.requiredToolName or AutoLineUps.GetSkillToolName(cfg.skillName) == cfg.requiredToolName)
+end
+
 AutoLineUps.StylesConfig = {
     rin = {
         skillName = "skill3",
+        singleTap = true,
         markerColor = Color3.fromRGB(81, 149, 144),
         requiredKey = Enum.KeyCode.Three,
         points = {
@@ -4992,6 +5348,7 @@ AutoLineUps.StylesConfig = {
     },
     rin_flow = {
         skillName = "skill4",
+        requiredToolName = "Kill.",
         markerColor = Color3.fromRGB(255, 60, 60),
         requiredKey = Enum.KeyCode.Four,
         flow = true,
@@ -5042,6 +5399,12 @@ AutoLineUps.StylesConfig = {
                 { targetPosition = Vector3.new(-648.20, 3.00, 1563.40), mouseTargetPosition = Vector3.new(-542.75, 44.91, 1665.63), lookAtHeight = 44.91 }
             }
         }
+    },
+    sae_reflex = {
+        skillName = "skill3",
+        markerColor = Color3.fromRGB(0, 210, 255),
+        requiredKey = Enum.KeyCode.Three,
+        points = { A = {}, B = {} }
     },
     yukimiya = {
         skillName = "skill1",
@@ -5099,6 +5462,8 @@ AutoLineUps.StylesConfig = {
     otoya = { skillName = "skill1", markerColor = Color3.fromRGB(135, 195, 124), requiredKey = Enum.KeyCode.One, points = { A = {}, B = {} } },
     kiyora = { skillName = "skill1", markerColor = Color3.fromRGB(0, 85, 127), requiredKey = Enum.KeyCode.One, points = { A = {}, B = {} } },
     kiyora_strong = { skillName = "skill1", followUpSkill = "Tspecialer", followUpDelay = 0.03, markerColor = Color3.fromRGB(0, 140, 210), requiredKey = Enum.KeyCode.One, points = { A = {}, B = {} } },
+    nagi = { skillName = "skill3", markerColor = Color3.fromRGB(220, 230, 255), requiredKey = Enum.KeyCode.Three, points = { A = {}, B = {} } },
+    reo = { skillName = "skill3", requiredToolName = "Draconic Shot", markerColor = Color3.fromRGB(165, 85, 255), requiredKey = Enum.KeyCode.Three, points = { A = {}, B = {} } },
     shidou = { skillName = "skill2", followUpSkill = "Tspecialer", followUpDelay = 0.03, markerColor = Color3.fromRGB(242, 85, 139), requiredKey = Enum.KeyCode.Two, points = { A = {}, B = {} } },
 }
 
@@ -5116,6 +5481,7 @@ function AutoLineUps.GetStyle()
     end
     local s = Player:GetAttribute("style")
     if s == "masterykaiser" then s = "kaiser" end
+    if s == "sae" and IsSaeReflex() then s = "sae_reflex" end
     return s
 end
 
@@ -5217,6 +5583,9 @@ end
 function AutoLineUps.SetMarkerColor(marker, color)
     if marker:IsA("BasePart") then
         marker.Color = color
+        for _, child in ipairs(marker:GetChildren()) do
+            if child:IsA("BasePart") then child.Color = color:Lerp(Color3.new(1, 1, 1), 0.5) end
+        end
         return
     end
     for _, v in ipairs(marker:GetDescendants()) do
@@ -5259,7 +5628,7 @@ function AutoLineUps.GetMarkerPosition(marker)
         marker:GetAttribute("TargetZ") or 0)
 end
 
-function AutoLineUps.CreateMarker(pos, color, index)
+function AutoLineUps.CreateMarker(pos, color, index, aimDir)
     local marker = AzlLife.New("Part")
     marker.Name = "LineUpMarker_" .. index
     marker.Size = AutoLineUps.Config.markerSize
@@ -5277,6 +5646,39 @@ function AutoLineUps.CreateMarker(pos, color, index)
     marker.Transparency = 0.5
     marker:SetAttribute("BaseColor", color)
     marker.Parent = Workspace
+    if aimDir and AutoLineUps.Config.showDirectionArrow == true then
+        local flatDir = Vector3.new(aimDir.X, 0, aimDir.Z)
+        if flatDir.Magnitude > 0.01 then
+            flatDir = flatDir.Unit
+            local rightDir = Vector3.new(-flatDir.Z, 0, flatDir.X)
+            local radius = (AutoLineUps.Config.markerSize and AutoLineUps.Config.markerSize.Y or 8) * 0.5
+            local arrowCol = color:Lerp(Color3.new(1, 1, 1), 0.5)
+            local y = groundPos.Y + 0.26
+            local basePos = Vector3.new(groundPos.X, y, groundPos.Z) + flatDir * (radius + 0.3)
+            local tipPos = basePos + flatDir * 2.8
+
+            local function makeSeg(p1, p2, w, nm)
+                local seg = AzlLife.New("Part")
+                seg.Name = nm
+                seg.Material = Enum.Material.Neon
+                seg.Color = arrowCol
+                seg.Transparency = 0.2
+                seg.Anchored = true
+                seg.CanCollide = false
+                seg.CanQuery = false
+                seg.CanTouch = false
+                seg.CastShadow = false
+                seg.Size = Vector3.new(w, 0.14, (p2 - p1).Magnitude)
+                seg.CFrame = CFrame.lookAt((p1 + p2) * 0.5, p2)
+                seg.Parent = marker
+            end
+
+            makeSeg(basePos, tipPos, 0.32, "ArrowShaft")
+            makeSeg(tipPos, tipPos - flatDir * 1.15 + rightDir * 0.85, 0.28, "ArrowLeft")
+            makeSeg(tipPos, tipPos - flatDir * 1.15 - rightDir * 0.85, 0.28, "ArrowRight")
+        end
+    end
+
     return marker
 end
 
@@ -5310,31 +5712,35 @@ function AutoLineUps.CreateMarkers()
                 if shouldShow then table.insert(configsToUse, { config = cfg, name = mappedStyle, isReo = true }) end
             end
         end
+        local reoCfg = AutoLineUps.StylesConfig.reo
+        if reoCfg and reoCfg.points[team] and AutoLineUps.MatchesRequiredTool(reoCfg) then
+            table.insert(configsToUse, { config = reoCfg, name = "reo", isReo = false })
+        end
     else
         local flowCfgName = style .. "_flow"
         local flowCfg = AutoLineUps.StylesConfig[flowCfgName]
         local hasFlow = AutoLineUps.FlowState.HasFlow
-        local hasFlowCfg = flowCfg and flowCfg.flow and flowCfg.points and flowCfg.points[team]
+        local hasFlowCfg = flowCfg and flowCfg.flow and flowCfg.points and flowCfg.points[team] and AutoLineUps.MatchesRequiredTool(flowCfg)
         local shouldDisableRegular = AutoLineUps.Config.disableRegularInFlow and hasFlow and hasFlowCfg
 
         if not shouldDisableRegular then
             local cfg = AutoLineUps.StylesConfig[style]
-            if cfg and cfg.points[team] and not cfg.flow then
+            if cfg and cfg.points[team] and not cfg.flow and AutoLineUps.MatchesRequiredTool(cfg) then
                 table.insert(configsToUse, { config = cfg, name = style, isReo = false })
             end
             local curveCfgName = style .. "_curve"
             local curveCfg = AutoLineUps.StylesConfig[curveCfgName]
-            if curveCfg and curveCfg.points[team] and not curveCfg.flow then
+            if curveCfg and curveCfg.points[team] and not curveCfg.flow and AutoLineUps.MatchesRequiredTool(curveCfg) then
                 table.insert(configsToUse, { config = curveCfg, name = curveCfgName, isReo = false })
             end
             local strongCfgName = style .. "_strong"
             local strongCfg = AutoLineUps.StylesConfig[strongCfgName]
-            if strongCfg and strongCfg.points[team] and not strongCfg.flow then
+            if strongCfg and strongCfg.points[team] and not strongCfg.flow and AutoLineUps.MatchesRequiredTool(strongCfg) then
                 table.insert(configsToUse, { config = strongCfg, name = strongCfgName, isReo = false })
             end
         end
 
-        if flowCfg and flowCfg.points[team] and flowCfg.flow and hasFlow then
+        if hasFlowCfg and hasFlow then
             table.insert(configsToUse, { config = flowCfg, name = flowCfgName, isReo = false })
         end
     end
@@ -5345,7 +5751,7 @@ function AutoLineUps.CreateMarkers()
         local color = cfgData.isReo and AutoLineUps.ReoMarkerColor or c.markerColor
         for _, pt in ipairs(c.points[team]) do
             if pt.isCustom then
-                jobs[#jobs + 1] = { position = pt.targetPosition, color = color, record = pt.savedRecord }
+                jobs[#jobs + 1] = { position = pt.targetPosition, color = color, record = pt.savedRecord, aimDir = pt.lookVector or (pt.mouseTargetPosition - pt.targetPosition) }
             end
         end
     end
@@ -5354,7 +5760,7 @@ function AutoLineUps.CreateMarkers()
     AzlLife.Spawn(function()
         for index, job in ipairs(jobs) do
             if not AutoLineUps.Enabled or generation ~= AutoLineUps.MarkerGeneration then return end
-            local marker = AutoLineUps.CreateMarker(job.position, job.color, index)
+            local marker = AutoLineUps.CreateMarker(job.position, job.color, index, job.aimDir)
             AutoLineUps.Markers[index] = marker
             if job.record then
                 AutoLineUps.MarkersByRecord[job.record] = marker
@@ -5419,22 +5825,26 @@ function AutoLineUps.GetActivePoint()
                     })
             end
         end
+        local reoCfg = AutoLineUps.StylesConfig.reo
+        if reoCfg and reoCfg.points[team] and AutoLineUps.MatchesRequiredTool(reoCfg) then
+            table.insert(configsToCheck, reoCfg)
+        end
     else
         local flowCfg = AutoLineUps.StylesConfig[style .. "_flow"]
         local hasFlow = AutoLineUps.FlowState.HasFlow
-        local hasFlowCfg = flowCfg and flowCfg.flow and flowCfg.points and flowCfg.points[team]
+        local hasFlowCfg = flowCfg and flowCfg.flow and flowCfg.points and flowCfg.points[team] and AutoLineUps.MatchesRequiredTool(flowCfg)
         local shouldDisableRegular = AutoLineUps.Config.disableRegularInFlow and hasFlow and hasFlowCfg
 
         if not shouldDisableRegular then
             local cfg = AutoLineUps.StylesConfig[style]
-            if cfg and cfg.points[team] and not cfg.flow then table.insert(configsToCheck, cfg) end
+            if cfg and cfg.points[team] and not cfg.flow and AutoLineUps.MatchesRequiredTool(cfg) then table.insert(configsToCheck, cfg) end
             local curveCfg = AutoLineUps.StylesConfig[style .. "_curve"]
-            if curveCfg and curveCfg.points[team] and not curveCfg.flow then table.insert(configsToCheck, curveCfg) end
+            if curveCfg and curveCfg.points[team] and not curveCfg.flow and AutoLineUps.MatchesRequiredTool(curveCfg) then table.insert(configsToCheck, curveCfg) end
             local strongCfg = AutoLineUps.StylesConfig[style .. "_strong"]
-            if strongCfg and strongCfg.points[team] and not strongCfg.flow then table.insert(configsToCheck, strongCfg) end
+            if strongCfg and strongCfg.points[team] and not strongCfg.flow and AutoLineUps.MatchesRequiredTool(strongCfg) then table.insert(configsToCheck, strongCfg) end
         end
 
-        if flowCfg and flowCfg.points[team] and flowCfg.flow and hasFlow then
+        if hasFlowCfg and hasFlow then
             if flowCfg.noEnemyRadius then
                 if not AutoLineUps.HasEnemyNearby(flowCfg.noEnemyRadius) then table.insert(configsToCheck, flowCfg) end
             elseif flowCfg.requireEnemyRadius then
@@ -5599,7 +6009,7 @@ AutoLineUps.WindupTimes = {
 
 AutoLineUps.SpinReleaseLead = 1 / 240
 AutoLineUps.SpinStyleAliases = {
-    rin_flow = "rin", yukimiya_flow = "yukimiya",
+    rin_flow = "rin", yukimiya_flow = "yukimiya", sae_reflex = "sae",
     barou_curve = "barou", masterykaiser = "kaiser",
     kaiser_flow = "kaiser", masterykaiser_flow = "kaiser",
     nelisagi = "isagi", kiyora_strong = "kiyora",
@@ -5871,6 +6281,25 @@ function AutoLineUps.PerformAction(cfg, isCancelled, onFirstDispatch)
         end
     end
 
+    if not AutoLineUps.MatchesRequiredTool(cfg) or isCancelled() then return false end
+    if cfg.singleTap then
+        if AutoLineUps.IsSkillOnCooldown(cfg.skillName) then return false end
+        beforeDispatch()
+        BN_SendClientCFrame()
+        local ok, sent = pcall(function()
+            if not UserInputService.TouchEnabled and cfg.requiredKey then
+                local vim = game:GetService("VirtualInputManager")
+                AzlLife.Key(vim, true, cfg.requiredKey, false, game)
+                AzlLife.Delay(0.04, function() pcall(AzlLife.Key, vim, false, cfg.requiredKey, false, game) end)
+                return true
+            end
+            local btn = FindSkillButton(cfg.skillName)
+            local base = btn and btn:FindFirstChild("Base")
+            if base and firesignal then firesignal(base.Activated); return true end
+            return false
+        end)
+        return ok and sent == true
+    end
     if cfg.followUpSkill then
         if AutoLineUps.IsSkillOnCooldown(cfg.skillName) or AutoLineUps.IsSkillOnCooldown(cfg.followUpSkill) then
             return false
@@ -5894,7 +6323,7 @@ function AutoLineUps.PerformAction(cfg, isCancelled, onFirstDispatch)
     local startTime = tick()
     local cooldownDetected = false
     while tick() - startTime < 1.0 do
-        if isCancelled() then return false end
+        if isCancelled() or not AutoLineUps.MatchesRequiredTool(cfg) then return false end
         beforeDispatch()
         BN_SendClientCFrame()
         executeSkillTrigger(cfg.skillName, cfg.requiredKey, false)
@@ -6307,6 +6736,12 @@ function AutoLineUps.Start()
                 AutoLineUps.CurrentReoSkill = newReoSkill4
                 AutoLineUps.CurrentReoSkill3 = newReoSkill3
             end
+        elseif newStyle == "rin" then
+            local tool = AutoLineUps.GetSkillToolName("skill4")
+            if tool ~= AutoLineUps.CurrentRinSkill4 then
+                reoSkillChanged = true
+                AutoLineUps.CurrentRinSkill4 = tool
+            end
         end
         if newTeam ~= AutoLineUps.CurrentTeam or newStyle ~= AutoLineUps.CurrentStyle or flowChanged or reoSkillChanged then
             AutoLineUps.CurrentTeam = newTeam
@@ -6343,6 +6778,15 @@ function AutoLineUps.Stop()
     AutoLineUps.SafeRestore()
     SafeNotify("Auto Line Ups Disabled", 2, "Disable")
 end
+
+Library:CreateToggle(AutoLineUpsSection, {
+    Name = "Show Direction Arrow",
+    Default = false,
+    Callback = function(v)
+        AutoLineUps.Config.showDirectionArrow = v
+        if AutoLineUps.Enabled then AutoLineUps.CreateMarkers() end
+    end
+})
 
 AutoLineUps.Toggle = Library:CreateToggle(AutoLineUpsSection, {
     Name = "Enable",
@@ -6559,6 +7003,9 @@ LineUpCreator = {
         ["94714913486342"] = "otoya",
         ["114955963969575"] = "kiyora",
         ["106320194059952"] = "shidou",
+        ["106307629508344"] = "sae_reflex",
+        ["73786427576386"] = "nagi",
+        ["98975331828005"] = "reo",
     },
     AnimationDelays = {
         ["100709498654724"] = 0.15,
@@ -6576,6 +7023,9 @@ LineUpCreator = {
         ["94714913486342"] = 0.14,
         ["114955963969575"] = 1.3,
         ["106320194059952"] = 0.5,
+        ["106307629508344"] = 0.23,
+        ["73786427576386"] = 0.45,
+        ["98975331828005"] = 0.45,
     },
     LastShotData = nil,
     WaitingForGoal = false,
@@ -6767,6 +7217,7 @@ function LineUpCreator.GetCurrentAnimationId()
             if num and LineUpCreator.SkillAnimations[num] then
                 local styleStr = LineUpCreator.SkillAnimations[num]
                 if styleStr == "masterykaiser" then styleStr = "kaiser" end
+                if styleStr == "sae" and IsSaeReflex() then styleStr = "sae_reflex" end
                 return num, styleStr
             end
         end
@@ -7788,30 +8239,16 @@ local dubVoicelineNames = {
 }
 
 local MarketplaceService = game:GetService("MarketplaceService")
-local hasDubGamepass = false
-pcall(function()
-    hasDubGamepass = MarketplaceService:UserOwnsGamePassAsync(Player.UserId, 1672150010)
+local dubCheckOk, hasDubGamepass = pcall(function()
+    return MarketplaceService:UserOwnsGamePassAsync(Player.UserId, 1672150010)
 end)
-
-local function disableAllDubVoicelines()
-    local setting = Player:FindFirstChild("setting") or Player:WaitForChild("setting", 3)
-    if setting then
-        for _, name in ipairs(dubVoicelineNames) do
-            local value = setting:FindFirstChild(name)
-            if value and value:IsA("BoolValue") then
-                value.Value = false
-            end
-        end
-    end
-end
-
-if hasDubGamepass then
-    disableAllDubVoicelines()
-else
+if dubCheckOk and not hasDubGamepass then
+    local ready = false
     local dubToggle = Library:CreateToggle(DubSection, {
         Name = "Enable Dub Voicelines",
         Default = false,
         Callback = function(v)
+            if not ready or hasDubGamepass then return end
             local setting = Player:FindFirstChild("setting")
             if not setting then return end
             for _, name in ipairs(dubVoicelineNames) do
@@ -7821,25 +8258,17 @@ else
             SafeNotify(v and "Dub Voicelines Enabled" or "Dub Voicelines Disabled", 2)
         end
     })
-
     AzlLife.Spawn(function()
-        local recheck = false
-        pcall(function()
-            recheck = MarketplaceService:UserOwnsGamePassAsync(Player.UserId, 1672150010)
+        local ok, owns = pcall(function()
+            return MarketplaceService:UserOwnsGamePassAsync(Player.UserId, 1672150010)
         end)
-        if recheck then
-            if dubToggle and dubToggle.SetValue then
-                dubToggle:SetValue(false)
-            end
-            disableAllDubVoicelines()
+        hasDubGamepass = ok and owns
+        ready = ok and not owns
+        if not ready then
             pcall(function()
-                if DubSection and DubSection.Container then
-                    for _, child in ipairs(DubSection.Container:GetChildren()) do
-                        local lbl = child:FindFirstChildOfClass("TextLabel")
-                        if lbl and lbl.Text == "Enable Dub Voicelines" then
-                            child.Visible = false
-                        end
-                    end
+                for _, child in ipairs(DubSection.Container:GetChildren()) do
+                    local label = child:FindFirstChildOfClass("TextLabel")
+                    if label and label.Text == "Enable Dub Voicelines" then child.Visible = false end
                 end
             end)
         end
@@ -9615,6 +10044,100 @@ do
     for _, cfg in ipairs({
         { name = "Instant Center Of The World", style = "otoya", skillName = "skill5", playAnimId = "76587445975710", playerRadius = 40, blockOnce = false, kickPower = 24, kickVector = Vector3.new(0, 1, 0), key = Enum.KeyCode.V },
     }) do InstantSkill.Create(OtoyaInstantSection, cfg) end
+
+    local OtoyaTimingSection = Library:CreateSection(OtoyaCat, "Auto Timing", "right")
+    local OtoyaAutoTiming = {
+        Enabled = false,
+        Delay = 0.425,
+        Cooldown = 1.2,
+        LastTrigger = 0,
+        Sending = false,
+    }
+
+    local function isOtoyaStyle()
+        local char = Player.Character
+        if char then
+            local st = char:FindFirstChild("state")
+            local sv = st and st:FindFirstChild("style")
+            if sv and type(sv.Value) == "string" and string.lower(sv.Value) == "otoya" then
+                return true
+            end
+            local ca = char:GetAttribute("Style") or char:GetAttribute("style")
+            if type(ca) == "string" and string.lower(ca) == "otoya" then
+                return true
+            end
+        end
+        local pa = Player:GetAttribute("style") or Player:GetAttribute("Style")
+        return type(pa) == "string" and string.lower(pa) == "otoya"
+    end
+
+    local function cloneOtoyaBuffer(b)
+        local len = buffer.len(b)
+        local nb = buffer.create(len)
+        buffer.copy(nb, 0, b, 0, len)
+        return nb
+    end
+
+    if ExecutorCaps.Hook then
+        AntiCounter.OtoyaTimingObserver = function(remote, a1, a2)
+            local cfg = OtoyaAutoTiming
+            if not cfg.Enabled or cfg.Sending or not AzlLife.Active then return end
+            if typeof(remote) ~= "Instance" or not remote:IsA("RemoteEvent") or remote.Name ~= "Reliable" then return end
+            if typeof(a1) ~= "buffer" or type(a2) ~= "table" or type(a2[1]) ~= "table" or a2[1][1] ~= "skill1" or not isOtoyaStyle() then return end
+            local now = os.clock()
+            if now - cfg.LastTrigger < cfg.Cooldown then return end
+            cfg.LastTrigger = now
+            local char = Player.Character
+            local bufCopy = cloneOtoyaBuffer(a1)
+            local generation = cfg.Generation or 0
+            AzlLife.Delay(cfg.Delay, function()
+                if not AzlLife.Active or not cfg.Enabled or generation ~= (cfg.Generation or 0) or Player.Character ~= char or not isOtoyaStyle() or not remote.Parent then return end
+                cfg.Sending = true
+                pcall(function() remote:FireServer(bufCopy, {{"skill1"}}) end)
+                cfg.Sending = false
+            end)
+        end
+    end
+    AzlLife.RegisterStop(function()
+        OtoyaAutoTiming.Enabled = false
+        AntiCounter.OtoyaTimingObserver = nil
+        AntiCounter.OtoyaTimingPredictor = false
+    end)
+
+    Library:CreateToggle(OtoyaTimingSection, {
+        Name = "Enable Auto Timing",
+        Default = false,
+        Callback = function(v)
+            OtoyaAutoTiming.Generation = (OtoyaAutoTiming.Generation or 0) + 1
+            OtoyaAutoTiming.Enabled = false
+            if v then
+                if not ExecutorCaps.Hook then SafeNotify("Otoya timing requires hook support", 2); return end
+                local ok = pcall(AntiCounter.SetupTackleBlock)
+                if not ok or not AntiCounter.NamecallHook then SafeNotify("Otoya timing hook unavailable", 2); return end
+                OtoyaAutoTiming.Enabled = true
+            end
+            SafeNotify(v and "Otoya Auto Timing Enabled" or "Otoya Auto Timing Disabled", 2, v and "Enable" or "Disable")
+        end
+    })
+
+    Library:CreateToggle(OtoyaTimingSection, {
+        Name = "Timing Predictor",
+        Default = false,
+        Callback = function(v)
+            AntiCounter.OtoyaTimingPredictor = v
+            SafeNotify(v and "Otoya Timing Predictor Enabled" or "Otoya Timing Predictor Disabled", 2, v and "Enable" or "Disable")
+        end
+    })
+
+    Library:CreateSlider(OtoyaTimingSection, {
+        Name = "Timing Delay (ms)",
+        Min = 250,
+        Max = 600,
+        Default = 425,
+        Callback = function(v)
+            OtoyaAutoTiming.Delay = v / 1000
+        end
+    })
 end
 
 do
