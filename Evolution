@@ -3917,6 +3917,9 @@ do
         Enabled = false,
         Connection = nil,
         ShowForEnemies = false,
+        ShowCurveShots = true,
+        ShowStraightShots = true,
+        StraightShotPower = 110,
         OnlyNearEnemyGoalBox = false,
         OnlyInOurGoalbox = false,
         OnlyWhenGK = false,
@@ -3932,7 +3935,7 @@ do
         }
     }
 
-    local spDefaultEnemyConfig = {
+    local spStraightConfig = {
         SkillNumber = 1,
         SkillName = "Shoot",
         SkillKeyword = "shoot",
@@ -3942,9 +3945,9 @@ do
         DefaultShotPower = 110,
         DefaultSpeed = 1.4,
         MaxTime = 3.0,
-        LineColor = Color3.fromRGB(255, 60, 60),
-        SecondaryColor = Color3.fromRGB(255, 140, 140),
-        LandingMarkerColor = Color3.fromRGB(255, 70, 70),
+        LineColor = Color3.fromRGB(245, 245, 245),
+        SecondaryColor = Color3.fromRGB(245, 245, 245),
+        LandingMarkerColor = Color3.fromRGB(245, 245, 245),
     }
 
     local sp_v3_new = Vector3.new
@@ -4252,7 +4255,7 @@ do
         return pointsCount
     end
 
-    local function spResolveDirection(hrp)
+    local function spResolveDirection(hrp, aimConfig)
         local cam = Workspace.CurrentCamera or workspace.CurrentCamera
         local camAimSetting = Player:FindFirstChild("setting") and Player.setting:FindFirstChild("camAim")
         local isCamAim = (camAimSetting and camAimSetting.Value) or (ShotPredictor.AimSource == "Camera")
@@ -4266,10 +4269,10 @@ do
         end
 
         local rawCamY = (cam and cam.CFrame.LookVector.Y or 0.05) * ShotPredictor.VerticalAngleMultiplier
-        local minY = (spActiveConfig and spActiveConfig.MinElevationY) or 0.0734
-        local maxY = (spActiveConfig and spActiveConfig.MaxElevationY) or 0.587
-        local elevPow = (spActiveConfig and spActiveConfig.ElevationPower) or 0.76
-        local minCamY = (spActiveConfig and spActiveConfig.MinCamY) or 0.04
+        local minY = (aimConfig and aimConfig.MinElevationY) or 0.0734
+        local maxY = (aimConfig and aimConfig.MaxElevationY) or 0.587
+        local elevPow = (aimConfig and aimConfig.ElevationPower) or 0.76
+        local minCamY = (aimConfig and aimConfig.MinCamY) or 0.04
 
         local Y
         if rawCamY <= minCamY then
@@ -4507,18 +4510,62 @@ do
         return n
     end
 
-    local function spHideVisuals()
+    local spStraightPool, spStraightMarker
+
+    local function spEnsureStraightVisuals()
+        if spStraightPool then return end
+        spStraightPool = table.create(ShotPredictor.MaxPoints)
         for i = 1, ShotPredictor.MaxPoints do
-            local part = spPartPool[i]
+            local part = AzlLife.New("Part")
+            part.Name = "StraightTrace_" .. i
+            part.Anchored = true
+            part.CanCollide = false
+            part.CanQuery = false
+            part.CanTouch = false
+            part.CastShadow = false
+            part.Material = Enum.Material.Neon
+            part.Color = spStraightConfig.LineColor
+            part.Transparency = 1
+            part.Size = sp_v3_new(ShotPredictor.LineThickness, ShotPredictor.LineThickness, 1)
+            part.CFrame = sp_cf_new(0, -500, 0)
+            part.Parent = spLineModel
+            spStraightPool[i] = part
+        end
+        local marker = AzlLife.New("Part")
+        marker.Name = "StraightLandingMarker"
+        marker.Anchored = true
+        marker.CanCollide = false
+        marker.CanQuery = false
+        marker.CanTouch = false
+        marker.CastShadow = false
+        marker.Material = Enum.Material.Neon
+        marker.Shape = Enum.PartType.Cylinder
+        marker.Size = ShotPredictor.LandingMarkerSize
+        marker.Color = spStraightConfig.LandingMarkerColor
+        marker.Transparency = 1
+        marker.CFrame = sp_cf_new(0, -500, 0)
+        marker.Parent = spLineModel
+        spStraightMarker = marker
+    end
+
+    local function spHidePool(pool, marker)
+        if not pool then return end
+        for i = 1, ShotPredictor.MaxPoints do
+            local part = pool[i]
             if part.Transparency ~= 1 then
                 part.Transparency = 1
                 part.CFrame = sp_cf_new(0, -500, 0)
             end
         end
-        if spLandingMarker.Transparency ~= 1 then
-            spLandingMarker.Transparency = 1
-            spLandingMarker.CFrame = sp_cf_new(0, -500, 0)
+        if marker.Transparency ~= 1 then
+            marker.Transparency = 1
+            marker.CFrame = sp_cf_new(0, -500, 0)
         end
+    end
+
+    local function spHideVisuals()
+        spHidePool(spPartPool, spLandingMarker)
+        spHidePool(spStraightPool, spStraightMarker)
     end
 
     function ShotPredictor.IsInOurGoalbox(pos, myTeam)
@@ -4565,6 +4612,95 @@ do
         return nil, nil
     end
 
+    local function spRenderPath(pointsCount, pool, marker, config, colors, isEnemy)
+        if pointsCount < 2 then
+            spHidePool(pool, marker)
+            return
+        end
+        local segCount = pointsCount - 1
+        for i = 1, segCount do
+            local p1 = spPointsBuffer[i]
+            local p2 = spPointsBuffer[i + 1]
+            local dx = p2.X - p1.X
+            local dy = p2.Y - p1.Y
+            local dz = p2.Z - p1.Z
+            local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+
+            local part = pool[i]
+            if dist > 0.02 then
+                part.Size = sp_v3_new(ShotPredictor.LineThickness, ShotPredictor.LineThickness, dist)
+                part.CFrame = sp_cf_lookAt(p1, p2) * sp_cf_new(0, 0, -dist * 0.5)
+                part.Color = (colors and colors[i]) or config.LineColor
+                part.Transparency = ShotPredictor.LineTransparency
+            else
+                part.Transparency = 1
+            end
+        end
+
+        for i = segCount + 1, ShotPredictor.MaxPoints do
+            local part = pool[i]
+            if part.Transparency ~= 1 then
+                part.Transparency = 1
+                part.CFrame = sp_cf_new(0, -500, 0)
+            end
+        end
+
+        if isEnemy then
+            if marker.Transparency ~= 1 then
+                marker.Transparency = 1
+                marker.CFrame = sp_cf_new(0, -500, 0)
+            end
+        else
+            local lastPos = spPointsBuffer[pointsCount]
+            marker.Transparency = 0.35
+            marker.CFrame = sp_cf_new(lastPos.X, lastPos.Y + 0.08, lastPos.Z) * sp_cf_angles(0, 0, sp_m_rad(90))
+        end
+    end
+
+    local function spPredictPath(targetChar, targetHrp, targetConfig, isEnemy, straight)
+        local dir, vel, startPos, startCF
+        local power = straight and ShotPredictor.StraightShotPower or (isEnemy and (targetConfig.DefaultShotPower or 110) or spCurrentShotPower)
+        local baseSpeed = (power / 10) * 50
+
+        if isEnemy then
+            local look = targetHrp.CFrame.LookVector
+            local hMag = math.sqrt(look.X * look.X + look.Z * look.Z)
+            if hMag > 0.001 then
+                dir = sp_v3_new(look.X / hMag, 0, look.Z / hMag)
+            else
+                dir = sp_v3_new(0, 0, 1)
+            end
+            vel = dir * baseSpeed
+            startPos = targetHrp.Position
+            startCF = sp_cf_lookAt(startPos, startPos + dir)
+        else
+            dir = spResolveDirection(targetHrp, targetConfig)
+            vel = dir * baseSpeed
+            startPos = spGetBallOrigin(targetChar, targetHrp, dir)
+            startCF = sp_cf_lookAt(startPos, startPos + dir)
+        end
+
+        local curveVal = targetConfig.Curve
+        if curveVal == "none" or curveVal == "" then curveVal = nil end
+
+        spShotParamsObj.Velocity = vel
+        spShotParamsObj.CFrame = startCF
+        spShotParamsObj.IsCurve = curveVal
+        spShotParamsObj.Speed = straight and targetConfig.DefaultSpeed or (isEnemy and (targetConfig.DefaultSpeed or 1.4) or spCurrentSpeed)
+        spShotParamsObj.curveTime = targetConfig.CurveTime
+        spShotParamsObj.curvePower = targetConfig.CurvePower
+        spShotParamsObj.maxTime = targetConfig.MaxTime
+        spShotParamsObj.NoY = isEnemy
+
+        local pointsCount
+        if not straight and targetConfig == STYLES_CONFIG["rin"] then
+            pointsCount = spPredictRin(targetChar, targetHrp, isEnemy)
+        else
+            pointsCount = spSimulateTrajectory(spShotParamsObj)
+        end
+        return pointsCount
+    end
+
     function ShotPredictor.Update()
         if not ShotPredictor.Enabled then
             spHideVisuals()
@@ -4602,7 +4738,7 @@ do
         if HasBall and HasBall(Player.Name) then
             local now = os.clock()
             spUpdateActiveStyle(char, now)
-            if spActiveConfig then
+            if (ShotPredictor.ShowCurveShots and spActiveConfig) or ShotPredictor.ShowStraightShots then
                 local valid = true
                 if ShotPredictor.OnlyNearEnemyGoalBox and myTeam then
                     if not ShotPredictor.IsInEnemyGoalbox(hrp.Position, myTeam) then
@@ -4634,7 +4770,7 @@ do
                 if valid then
                     local enemyStyle = spGetCharacterStyle(enemyChar) or ""
                     local cfg = STYLES_CONFIG[enemyStyle]
-                    if cfg then
+                    if (ShotPredictor.ShowCurveShots and cfg) or ShotPredictor.ShowStraightShots then
                         targetChar = enemyChar
                         targetHrp = enemyHrp
                         targetConfig = cfg
@@ -4645,95 +4781,25 @@ do
             end
         end
 
-        if not targetChar or not targetHrp or not targetConfig then
+        if not targetChar or not targetHrp then
             spHideVisuals()
             return
         end
 
-        spUpdateColorGradient(targetConfig, targetStyleKey)
-
-        local dir, vel, startPos, startCF
-        local power = isEnemy and (targetConfig.DefaultShotPower or 110) or spCurrentShotPower
-        local baseSpeed = (power / 10) * 50
-
-        if isEnemy then
-            local look = targetHrp.CFrame.LookVector
-            local hMag = math.sqrt(look.X * look.X + look.Z * look.Z)
-            if hMag > 0.001 then
-                dir = sp_v3_new(look.X / hMag, 0, look.Z / hMag)
-            else
-                dir = sp_v3_new(0, 0, 1)
-            end
-            vel = dir * baseSpeed
-            startPos = targetHrp.Position
-            startCF = sp_cf_lookAt(startPos, startPos + dir)
+        if ShotPredictor.ShowCurveShots and targetConfig then
+            spUpdateColorGradient(targetConfig, targetStyleKey)
+            local pointsCount = spPredictPath(targetChar, targetHrp, targetConfig, isEnemy, false)
+            spRenderPath(pointsCount, spPartPool, spLandingMarker, targetConfig, spCachedColors, isEnemy)
         else
-            dir = spResolveDirection(targetHrp)
-            vel = dir * baseSpeed
-            startPos = spGetBallOrigin(targetChar, targetHrp, dir)
-            startCF = sp_cf_lookAt(startPos, startPos + dir)
+            spHidePool(spPartPool, spLandingMarker)
         end
 
-        local curveVal = targetConfig.Curve
-        if curveVal == "none" or curveVal == "" then curveVal = nil end
-
-        spShotParamsObj.Velocity = vel
-        spShotParamsObj.CFrame = startCF
-        spShotParamsObj.IsCurve = curveVal
-        spShotParamsObj.Speed = isEnemy and (targetConfig.DefaultSpeed or 1.4) or spCurrentSpeed
-        spShotParamsObj.curveTime = targetConfig.CurveTime
-        spShotParamsObj.curvePower = targetConfig.CurvePower
-        spShotParamsObj.maxTime = targetConfig.MaxTime
-        spShotParamsObj.NoY = isEnemy
-
-        local pointsCount
-        if targetConfig == STYLES_CONFIG["rin"] then
-            pointsCount = spPredictRin(targetChar, targetHrp, isEnemy)
+        if ShotPredictor.ShowStraightShots then
+            spEnsureStraightVisuals()
+            local pointsCount = spPredictPath(targetChar, targetHrp, spStraightConfig, isEnemy, true)
+            spRenderPath(pointsCount, spStraightPool, spStraightMarker, spStraightConfig, nil, isEnemy)
         else
-            pointsCount = spSimulateTrajectory(spShotParamsObj)
-        end
-        if pointsCount < 2 then
-            spHideVisuals()
-            return
-        end
-
-        local segCount = pointsCount - 1
-        for i = 1, segCount do
-            local p1 = spPointsBuffer[i]
-            local p2 = spPointsBuffer[i + 1]
-            local dx = p2.X - p1.X
-            local dy = p2.Y - p1.Y
-            local dz = p2.Z - p1.Z
-            local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
-
-            local part = spPartPool[i]
-            if dist > 0.02 then
-                part.Size = sp_v3_new(ShotPredictor.LineThickness, ShotPredictor.LineThickness, dist)
-                part.CFrame = sp_cf_lookAt(p1, p2) * sp_cf_new(0, 0, -dist * 0.5)
-                part.Color = spCachedColors[i] or targetConfig.LineColor
-                part.Transparency = ShotPredictor.LineTransparency
-            else
-                part.Transparency = 1
-            end
-        end
-
-        for i = segCount + 1, ShotPredictor.MaxPoints do
-            local part = spPartPool[i]
-            if part.Transparency ~= 1 then
-                part.Transparency = 1
-                part.CFrame = sp_cf_new(0, -500, 0)
-            end
-        end
-
-        if isEnemy then
-            if spLandingMarker.Transparency ~= 1 then
-                spLandingMarker.Transparency = 1
-                spLandingMarker.CFrame = sp_cf_new(0, -500, 0)
-            end
-        else
-            local lastPos = spPointsBuffer[pointsCount]
-            spLandingMarker.Transparency = 0.35
-            spLandingMarker.CFrame = sp_cf_new(lastPos.X, lastPos.Y + 0.08, lastPos.Z) * sp_cf_angles(0, 0, sp_m_rad(90))
+            spHidePool(spStraightPool, spStraightMarker)
         end
     end
 
@@ -4762,6 +4828,27 @@ do
         Name = "Shot Predictor",
         Default = false,
         Callback = function(v) if v then ShotPredictor.Start() else ShotPredictor.Stop() end end
+    })
+
+    Library:CreateToggle(ShotPredictorSection, {
+        Name = "Curve Shots",
+        Default = true,
+        Callback = function(v) ShotPredictor.ShowCurveShots = v end
+    })
+
+    Library:CreateToggle(ShotPredictorSection, {
+        Name = "Straight Shots",
+        Default = true,
+        Callback = function(v) ShotPredictor.ShowStraightShots = v end
+    })
+
+    Library:CreateSlider(ShotPredictorSection, {
+        Name = "Straight Shot Power (Estimate)",
+        Min = 20,
+        Max = 160,
+        Default = 110,
+        Step = 1,
+        Callback = function(v) ShotPredictor.StraightShotPower = v end
     })
 
     Library:CreateToggle(ShotPredictorSection, {
