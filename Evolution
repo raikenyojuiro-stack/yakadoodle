@@ -2,26 +2,35 @@ local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local LocalPlayer = Players.LocalPlayer or Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
 
-local requireSupported = false
-pcall(function()
-    local pk = ReplicatedStorage:FindFirstChild("packets") or ReplicatedStorage:WaitForChild("packets", 5)
-    if pk then
-        local res = require(pk)
-        if type(res) == "table" and (rawget(res, "bytenet_use") or res.bytenet_use) then
-            requireSupported = true
+-- Resolve the packet interface once, without mutating the game's module.
+local startupPackets, startupNetworkVersion
+do
+    local ok, result = pcall(function()
+        local pk = ReplicatedStorage:FindFirstChild("packets") or ReplicatedStorage:WaitForChild("packets", 5)
+        if not pk or not pk:IsA("ModuleScript") then error("packets ModuleScript missing") end
+        local packets = require(pk)
+        if type(packets) ~= "table" then error("packets did not return a table") end
+        local function hasSend(packet)
+            return type(packet) == "table" and type(packet.send) == "function"
         end
+        local names = { "use", "findBall", "selectRole", "clientCFrame" }
+        local aliases = {}
+        local named = hasSend(packets.use)
+        for _, name in ipairs(names) do
+            local key = named and name or ("bytenet_" .. name)
+            if not hasSend(packets[key]) then error("missing packet method: " .. key .. ".send") end
+            aliases["bytenet_" .. name] = packets[key]
+            aliases[name] = packets[key]
+        end
+        startupNetworkVersion = named and "named" or "legacy"
+        return aliases
+    end)
+    if not ok then
+        warn("[Azl] Startup stopped: " .. tostring(result))
+        return
     end
-end)
-
-if not requireSupported then
-    if LocalPlayer then
-        LocalPlayer:Kick(
-            "Your executor doesn't support require - use high-UNC executors. Among the free ones: Real, Madium, and others.")
-    else
-        game:GetService("Players").LocalPlayer:Kick(
-            "Your executor doesn't support require - use high-UNC executors. Among the free ones: Real, Madium, and others.")
-    end
-    return
+    startupPackets = result
+    print("[Azl] Packet interface detected: " .. startupNetworkVersion)
 end
 
 -- Reload lifecycle: resources owned by this execution only.
@@ -172,7 +181,7 @@ if not AzlLife then return end
 local Library
  do
     local ok, result = pcall(function()
-        return AzlLife.LoadUI(game:HttpGet("https://raw.githubusercontent.com/Serl1cia/EvolutionHub/refs/heads/main/ui.lua", true))
+        return AzlLife.LoadUI(game:HttpGet("https://evohub.asia/files/updatedui.lua", true))
     end)
     if not ok then
         AzlLife.Unload()
@@ -205,9 +214,10 @@ pcall(function()
 end)
 
 local ExecutorCaps = {
+    IsReal = ExecutorName:lower():find("real", 1, true) ~= nil,
     IsXeno = ExecutorName:lower():find("xeno", 1, true) ~= nil,
     IsSolara = ExecutorName:lower():find("solara", 1, true) ~= nil,
-    Hook = type(hookmetamethod) == "function" and type(getnamecallmethod) == "function",
+    Hook = type(hookmetamethod) == "function" and type(getnamecallmethod) == "function" and ExecutorName:lower():find("real", 1, true) == nil,
     Drawing = Drawing ~= nil and type(Drawing.new) == "function",
     Files = type(readfile) == "function" and type(writefile) == "function" and type(isfile) == "function"
         and type(isfolder) == "function" and type(makefolder) == "function",
@@ -416,7 +426,7 @@ local function BN_ReadPacketIDs()
     end)
 end
 
-BN_ReadPacketIDs()
+if startupNetworkVersion == "legacy" then BN_ReadPacketIDs() end
 
 local function BN_UseBuffer()
     return buffer.fromstring(string.char(ByteNetPackets.use) .. string.char(1))
@@ -427,6 +437,7 @@ local function BN_FindBallBuffer()
 end
 
 local function GetByteNetReliable()
+    if startupNetworkVersion == "named" then return nil end
     return ReplicatedStorage:FindFirstChild("ByteNetReliable")
         or ReplicatedStorage:FindFirstChild("Reliable", true)
         or (ReplicatedStorage:FindFirstChild("packets") and ReplicatedStorage.packets:FindFirstChild("Reliable", true))
@@ -472,7 +483,40 @@ local function GetBaseClient()
 end
 
 NET = (function()
-    local Packets = nil
+    if startupNetworkVersion == "named" then
+        local shim = { Packets = startupPackets }
+        local warned = {}
+        local function reportOnce(key, detail)
+            if not warned[key] then
+                warned[key] = true
+                warn("[Azl] Packet " .. key .. ": " .. tostring(detail))
+            end
+        end
+        function shim.GetPackets() return startupPackets end
+        function shim.FireServer(_, dataBuffer, actionsList)
+            local kind = typeof(dataBuffer) == "buffer" and buffer.tostring(dataBuffer) or dataBuffer
+            if kind == "base" then
+                if type(actionsList) ~= "table" then return false end
+                local success = false
+                for _, action in ipairs(actionsList) do
+                    if type(action) == "table" then
+                        local ok, err = pcall(startupPackets.bytenet_use.send, action)
+                        if ok then success = true else reportOnce("use", err) end
+                    end
+                end
+                return success
+            elseif kind == "grabball" then
+                local ok, err = pcall(startupPackets.bytenet_findBall.send)
+                if not ok then reportOnce("findBall", err) end
+                return ok
+            end
+            reportOnce("unsupported", "legacy buffer type rejected by named interface")
+            return false
+        end
+        shim.fireServer = shim.FireServer
+        return shim
+    end
+    local Packets = startupPackets
     local warned = {}
 
     local function warnOnce(key, message)
@@ -2306,7 +2350,7 @@ do
                     t = teamStr
                 })
             end)
-            if not ok then
+            if not ok and startupNetworkVersion == "legacy" then
                 pcall(function()
                     pk.bytenet_selectRole:send({
                         index = roleId,
@@ -3559,14 +3603,20 @@ local AutoVSSection = Library:CreateSection(MainCat, "Auto Variant Steal", "righ
 do
     local AutoVariantSteal = {
         Enabled = false,
+        GeneralEnabled = false,
+        FastApproach = false,
+        ApproachSpeed = 120,
+        StopDistance = 3.5,
+        TrackDuration = 0.45,
         Connection = nil,
         CurrentCharacter = nil,
         MyTeam = nil,
         IsPressing = false,
-        HasReached100 = false,
-        WaitingForCooldown = false,
-        LastPressTime = 0,
-        LastFlowValue = 0,
+        LastFlowVal = nil,
+        FlowDrainUntil = 0,
+        FlowStealUsed = false,
+        CachedMidZ = nil,
+        LastMidCheck = 0,
         TargetPart = nil,
         AimConn = nil,
         StyleMapping = {
@@ -3578,7 +3628,7 @@ do
             reo = "Reo",
             masterylorenzo = "Lorenzo",
             aiku2 = "MasteryAiku",
-            chigiri = "Chigiri",
+            rin = "RinDestroyer",
         },
         CharacterConfig = {
             DonLorenzo = { radius = 49, skillName = "skill2" },
@@ -3588,20 +3638,48 @@ do
             Kurona = { radius = 27, skillName = "skill1" },
             Lorenzo = { radius = 49, skillName = "skill2" },
             Reo = { radius = 15, skillName = "skill3", requiresFlow = true, requiredSkillText = "Dobermann Press" },
-            MasteryAiku = { radius = 38, skillName = "skill2" },
-            Chigiri = { radius = 60, skillName = "skill4", aimbot = true },
+            MasteryAiku = { radius = 38, skillName = "skill2", keyCode = Enum.KeyCode.Two, ownHalfOnly = true, aimbot = true, fastApproach = true },
+            RinDestroyer = { radius = 55, skillName = "skill5", keyCode = Enum.KeyCode.Five, requireKillTool = true, aimbot = false, fastApproach = false, enabled = false },
         },
     }
+    _G._EvoAutoVariantSteal = AutoVariantSteal
 
-    function AutoVariantSteal.GetSkill3Name()
+    function AutoVariantSteal.GetMidZ()
+        local now = os.clock()
+        if AutoVariantSteal.CachedMidZ and (now - AutoVariantSteal.LastMidCheck) < 5 then
+            return AutoVariantSteal.CachedMidZ
+        end
+        AutoVariantSteal.LastMidCheck = now
+        local map = Workspace:FindFirstChild("map")
+        local ga = map and map:FindFirstChild("Agoal")
+        local gb = map and map:FindFirstChild("Bgoal")
+        if ga and gb and ga:IsA("BasePart") and gb:IsA("BasePart") then
+            AutoVariantSteal.CachedMidZ = (ga.Position.Z + gb.Position.Z) * 0.5
+            return AutoVariantSteal.CachedMidZ
+        end
+        AutoVariantSteal.CachedMidZ = 1273.75
+        return AutoVariantSteal.CachedMidZ
+    end
+
+    function AutoVariantSteal.IsInOwnHalf(pos, myTeam)
+        local midZ = AutoVariantSteal.GetMidZ()
+        if myTeam == "A" then
+            return pos.Z >= midZ
+        elseif myTeam == "B" then
+            return pos.Z <= midZ
+        end
+        return false
+    end
+
+    function AutoVariantSteal.GetSkillToolName(skillName)
         local gui = Player:FindFirstChild("PlayerGui")
         local hb = gui and gui:FindFirstChild("Hotbar")
         local bp = hb and hb:FindFirstChild("Backpack")
         local hf = bp and bp:FindFirstChild("Hotbar")
-        local s3 = hf and hf:FindFirstChild("skill3")
-        local base = s3 and s3:FindFirstChild("Base")
+        local slot = hf and hf:FindFirstChild(skillName)
+        local base = slot and slot:FindFirstChild("Base")
         local tn = base and base:FindFirstChild("ToolName")
-        return tn and tn.Text or nil
+        return tn and tn.Text or ""
     end
 
     function AutoVariantSteal.GetPlayerTeam(name)
@@ -3619,11 +3697,22 @@ do
         return st and st:FindFirstChild("flow")
     end
 
-    function AutoVariantSteal.GetBall()
-        return Workspace.Terrain:FindFirstChild("Ball") or Workspace:FindFirstChild("Ball")
+    function AutoVariantSteal.IsInFlow()
+        local now = os.clock()
+        local flowObj = AutoVariantSteal.FindMyFlow()
+        local val = flowObj and tonumber(flowObj.Value) or 0
+        if val <= 0 then
+            AutoVariantSteal.FlowDrainUntil = 0
+        elseif AutoVariantSteal.LastFlowVal ~= nil and val < (AutoVariantSteal.LastFlowVal - 0.05) then
+            AutoVariantSteal.FlowDrainUntil = now + 0.85
+        elseif AutoVariantSteal.LastFlowVal ~= nil and val > (AutoVariantSteal.LastFlowVal + 0.05) then
+            AutoVariantSteal.FlowDrainUntil = 0
+        end
+        AutoVariantSteal.LastFlowVal = val
+        return (val > 0 and now < AutoVariantSteal.FlowDrainUntil)
     end
 
-    function AutoVariantSteal.CheckBallProximity(radius)
+    function AutoVariantSteal.CheckBallProximity(radius, ownHalfOnly)
         AutoVariantSteal.TargetPart = nil
         if HasBall(Player.Name) then return false end
         local char = Player.Character
@@ -3634,181 +3723,196 @@ do
         local root = char and char:FindFirstChild("HumanoidRootPart")
         if not root then return false end
 
+        if ownHalfOnly and not AutoVariantSteal.IsInOwnHalf(root.Position, myTeam) then
+            return false
+        end
+
         local rsWorkspace = ReplicatedStorage:FindFirstChild("workspace")
         local serverHolder = rsWorkspace and rsWorkspace:FindFirstChild("ballHolder") and rsWorkspace.ballHolder.Value
+
+        local bestPart, bestDist = nil, radius
+        local checked = {}
+
+        local function considerModel(c, fallbackName)
+            if not c or c.Name == Player.Name or checked[c] then return end
+            checked[c] = true
+            if not (c:FindFirstChild("Ball") or c:FindFirstChild("AlternateBallRig") or c == serverHolder) then
+                return
+            end
+            local ot = AutoVariantSteal.GetPlayerTeam(fallbackName or c.Name)
+            if not ot or ot == "lobby" or ot == myTeam then return end
+            local ohrp = c:FindFirstChild("HumanoidRootPart") or c:FindFirstChild("Ball")
+            local hbId = c:GetAttribute("HitboxId")
+            if hbId then
+                local fx = Workspace:FindFirstChild("Effects")
+                local hv = fx and fx:FindFirstChild("HitboxVisuals")
+                local box = hv and hv:FindFirstChild(hbId)
+                if box and box:IsA("BasePart") then ohrp = box end
+            end
+            if not ohrp then return end
+            if ownHalfOnly and not AutoVariantSteal.IsInOwnHalf(ohrp.Position, myTeam) then
+                return
+            end
+            local d = (root.Position - ohrp.Position).Magnitude
+            if d <= bestDist then
+                bestDist = d
+                bestPart = ohrp
+            end
+        end
 
         local chars = Workspace:FindFirstChild("characters")
         if chars then
             for _, c in ipairs(chars:GetChildren()) do
-                if c.Name ~= Player.Name and (c:FindFirstChild("Ball") or c:FindFirstChild("AlternateBallRig") or c == serverHolder) then
-                    local st = c:FindFirstChild("state")
-                    local t = st and st:FindFirstChild("team")
-                    local ot = t and t.Value
-                    if ot and ot ~= "lobby" and ot ~= myTeam then
-                        local ohrp = c:FindFirstChild("HumanoidRootPart") or c:FindFirstChild("Ball")
-                        local hbId = c:GetAttribute("HitboxId")
-                        if hbId then
-                            local fx = Workspace:FindFirstChild("Effects")
-                            local hv = fx and fx:FindFirstChild("HitboxVisuals")
-                            local box = hv and hv:FindFirstChild(hbId)
-                            if box then ohrp = box end
-                        end
-                        if ohrp and (root.Position - ohrp.Position).Magnitude <= radius then
-                            AutoVariantSteal.TargetPart = ohrp
-                            return true
-                        end
-                    end
-                end
+                considerModel(c, c.Name)
             end
         end
-
         for _, p in ipairs(Players:GetPlayers()) do
-            if p ~= Player then
-                local oc = p.Character
-                if oc and (oc:FindFirstChild("Ball") or oc:FindFirstChild("AlternateBallRig") or oc == serverHolder) then
-                    local ot = AutoVariantSteal.GetPlayerTeam(p.Name)
-                    if ot and ot ~= "lobby" and ot ~= myTeam then
-                        local ohrp = oc:FindFirstChild("HumanoidRootPart") or oc:FindFirstChild("Ball")
-                        local hbId = oc:GetAttribute("HitboxId")
-                        if hbId then
-                            local fx = Workspace:FindFirstChild("Effects")
-                            local hv = fx and fx:FindFirstChild("HitboxVisuals")
-                            local box = hv and hv:FindFirstChild(hbId)
-                            if box then ohrp = box end
-                        end
-                        if ohrp and (root.Position - ohrp.Position).Magnitude <= radius then
-                            AutoVariantSteal.TargetPart = ohrp
-                            return true
-                        end
-                    end
-                end
+            if p ~= Player and p.Character then
+                considerModel(p.Character, p.Name)
             end
         end
 
+        if bestPart then
+            AutoVariantSteal.TargetPart = bestPart
+            return true
+        end
         return false
     end
 
-    function AutoVariantSteal.AimAtTarget(targetPart, duration)
-        if not targetPart then return end
-
+    function AutoVariantSteal.StopAim()
         if AutoVariantSteal.AimConn then
             pcall(function() AutoVariantSteal.AimConn:Disconnect() end)
             AutoVariantSteal.AimConn = nil
         end
+    end
 
-        local endTime = tick() + (duration or 0.45)
-        AutoVariantSteal.AimConn = AzlLife.Connect(RunService.RenderStepped, function()
-            if tick() > endTime or not targetPart or not targetPart.Parent then
-                if AutoVariantSteal.AimConn then
-                    pcall(function() AutoVariantSteal.AimConn:Disconnect() end)
-                    AutoVariantSteal.AimConn = nil
-                end
+    function AutoVariantSteal.AimAtTarget(targetPart, duration, doAim, doApproach)
+        if not targetPart then return end
+        AutoVariantSteal.StopAim()
+
+        local endTime = os.clock() + (duration or 0.45)
+        AutoVariantSteal.AimConn = AzlLife.Connect(RunService.RenderStepped, function(dt)
+            local char = Player.Character
+            if os.clock() > endTime or not targetPart or not targetPart.Parent or not char or HasBall(Player.Name) then
+                AutoVariantSteal.StopAim()
                 return
             end
             local cam = Workspace.CurrentCamera
-            local char = Player.Character
-            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            local hrp = char:FindFirstChild("HumanoidRootPart")
+            if not hrp then
+                AutoVariantSteal.StopAim()
+                return
+            end
             local tPos = targetPart.Position
-            if cam then
+            if doAim and cam and cam.CameraType ~= Enum.CameraType.Scriptable and cam.CameraType ~= Enum.CameraType.Fixed then
                 cam.CFrame = CFrame.lookAt(cam.CFrame.Position, tPos)
             end
-            if hrp then
-                local flat = Vector3.new(tPos.X, hrp.Position.Y, tPos.Z)
-                if (flat - hrp.Position).Magnitude > 0.1 then
-                    hrp.CFrame = CFrame.new(hrp.Position, flat)
+            local flat = Vector3.new(tPos.X, hrp.Position.Y, tPos.Z)
+            local diff = flat - hrp.Position
+            local dist = diff.Magnitude
+            if dist > 0.1 then
+                local dir = diff.Unit
+                local nextPos = hrp.Position
+                if doApproach and dist > AutoVariantSteal.StopDistance then
+                    local step = math.min(AutoVariantSteal.ApproachSpeed * dt, dist - AutoVariantSteal.StopDistance)
+                    if step > 0 then
+                        nextPos = hrp.Position + dir * step
+                    end
+                end
+                if doAim then
+                    hrp.CFrame = CFrame.lookAt(nextPos, nextPos + dir)
+                elseif nextPos ~= hrp.Position then
+                    hrp.CFrame = hrp.CFrame + (nextPos - hrp.Position)
                 end
             end
         end)
     end
 
-    function AutoVariantSteal.PressSkill(skillName)
+    function AutoVariantSteal.PressSkill(skillName, keyCode)
         pcall(function() NET:FireServer(buffer.fromstring(buffers["base"]), { { skillName } }) end)
+        if keyCode then
+            pcall(function()
+                local vim = game:GetService("VirtualInputManager")
+                AzlLife.Key(vim, true, keyCode, false, game)
+                AzlLife.Delay(0.03, function()
+                    pcall(function() AzlLife.Key(vim, false, keyCode, false, game) end)
+                end)
+            end)
+        end
     end
 
     function AutoVariantSteal.Process()
-        local currentTime = tick()
         local style = Player:GetAttribute("style")
         local mappedStyle = style and AutoVariantSteal.StyleMapping[style:lower()]
-        local flow = AutoVariantSteal.FindMyFlow()
-        local playerTeam = flow and flow.Parent and flow.Parent:FindFirstChild("team") and flow.Parent.team.Value
+        local flowObj = AutoVariantSteal.FindMyFlow()
+        local playerTeam = flowObj and flowObj.Parent and flowObj.Parent:FindFirstChild("team") and flowObj.Parent.team.Value
 
         if playerTeam ~= "A" and playerTeam ~= "B" then
-            AutoVariantSteal.IsPressing, AutoVariantSteal.HasReached100, AutoVariantSteal.WaitingForCooldown = false,
-                false,
-                false
+            AutoVariantSteal.IsPressing = false
+            AutoVariantSteal.FlowStealUsed = false
             AutoVariantSteal.CurrentCharacter = nil
             return
         end
 
         if mappedStyle ~= AutoVariantSteal.CurrentCharacter then
             AutoVariantSteal.CurrentCharacter = mappedStyle
-            AutoVariantSteal.IsPressing, AutoVariantSteal.HasReached100, AutoVariantSteal.WaitingForCooldown = false,
-                false,
-                false
+            AutoVariantSteal.IsPressing = false
+            AutoVariantSteal.FlowStealUsed = false
+            AutoVariantSteal.LastFlowVal = nil
+            AutoVariantSteal.FlowDrainUntil = 0
             if mappedStyle then AutoVariantSteal.MyTeam = AutoVariantSteal.GetPlayerTeam(Player.Name) end
         end
 
         if not AutoVariantSteal.CurrentCharacter then return end
         local config = AutoVariantSteal.CharacterConfig[AutoVariantSteal.CurrentCharacter]
+        if config.enabled == false or (AutoVariantSteal.CurrentCharacter ~= "RinDestroyer" and not AutoVariantSteal.GeneralEnabled) then return end
+
+        local inFlow = AutoVariantSteal.IsInFlow()
+        if not inFlow then
+            if not flowObj or tonumber(flowObj.Value) <= 0 or tonumber(flowObj.Value) >= 100 then AutoVariantSteal.FlowStealUsed = false end
+            AutoVariantSteal.IsPressing = false
+            return
+        end
+
+        if AutoVariantSteal.FlowStealUsed then
+            return
+        end
 
         if config.requiredSkillText then
-            if AutoVariantSteal.GetSkill3Name() ~= config.requiredSkillText then
-                AutoVariantSteal.IsPressing = false
+            if AutoVariantSteal.GetSkillToolName("skill3") ~= config.requiredSkillText then
                 return
             end
         end
 
-        local flowObj = AutoVariantSteal.FindMyFlow()
-        if not flowObj then return end
-        local currentFlow = flowObj.Value
-
-        if currentFlow <= 0 then
-            AutoVariantSteal.IsPressing, AutoVariantSteal.HasReached100 = false, false
-            return
-        end
-
-        if currentFlow >= 100 and not AutoVariantSteal.HasReached100 then AutoVariantSteal.HasReached100 = true end
-        local isTriggerReady = AutoVariantSteal.HasReached100 and currentFlow < 100
-
-        if config.requiresFlow and not isTriggerReady then
-            AutoVariantSteal.IsPressing = false
-            return
-        end
-
-        if isTriggerReady then
-            if IsSkillOnCooldown(config.skillName) then
-                AutoVariantSteal.IsPressing = false
+        if config.requireKillTool then
+            if AutoVariantSteal.GetSkillToolName("skill4") ~= "Kill." then
                 return
             end
-            if AutoVariantSteal.CheckBallProximity(config.radius) then
-                if not AutoVariantSteal.IsPressing then
-                    AutoVariantSteal.IsPressing = true
-                    AutoVariantSteal.LastPressTime = 0
-                end
-            elseif AutoVariantSteal.IsPressing then
-                AutoVariantSteal.IsPressing = false
-            end
-        elseif AutoVariantSteal.IsPressing then
-            AutoVariantSteal.IsPressing = false
         end
 
-        if AutoVariantSteal.IsPressing and currentTime - AutoVariantSteal.LastPressTime >= 0.1 then
-            AutoVariantSteal.PressSkill(config.skillName)
-            if config.aimbot and AutoVariantSteal.TargetPart then
-                AutoVariantSteal.AimAtTarget(AutoVariantSteal.TargetPart, 0.45)
+        if IsSkillOnCooldown(config.skillName) then
+            return
+        end
+
+        if AutoVariantSteal.CheckBallProximity(config.radius, config.ownHalfOnly == true) then
+            AutoVariantSteal.FlowStealUsed = true
+            local doApproach = (config.fastApproach == true) and AutoVariantSteal.FastApproach
+            if (config.aimbot or doApproach) and AutoVariantSteal.TargetPart then
+                AutoVariantSteal.AimAtTarget(AutoVariantSteal.TargetPart, AutoVariantSteal.TrackDuration or 0.45, config.aimbot == true, doApproach)
             end
-            AutoVariantSteal.LastPressTime = currentTime
+            AutoVariantSteal.PressSkill(config.skillName, config.keyCode)
         end
     end
 
     function AutoVariantSteal.Start()
+        if AutoVariantSteal.Connection then return end
         AutoVariantSteal.Enabled = true
         AutoVariantSteal.CurrentCharacter = nil
         AutoVariantSteal.MyTeam = nil
         AutoVariantSteal.IsPressing = false
-        AutoVariantSteal.HasReached100 = false
-        AutoVariantSteal.WaitingForCooldown = false
-        AutoVariantSteal.LastPressTime = 0
+        AutoVariantSteal.LastFlowVal = nil
+        AutoVariantSteal.FlowDrainUntil = 0
+        AutoVariantSteal.FlowStealUsed = false
         AutoVariantSteal.Connection = AzlLife.Connect(RunService.Heartbeat, function()
             if not AutoVariantSteal.Enabled then return end
             AutoVariantSteal.Process()
@@ -3816,24 +3920,31 @@ do
         SafeNotify("Auto Variant Steal Enabled", 2, "Enable")
     end
 
-    AzlLife.RegisterStop(function() if AutoVariantSteal.Enabled or AutoVariantSteal.enabled then AutoVariantSteal.Stop() end end)
     function AutoVariantSteal.Stop()
         AutoVariantSteal.Enabled = false
         if AutoVariantSteal.Connection then
             AutoVariantSteal.Connection:Disconnect()
             AutoVariantSteal.Connection = nil
         end
-        if AutoVariantSteal.AimConn then
-            pcall(function() AutoVariantSteal.AimConn:Disconnect() end)
-            AutoVariantSteal.AimConn = nil
-        end
+        AutoVariantSteal.StopAim()
         SafeNotify("Auto Variant Steal Disabled", 2, "Disable")
     end
+
+    AzlLife.RegisterStop(function() AutoVariantSteal.Stop(); if _G._EvoAutoVariantSteal == AutoVariantSteal then _G._EvoAutoVariantSteal = nil end end)
 
     Library:CreateToggle(AutoVSSection, {
         Name = "Auto Variant Steal",
         Default = false,
-        Callback = function(v) if v then AutoVariantSteal.Start() else AutoVariantSteal.Stop() end end
+        Callback = function(v)
+            AutoVariantSteal.GeneralEnabled = v
+            if v then AutoVariantSteal.Start() elseif not AutoVariantSteal.CharacterConfig.RinDestroyer.enabled then AutoVariantSteal.Stop() end
+        end
+    })
+
+    Library:CreateToggle(AutoVSSection, {
+        Name = "Fast Approach",
+        Default = false,
+        Callback = function(v) AutoVariantSteal.FastApproach = v end
     })
 end
 
@@ -3853,23 +3964,45 @@ do
             LandingMarkerColor = Color3.fromRGB(255, 70, 70),
         },
         ["kaiser"] = {
+            UseExactPhysics = true,
             Curve = "left",
-            CurvePower = 1.0,
-            CurveTime = 0.5,
+            V0 = 533.66,
+            Gravity = -387.60,
+            DragK = 1.5039,
+            InitialCurve = 0.5289,
+            CurveAccelAbs = 520.23,
+            CurveTimeSec = 0.5889,
+            SpawnYOffset = -0.23,
             DefaultShotPower = 145,
             DefaultSpeed = 1.5,
-            MaxTime = 3.5,
+            MaxTime = 2.6,
+            TailCut = 0.20,
+            MinElevationY = 0.1474,
+            MaxElevationY = 0.8085,
+            ElevationPower = 0.7820,
+            MinCamY = 0.1215,
             LineColor = Color3.fromRGB(0, 140, 255),
             SecondaryColor = Color3.fromRGB(79, 126, 255),
             LandingMarkerColor = Color3.fromRGB(0, 200, 255),
         },
         ["masterykaiser"] = {
+            UseExactPhysics = true,
             Curve = "left",
-            CurvePower = 1.0,
-            CurveTime = 0.5,
+            V0 = 533.66,
+            Gravity = -387.60,
+            DragK = 1.5039,
+            InitialCurve = 0.5289,
+            CurveAccelAbs = 520.23,
+            CurveTimeSec = 0.5889,
+            SpawnYOffset = -0.23,
             DefaultShotPower = 145,
             DefaultSpeed = 1.5,
-            MaxTime = 3.5,
+            MaxTime = 2.6,
+            TailCut = 0.20,
+            MinElevationY = 0.1474,
+            MaxElevationY = 0.8085,
+            ElevationPower = 0.7820,
+            MinCamY = 0.1215,
             LineColor = Color3.fromRGB(0, 150, 255),
             SecondaryColor = Color3.fromRGB(90, 140, 255),
             LandingMarkerColor = Color3.fromRGB(0, 220, 255),
@@ -3889,19 +4022,23 @@ do
             LandingMarkerColor = Color3.fromRGB(255, 50, 130),
         },
         ["rin"] = {
+            UseExactPhysics = true,
             Curve = "right",
-            InitialCurve = 0.4753,
-            CurveAccel = 1.2181,
-            CurvePower = 1.0,
-            CurveTime = 0.5379,
+            V0 = 546.45,
+            Gravity = -334.18,
+            DragK = 1.7667,
+            InitialCurve = 0.4879,
+            CurveAccelAbs = 598.57,
+            CurveTimeSec = 0.6534,
+            SpawnYOffset = -0.39,
             DefaultShotPower = 137.39,
             DefaultSpeed = 1.2477,
-            MaxTime = 3.2,
+            MaxTime = 2.6,
             TailCut = 0.20,
-            MinElevationY = 0.2598,
-            MaxElevationY = 0.7433,
-            ElevationPower = 0.9,
-            MinCamY = 0.04,
+            MinElevationY = 0.2488,
+            MaxElevationY = 0.7439,
+            ElevationPower = 0.8097,
+            MinCamY = 0.2409,
             LineColor = Color3.fromRGB(0, 220, 160),
             SecondaryColor = Color3.fromRGB(0, 255, 200),
             LandingMarkerColor = Color3.fromRGB(0, 240, 180),
@@ -3918,19 +4055,23 @@ do
             LandingMarkerColor = Color3.fromRGB(83, 76, 144),
         },
         ["barou"] = {
+            UseExactPhysics = true,
             Curve = "right",
-            InitialCurve = 0.1674,
-            CurveAccel = 0.7529,
-            CurvePower = 1.0,
-            CurveTime = 0.470,
+            V0 = 468.42,
+            Gravity = -268.27,
+            DragK = 1.7031,
+            InitialCurve = 0.1406,
+            CurveAccelAbs = 221.06,
+            CurveTimeSec = 0.7228,
+            SpawnYOffset = -0.27,
             DefaultShotPower = 126.02,
             DefaultSpeed = 1.406,
-            MaxTime = 3.2,
+            MaxTime = 2.6,
             TailCut = 0.20,
-            MinElevationY = 0.1541,
-            MaxElevationY = 0.7393,
-            ElevationPower = 1.002,
-            MinCamY = 0.04,
+            MinElevationY = 0.1052,
+            MaxElevationY = 0.7307,
+            ElevationPower = 0.7534,
+            MinCamY = 0.1176,
             LineColor = Color3.fromRGB(200, 30, 30),
             SecondaryColor = Color3.fromRGB(255, 95, 95),
             LandingMarkerColor = Color3.fromRGB(255, 50, 50),
@@ -4075,8 +4216,14 @@ do
         ShowCurveShots = true,
         ShowNoCurveStyles = false,
         GoalColorHighlight = true,
-        UseRecordedRin = false,
-        StraightLineTransparency = 0.38,
+        FlowPredictor = false,
+        BlockedWarning = false,
+        GoalColor = Color3.fromRGB(0, 255, 90),
+        TopBinColor = Color3.fromRGB(255, 215, 0),
+        BlockedColor = Color3.fromRGB(255, 45, 45),
+        UseCustomBrickColor = false,
+        BrickColor = Color3.fromRGB(18, 18, 22),
+        StraightLineTransparency = 0.15,
         LastUpdate = 0,
         ShowStraightShots = true,
         StraightShotPower = 110,
@@ -4095,10 +4242,86 @@ do
         }
     }
 
-    STYLES_CONFIG.sae_reflex = table.clone(STYLES_CONFIG.sae)
-    STYLES_CONFIG.sae_reflex.Curve = nil
-    STYLES_CONFIG.sae_reflex.CurvePower = 0
-    STYLES_CONFIG.sae_reflex.CurveTime = 0
+    STYLES_CONFIG.sae_reflex = {
+            UseExactPhysics = true,
+            AlwaysShow = true,
+            Curve = nil,
+            V0 = 432.86,
+            Gravity = -350.15,
+            DragK = 1.9049,
+            InitialCurve = 0,
+            CurveAccelAbs = 0,
+            CurveTimeSec = 0,
+            SpawnYOffset = -0.11,
+            DefaultShotPower = 132.5,
+            DefaultSpeed = 1.44,
+            MaxTime = 2.6,
+            TailCut = 0.20,
+            MinElevationY = 0.4302,
+            MaxElevationY = 0.85,
+            ElevationPower = 0.90,
+            MinCamY = 0.30,
+            LineColor = Color3.fromRGB(0, 210, 255),
+            SecondaryColor = Color3.fromRGB(120, 240, 255),
+            LandingMarkerColor = Color3.fromRGB(0, 230, 255),
+        }
+
+    -- Independent Kill Shot path: approximate shape from overhead and side clips.
+    -- Absolute distances/heights remain estimates, not measured world coordinates.
+    STYLES_CONFIG.yukimiya_flow = {
+            Curve = "wave",
+            WaveInitYaw = -0.1234,
+            WaveAmp = -7.1625,
+            WaveOmega = 8.1831,
+            WavePhase = 1.3928,
+            CurvePower = 0,
+            CurveTime = 0,
+            DefaultShotPower = 131.78,
+            DefaultSpeed = 1.199,
+            MaxTime = 3.2,
+            TailCut = 0.20,
+            MinElevationY = 0.23,
+            MaxElevationY = 0.60,
+            ElevationPower = 0.90,
+            MinCamY = 0.04,
+            LineColor = Color3.fromRGB(255, 140, 0),
+            SecondaryColor = Color3.fromRGB(255, 220, 90),
+            LandingMarkerColor = Color3.fromRGB(255, 180, 40),
+        }
+
+    STYLES_CONFIG.rin_trivela = {
+            Curve = "left",
+            InitialCurve = 0.50,
+            CurveAccel = 0.90,
+            CurvePower = 1.0,
+            CurveTime = 0.5304,
+            DefaultShotPower = 168.77,
+            DefaultSpeed = 1.3995,
+            MaxTime = 3.5,
+            TailCut = 0.15,
+            MinElevationY = 0.1318,
+            MaxElevationY = 0.65,
+            ElevationPower = 0.90,
+            MinCamY = 0.04,
+            LineColor = Color3.fromRGB(0, 195, 255),
+            SecondaryColor = Color3.fromRGB(130, 235, 255),
+            LandingMarkerColor = Color3.fromRGB(40, 210, 255),
+        }
+
+    local spRinKillConfig = {
+        DefaultShotPower = 160,
+        LineColor = Color3.fromRGB(255, 45, 45),
+        SecondaryColor = Color3.fromRGB(255, 45, 45),
+        LandingMarkerColor = Color3.fromRGB(255, 45, 45),
+    }
+
+    local function spCanPredictRinKill(styleKey, isEnemy)
+        if not ShotPredictor.FlowPredictor or isEnemy or styleKey ~= "rin" then return false end
+        local btn = FindSkillButton("skill4")
+        local base = btn and btn:FindFirstChild("Base")
+        local name = base and base:FindFirstChild("ToolName")
+        return name ~= nil and name.Text == "Kill."
+    end
 
     local spStraightConfig = {
         SkillNumber = 1,
@@ -4228,12 +4451,27 @@ do
     -- Straight predictions are for the supported Flow shots only.
     local spStraightFlowStyles = {
         sae = true, kaiser = true, masterykaiser = true,
-        isagi = true, nelisagi = true, rin = true, bachira = true, karasu = true, kunigami = true, reo = true, kiyora = true, otoya = true,
+        isagi = true, nelisagi = true, rin = true, bachira = true, karasu = true, kunigami = true, reo = true, kiyora = true, otoya = true, shidou = true,
     }
     local spEnemyFlow = setmetatable({}, { __mode = "k" })
 
     local function spCanPredictStraightFlow(character, style, isEnemy)
-        if not ShotPredictor.ShowStraightShots or not spStraightFlowStyles[style] then return false end
+        if not ShotPredictor.ShowStraightShots then return false end
+        if not isEnemy then
+            -- Local flow uses the same replicated character and meter as the
+            -- global tracker, rather than a potentially stale render character.
+            local chars = Workspace:FindFirstChild("characters")
+            local replicated = chars and chars:FindFirstChild(Player.Name)
+            local localStyle = spGetCharacterStyle(replicated) or style
+            if not spStraightFlowStyles[localStyle] then return false end
+            local value = GetFlow()
+            if value <= 0 or value >= 100 then return false end
+            -- A false/stale FlowActive attribute must not veto meter draining.
+            return IsInFlow() == true
+                or character:GetAttribute("FlowActive") == true
+                or (replicated ~= nil and replicated:GetAttribute("FlowActive") == true)
+        end
+        if not spStraightFlowStyles[style] then return false end
         local state = character:FindFirstChild("state")
         local flow = state and state:FindFirstChild("flow")
         local value = tonumber(flow and flow.Value) or tonumber(character:GetAttribute("flow"))
@@ -4243,7 +4481,6 @@ do
         end
         local explicit = character:GetAttribute("FlowActive")
         if type(explicit) == "boolean" then return explicit end
-        if not isEnemy then return IsInFlow() == true end
         if not value then return false end
 
         -- Enemy Flow is inferred from replicated meter changes or lastAwaken.
@@ -4343,7 +4580,8 @@ do
         local curTime = 0
         local stepDt = 1 / 60
         local curveElapsed = 0
-        local bounceLimit = 5
+        -- Ground-roll predictions should not inherit the aerial bounce model.
+        local bounceLimit = params.GroundRoll and 0 or 5
         local groundLevel = 0.85
         local hasBarrier = spBarrier ~= nil
         local maxPoints = ShotPredictor.MaxPoints
@@ -4471,6 +4709,207 @@ do
         return pointsCount
     end
 
+    local sp_m_sqrt, sp_m_exp = math.sqrt, math.exp
+    local function spSimulateUpdatedTrajectory(params)
+        local startCF = params.CFrame
+        local startPos = startCF.Position
+        local noY = params.NoY == true
+        local isExact = (not noY) and (params.UseExactPhysics == true)
+        local gravityY = noY and 0 or (isExact and (params.Gravity or -300) or (-196.2 * (params.GravityMult or 2.5)))
+        local speed = params.Speed or 1.4
+        local maxTime = params.maxTime or 3.2
+        local curveTime = params.curveTime or 0
+        local curvePower = params.curvePower or 0
+        local isCurve = params.IsCurve
+        local isWave = (isCurve == "wave")
+        local isLeft = (isCurve == "left")
+        local isUp = not noY and (isCurve == "up")
+        local waveAmp = params.WaveAmp or 0
+        local waveOmega = params.WaveOmega or 0
+        local wavePhase = params.WavePhase or 0
+        local waveInitYaw = params.WaveInitYaw or 0
+        local exactCurveAccel = params.CurveAccelAbs or 0
+        local exactCurveTime = params.CurveTimeSec or 0
+        local exactDragK = params.DragK or 1.72
+
+        local vel = params.Velocity
+        local baseVelMag = vel.Magnitude
+        local initCurve = params.InitialCurve or curveTime
+        local curveAccel = params.CurveAccel
+        local curveVelMag = baseVelMag * initCurve
+        local rightVec = -startCF.RightVector
+
+        if isWave then
+            if waveInitYaw ~= 0 then
+                local ca0 = sp_m_cos(waveInitYaw)
+                local sa0 = sp_m_sin(waveInitYaw)
+                vel = sp_v3_new(vel.X * ca0 - vel.Z * sa0, vel.Y, vel.X * sa0 + vel.Z * ca0)
+            end
+        elseif isCurve then
+            if isUp then
+                curveVelMag = curveVelMag * 0.5
+            else
+                if isLeft then
+                    vel = vel + (rightVec * curveVelMag)
+                else
+                    vel = vel - (rightVec * curveVelMag)
+                end
+            end
+        end
+
+        local pointsCount = 1
+        spPointsBuffer[1] = startPos
+
+        local currentPosX = startPos.X
+        local currentPosY = startPos.Y
+        local currentPosZ = startPos.Z
+
+        local currentVelX = vel.X
+        local currentVelY = noY and 0 or vel.Y
+        local currentVelZ = vel.Z
+
+        local curTime = 0
+        local stepDt = isExact and (1 / 240) or (1 / 60)
+        local exactDecay = isExact and sp_m_exp(-exactDragK * stepDt) or 1
+        local curveElapsed = 0
+        local bounceLimit = 5
+        local groundLevel = 0.85
+        local hasBarrier = spBarrier ~= nil
+        local maxPoints = ShotPredictor.MaxPoints
+        local totalSteps = math.max(1, math.ceil(maxTime / stepDt))
+        local recordStride = math.max(1, math.ceil(totalSteps / (maxPoints - 1)))
+        local stepIdx = 0
+
+        while curTime < maxTime do
+            local remaining = maxTime - curTime
+            local dt = remaining < stepDt and remaining or stepDt
+            curTime = curTime + dt
+            if dt <= 0 then break end
+            stepIdx = stepIdx + 1
+
+            local scaledDt = isExact and dt or (dt / speed)
+            local velMagSq = currentVelX * currentVelX + (noY and 0 or (currentVelY * currentVelY)) +
+                currentVelZ * currentVelZ
+
+            if isExact then
+                local dec = (dt == stepDt) and exactDecay or sp_m_exp(-exactDragK * dt)
+                currentVelX = currentVelX * dec
+                currentVelY = currentVelY * dec + gravityY * dt
+                currentVelZ = currentVelZ * dec
+            else
+                if velMagSq > 0.01 then
+                    local decay = sp_m_pow(0.1, scaledDt)
+                    currentVelX = currentVelX * decay
+                    if not noY then
+                        currentVelY = currentVelY * decay
+                    end
+                    currentVelZ = currentVelZ * decay
+                end
+                if not noY then
+                    currentVelY = currentVelY + gravityY * scaledDt
+                end
+            end
+
+            local horizVelX = currentVelX
+            local horizVelZ = currentVelZ
+            local vertVelY = noY and 0 or currentVelY
+
+            if hasBarrier and (not isExact or (stepIdx % 4 == 0)) and (horizVelX ~= 0 or horizVelZ ~= 0) then
+                local rayScale = isExact and (dt * 4) or scaledDt
+                local originV3 = sp_v3_new(currentPosX, currentPosY, currentPosZ)
+                local moveStep = sp_v3_new(horizVelX * rayScale, 0, horizVelZ * rayScale)
+                local rayHit = Workspace:Raycast(originV3, moveStep, spRayParams)
+                if rayHit then
+                    local norm = rayHit.Normal
+                    local dot = horizVelX * norm.X + horizVelZ * norm.Z
+                    horizVelX = horizVelX - 2 * dot * norm.X
+                    horizVelZ = horizVelZ - 2 * dot * norm.Z
+                    currentPosX = rayHit.Position.X + norm.X * 0.1
+                    currentPosZ = rayHit.Position.Z + norm.Z * 0.1
+                    if isCurve or isWave then
+                        horizVelX = horizVelX * 0.5
+                        horizVelZ = horizVelZ * 0.5
+                        isCurve = nil
+                        isWave = false
+                    end
+                end
+            end
+
+            if isWave and (horizVelX * horizVelX + horizVelZ * horizVelZ) > 0.01 and currentPosY > 0.9 then
+                local ang = waveAmp * sp_m_sin(curTime * waveOmega + wavePhase) * scaledDt
+                local ca = sp_m_cos(ang)
+                local sa = sp_m_sin(ang)
+                horizVelX, horizVelZ = horizVelX * ca - horizVelZ * sa, horizVelX * sa + horizVelZ * ca
+            elseif isExact and isCurve and not isWave and curTime <= exactCurveTime then
+                local offsetMag = exactCurveAccel * dt
+                if isLeft then
+                    horizVelX = horizVelX - rightVec.X * offsetMag
+                    horizVelZ = horizVelZ - rightVec.Z * offsetMag
+                else
+                    horizVelX = horizVelX + rightVec.X * offsetMag
+                    horizVelZ = horizVelZ + rightVec.Z * offsetMag
+                end
+            elseif not isExact then
+                if isUp then
+                    if isCurve and curveElapsed < curveTime then
+                        curveElapsed = sp_m_clamp(curveElapsed + scaledDt, 0, curveTime)
+                        vertVelY = vertVelY +
+                            2 * (curveVelMag * curvePower) / curveTime * (1 - curveElapsed / curveTime) * scaledDt
+                        if curveElapsed >= curveTime then isCurve = nil end
+                    end
+                elseif isCurve and not isWave and curveElapsed < curveTime then
+                    curveElapsed = sp_m_clamp(curveElapsed + scaledDt, 0, curveTime)
+                    local offsetMag = (curveAccel and (baseVelMag * curveAccel) or (curveVelMag * curvePower * 2)) * scaledDt
+                    if isLeft then
+                        horizVelX = horizVelX - rightVec.X * offsetMag
+                        horizVelZ = horizVelZ - rightVec.Z * offsetMag
+                    else
+                        horizVelX = horizVelX + rightVec.X * offsetMag
+                        horizVelZ = horizVelZ + rightVec.Z * offsetMag
+                    end
+                end
+            end
+
+            currentPosX = currentPosX + horizVelX * scaledDt
+            if not noY then
+                currentPosY = currentPosY + vertVelY * scaledDt
+            end
+            currentPosZ = currentPosZ + horizVelZ * scaledDt
+
+            if not noY and currentPosY <= groundLevel then
+                currentPosY = groundLevel
+                if sp_m_abs(vertVelY) > 0.1 and bounceLimit > 0 then
+                    bounceLimit = bounceLimit - 1
+                    vertVelY = -vertVelY * 0.7
+                else
+                    vertVelY = 0
+                end
+                if (horizVelX * horizVelX + horizVelZ * horizVelZ) < 0.01 then
+                    horizVelX = 0
+                    horizVelZ = 0
+                end
+            end
+
+            currentVelX = horizVelX
+            if not noY then
+                currentVelY = vertVelY
+            end
+            currentVelZ = horizVelZ
+
+            local stopped = (velMagSq < 0.01 and (noY or currentPosY < 1.85))
+            if (stepIdx % recordStride == 0) or curTime >= maxTime or stopped then
+                pointsCount = pointsCount + 1
+                spPointsBuffer[pointsCount] = sp_v3_new(currentPosX, currentPosY, currentPosZ)
+            end
+
+            if pointsCount >= maxPoints or stopped then
+                break
+            end
+        end
+
+        return pointsCount
+    end
+
     local function spResolveDirection(hrp, aimConfig)
         local cam = Workspace.CurrentCamera or workspace.CurrentCamera
         local camAimSetting = Player:FindFirstChild("setting") and Player.setting:FindFirstChild("camAim")
@@ -4526,6 +4965,218 @@ do
         return sp_v3_new(hrp.Position.X + hX * 1.8, groundY, hrp.Position.Z + hZ * 1.8)
     end
 
+    -- Kill Shot can use the actual mouse target instead of the viewing angle.
+    -- Keep this resolver independent of regular curve and straight-shot styles.
+    local function spResolveKillDirection(character, hrp)
+        local cam = Workspace.CurrentCamera
+        local look = cam and cam.CFrame.LookVector or hrp.CFrame.LookVector
+        local setting = Player:FindFirstChild("setting")
+        local camAim = setting and setting:FindFirstChild("camAim")
+        local aimSource = camAim and camAim.Value == false and "Mouse Target" or "Camera"
+        if aimSource == "Mouse Target" then
+            local ok, hit = pcall(function() return Player:GetMouse().Hit.Position end)
+            if ok and hit then
+                local flat = sp_v3_new(look.X, 0, look.Z)
+                if flat.Magnitude < 0.001 then flat = hrp.CFrame.LookVector end
+                local origin = spGetBallOrigin(character, hrp, flat)
+                local delta = hit - origin
+                if delta.Magnitude > 0.001 then look = delta.Unit end
+            end
+        end
+        local forward = sp_v3_new(look.X, 0, look.Z)
+        if forward.Magnitude < 0.001 then
+            local body = hrp.CFrame.LookVector
+            forward = sp_v3_new(body.X, 0, body.Z)
+        end
+        if forward.Magnitude < 0.001 then forward = sp_v3_new(0, 0, -1) end
+        forward = forward.Unit
+        -- Signed camera/mouse elevation, matching the recorder.
+        return forward, math.deg(math.asin(math.clamp(look.Y, -1, 1)))
+    end
+
+    -- V13: measured camera-aim flights, expressed relative to the pre-shot ball.
+    -- X = right, Y = up, Z = forward; each anchor ends at its first observed bounce.
+    -- 50 samples spaced by 3-D path length. Collision-affected flights are excluded.
+    local spKillAnchors = {
+        { pitch = -29.04378555, points = {
+            sp_v3_new(0.000000, 0.000000, 0.000000), sp_v3_new(2.193495, 1.019060, 4.929615), sp_v3_new(4.386990, 2.038120, 9.859230),
+            sp_v3_new(6.580485, 3.057180, 14.788845), sp_v3_new(8.773980, 4.076240, 19.718460), sp_v3_new(11.011008, 4.959601, 24.648597),
+            sp_v3_new(13.376933, 5.441174, 29.580280), sp_v3_new(15.742886, 5.922746, 34.511949), sp_v3_new(17.994788, 6.340394, 39.501653),
+            sp_v3_new(20.219717, 6.742872, 44.505458), sp_v3_new(22.460192, 7.154026, 49.501606), sp_v3_new(24.615477, 7.517743, 54.538814),
+            sp_v3_new(26.750163, 7.870053, 59.585561), sp_v3_new(28.873864, 8.216282, 64.637395), sp_v3_new(30.982402, 8.554126, 69.696089),
+            sp_v3_new(33.066936, 8.878695, 74.765643), sp_v3_new(35.118611, 9.185146, 79.849697), sp_v3_new(37.112916, 9.460106, 84.958114),
+            sp_v3_new(39.079870, 9.720058, 90.078127), sp_v3_new(40.980743, 9.943937, 95.224658), sp_v3_new(42.873441, 10.163355, 100.374469),
+            sp_v3_new(44.718643, 10.356961, 105.542458), sp_v3_new(46.519692, 10.526672, 110.726764), sp_v3_new(48.292644, 10.681195, 115.921355),
+            sp_v3_new(49.988635, 10.794324, 121.142481), sp_v3_new(51.635340, 10.881020, 126.379922), sp_v3_new(53.255658, 10.953596, 131.625858),
+            sp_v3_new(54.787399, 10.979024, 136.898821), sp_v3_new(56.262912, 10.974686, 142.187777), sp_v3_new(57.694190, 10.947024, 147.488591),
+            sp_v3_new(59.058538, 10.884113, 152.807012), sp_v3_new(60.334707, 10.775047, 158.146398), sp_v3_new(61.531603, 10.624707, 163.503160),
+            sp_v3_new(62.678071, 10.448269, 168.869847), sp_v3_new(63.703465, 10.209408, 174.258625), sp_v3_new(64.660482, 9.935458, 179.658632),
+            sp_v3_new(65.516930, 9.610269, 185.072665), sp_v3_new(66.293577, 9.244654, 190.495771), sp_v3_new(66.970911, 8.828982, 195.928663),
+            sp_v3_new(67.505170, 8.341796, 201.371325), sp_v3_new(67.937144, 7.803842, 206.818383), sp_v3_new(68.253700, 7.209032, 212.267272),
+            sp_v3_new(68.407213, 6.534516, 217.714274), sp_v3_new(68.450298, 5.806546, 223.156049), sp_v3_new(68.355683, 5.012364, 228.588149),
+            sp_v3_new(68.101798, 4.142324, 234.003755), sp_v3_new(67.629539, 3.169643, 239.386920), sp_v3_new(67.024048, 2.135096, 244.744943),
+            sp_v3_new(66.231815, 1.208264, 250.096912), sp_v3_new(65.276879, 0.811861, 255.476767),
+        } },
+        { pitch = 0.13777763, points = {
+            sp_v3_new(0.000000, 0.000000, 0.000000), sp_v3_new(1.997082, 1.294841, 4.748362), sp_v3_new(3.994163, 2.589681, 9.496724),
+            sp_v3_new(6.023723, 3.802562, 14.245322), sp_v3_new(8.356281, 4.250813, 18.996125), sp_v3_new(10.617474, 4.658472, 23.784921),
+            sp_v3_new(12.842470, 5.045667, 28.592311), sp_v3_new(15.060911, 5.429157, 33.403064), sp_v3_new(17.249441, 5.795782, 38.228788),
+            sp_v3_new(19.433807, 6.160059, 43.056596), sp_v3_new(21.578398, 6.502011, 47.903739), sp_v3_new(23.708442, 6.835799, 52.757952),
+            sp_v3_new(25.836147, 7.168277, 57.613261), sp_v3_new(27.911245, 7.471306, 62.493223), sp_v3_new(29.952567, 7.755557, 67.388424),
+            sp_v3_new(31.972370, 8.027846, 72.293334), sp_v3_new(33.985429, 8.296396, 77.201168), sp_v3_new(35.945728, 8.535695, 82.131873),
+            sp_v3_new(37.867314, 8.753637, 87.078703), sp_v3_new(39.775381, 8.964122, 92.031163), sp_v3_new(41.613139, 9.136051, 97.011617),
+            sp_v3_new(43.427167, 9.295030, 102.001011), sp_v3_new(45.185335, 9.423530, 107.011422), sp_v3_new(46.902875, 9.529968, 112.036289),
+            sp_v3_new(48.597400, 9.623909, 117.069344), sp_v3_new(50.249136, 9.694748, 122.116908), sp_v3_new(51.844212, 9.735125, 127.182867),
+            sp_v3_new(53.382671, 9.745148, 132.266462), sp_v3_new(54.859459, 9.722189, 137.368467), sp_v3_new(56.302689, 9.681420, 142.479714),
+            sp_v3_new(57.671126, 9.601013, 147.611153), sp_v3_new(58.998438, 9.498889, 152.753108), sp_v3_new(60.231318, 9.347204, 157.917259),
+            sp_v3_new(61.396066, 9.159990, 163.095811), sp_v3_new(62.489137, 8.935544, 168.288526), sp_v3_new(63.523571, 8.680772, 173.491942),
+            sp_v3_new(64.459102, 8.375153, 178.711451), sp_v3_new(65.301122, 8.021812, 183.943522), sp_v3_new(66.074088, 7.633347, 189.183975),
+            sp_v3_new(66.749175, 7.195511, 194.433659), sp_v3_new(67.309380, 6.700088, 199.691868), sp_v3_new(67.765888, 6.153086, 204.955020),
+            sp_v3_new(68.107468, 5.549381, 210.220559), sp_v3_new(68.326248, 4.885577, 215.485200), sp_v3_new(68.429689, 4.165675, 220.746377),
+            sp_v3_new(68.383970, 3.374013, 225.998013), sp_v3_new(68.198445, 2.515811, 231.236018), sp_v3_new(67.874653, 1.592382, 236.456123),
+            sp_v3_new(67.401473, 0.715591, 241.671931), sp_v3_new(66.753860, 0.541363, 246.935602),
+        } },
+        { pitch = 5.00130751, points = {
+            sp_v3_new(0.000000, 0.000000, 0.000000), sp_v3_new(1.960461, 1.369390, 4.732445), sp_v3_new(3.920922, 2.738779, 9.464890),
+            sp_v3_new(6.002798, 3.805338, 14.200506), sp_v3_new(8.322572, 4.249689, 18.947608), sp_v3_new(10.583251, 4.660425, 23.726237),
+            sp_v3_new(12.814239, 5.054351, 28.520211), sp_v3_new(15.045204, 5.448263, 33.314196), sp_v3_new(17.236511, 5.819793, 38.128187),
+            sp_v3_new(19.417726, 6.185640, 42.947193), sp_v3_new(21.560897, 6.530118, 47.784839), sp_v3_new(23.702122, 6.873506, 52.623410),
+            sp_v3_new(25.794944, 7.189801, 57.484965), sp_v3_new(27.876446, 7.499787, 62.351714), sp_v3_new(29.918204, 7.787615, 67.236696),
+            sp_v3_new(31.932192, 8.060027, 72.133960), sp_v3_new(33.919366, 8.317552, 77.043083), sp_v3_new(35.899560, 8.571219, 81.955165),
+            sp_v3_new(37.821146, 8.792489, 86.892088), sp_v3_new(39.701393, 8.991047, 91.845739), sp_v3_new(41.560814, 9.178162, 96.807816),
+            sp_v3_new(43.357810, 9.331164, 101.793989), sp_v3_new(45.126140, 9.468560, 106.790724), sp_v3_new(46.857308, 9.585727, 111.801113),
+            sp_v3_new(48.528445, 9.670382, 116.832445), sp_v3_new(50.159917, 9.733663, 121.876900), sp_v3_new(51.739521, 9.769022, 126.938349),
+            sp_v3_new(53.298689, 9.793434, 132.006067), sp_v3_new(54.811679, 9.793108, 137.087950), sp_v3_new(56.243347, 9.749509, 142.193087),
+            sp_v3_new(57.613204, 9.673206, 147.314636), sp_v3_new(58.919488, 9.563367, 152.452159), sp_v3_new(60.162603, 9.420354, 157.604546),
+            sp_v3_new(61.337507, 9.241722, 162.771979), sp_v3_new(62.411666, 9.010822, 167.958983), sp_v3_new(63.452265, 8.762556, 173.152157),
+            sp_v3_new(64.426282, 8.479976, 178.356508), sp_v3_new(65.285838, 8.138828, 183.577481), sp_v3_new(66.045518, 7.746947, 188.810379),
+            sp_v3_new(66.711253, 7.307645, 194.052371), sp_v3_new(67.247386, 6.803505, 199.303263), sp_v3_new(67.714977, 6.265327, 204.556976),
+            sp_v3_new(68.087880, 5.680276, 209.813535), sp_v3_new(68.328576, 5.030398, 215.069888), sp_v3_new(68.438937, 4.317187, 220.322354),
+            sp_v3_new(68.405798, 3.534867, 225.566129), sp_v3_new(68.242928, 2.690663, 230.797796), sp_v3_new(67.897295, 1.760224, 236.006096),
+            sp_v3_new(67.438441, 0.865461, 241.206881), sp_v3_new(66.799179, 0.593086, 246.463479),
+        } },
+        { pitch = 15.18128189, points = {
+            sp_v3_new(0.000000, 0.000000, 0.000000), sp_v3_new(2.730049, 3.020066, 6.393815), sp_v3_new(5.506240, 5.933995, 12.804129),
+            sp_v3_new(8.808555, 7.556200, 19.430851), sp_v3_new(12.014056, 9.130940, 26.116641), sp_v3_new(15.220060, 10.705927, 32.802132),
+            sp_v3_new(18.388384, 12.262432, 39.509630), sp_v3_new(21.467839, 13.775362, 46.268300), sp_v3_new(24.484842, 15.257687, 53.062065),
+            sp_v3_new(27.484975, 16.731739, 59.865044), sp_v3_new(30.449678, 18.188417, 66.687242), sp_v3_new(33.337974, 19.607630, 73.550070),
+            sp_v3_new(36.146449, 20.987708, 80.453875), sp_v3_new(38.887443, 22.334705, 87.391189), sp_v3_new(41.558782, 23.647543, 94.361994),
+            sp_v3_new(44.154137, 24.923108, 101.368407), sp_v3_new(46.669763, 26.159579, 108.410681), sp_v3_new(49.104198, 27.356254, 115.488397),
+            sp_v3_new(51.427630, 28.498509, 122.612265), sp_v3_new(53.663745, 29.597941, 129.770757), sp_v3_new(55.776917, 30.637073, 136.975352),
+            sp_v3_new(57.777026, 31.620774, 144.219864), sp_v3_new(59.652792, 32.543496, 151.505495), sp_v3_new(61.369247, 33.388088, 158.839615),
+            sp_v3_new(62.950333, 34.166308, 166.211499), sp_v3_new(64.363274, 34.862060, 173.625522), sp_v3_new(65.606710, 35.474697, 181.076920),
+            sp_v3_new(66.617178, 35.973060, 188.571837), sp_v3_new(67.459422, 36.388919, 196.092369), sp_v3_new(68.030231, 36.671665, 203.645115),
+            sp_v3_new(68.343350, 36.828005, 211.216035), sp_v3_new(68.388080, 36.852711, 218.795117), sp_v3_new(68.158814, 36.743021, 226.369059),
+            sp_v3_new(67.551982, 36.448124, 233.918142), sp_v3_new(66.588465, 35.978264, 241.420695), sp_v3_new(65.278104, 35.338267, 248.857394),
+            sp_v3_new(63.533537, 34.485234, 256.181821), sp_v3_new(61.396351, 33.439558, 263.377404), sp_v3_new(58.845021, 32.190697, 270.403223),
+            sp_v3_new(55.925254, 30.761028, 277.248966), sp_v3_new(52.676332, 29.095613, 283.890740), sp_v3_new(49.428367, 27.155502, 290.458523),
+            sp_v3_new(46.214092, 24.935820, 296.953739), sp_v3_new(43.038718, 22.446231, 303.369819), sp_v3_new(39.921953, 19.606523, 309.667343),
+            sp_v3_new(36.870650, 16.425035, 315.832609), sp_v3_new(33.896441, 12.891640, 321.842061), sp_v3_new(31.018141, 8.976667, 327.657665),
+            sp_v3_new(28.241037, 4.705774, 333.268857), sp_v3_new(25.356003, 1.116917, 339.098155),
+        } },
+        { pitch = 36.22194262, points = {
+            sp_v3_new(0.000000, 0.000000, 0.000000), sp_v3_new(3.570974, 4.369231, 7.023919), sp_v3_new(7.141949, 8.738462, 14.047837),
+            sp_v3_new(10.712923, 13.107693, 21.071756), sp_v3_new(14.345188, 17.307027, 28.158354), sp_v3_new(18.118819, 20.877376, 35.518928),
+            sp_v3_new(21.776452, 24.408903, 42.957162), sp_v3_new(25.386655, 27.924310, 50.426078), sp_v3_new(28.958157, 31.426515, 57.919693),
+            sp_v3_new(32.432519, 34.895325, 65.474261), sp_v3_new(35.816161, 38.332548, 73.084204), sp_v3_new(39.138104, 41.748099, 80.731019),
+            sp_v3_new(42.333441, 45.118768, 88.451354), sp_v3_new(45.427949, 48.453156, 96.228057), sp_v3_new(48.391237, 51.739793, 104.076032),
+            sp_v3_new(51.245162, 54.986111, 111.981209), sp_v3_new(53.953752, 58.178112, 119.958891), sp_v3_new(56.504870, 61.310512, 128.012097),
+            sp_v3_new(58.846786, 64.362256, 136.159112), sp_v3_new(61.046659, 67.358280, 144.365998), sp_v3_new(63.000225, 70.256212, 152.670195),
+            sp_v3_new(64.703405, 73.052231, 161.063710), sp_v3_new(66.153294, 75.742972, 169.538537), sp_v3_new(67.260107, 78.287917, 178.109660),
+            sp_v3_new(68.031640, 80.686520, 186.758100), sp_v3_new(68.406024, 82.907329, 195.479617), sp_v3_new(68.361993, 84.935869, 204.256639),
+            sp_v3_new(67.758657, 86.698605, 213.069975), sp_v3_new(66.586998, 88.180905, 221.876377), sp_v3_new(64.841414, 89.369882, 230.632248),
+            sp_v3_new(62.388312, 90.181821, 239.259621), sp_v3_new(59.226940, 90.598704, 247.683194), sp_v3_new(55.379480, 90.613234, 255.825087),
+            sp_v3_new(51.139395, 90.176329, 263.761022), sp_v3_new(46.893123, 89.255432, 271.652491), sp_v3_new(42.682787, 87.768649, 279.475859),
+            sp_v3_new(38.534773, 85.641420, 287.183313), sp_v3_new(34.486391, 82.787422, 294.705599), sp_v3_new(30.573105, 79.192768, 301.977052),
+            sp_v3_new(26.854384, 74.774523, 308.886956), sp_v3_new(23.367613, 69.581661, 315.365609), sp_v3_new(20.164071, 63.631085, 321.317959),
+            sp_v3_new(17.261128, 57.029624, 326.712052), sp_v3_new(14.669360, 49.873468, 331.528035), sp_v3_new(12.375858, 42.277203, 335.789556),
+            sp_v3_new(10.356824, 34.340543, 339.541260), sp_v3_new(8.589983, 26.139762, 342.824524), sp_v3_new(7.044921, 17.741724, 345.695489),
+            sp_v3_new(5.691697, 9.197052, 348.209806), sp_v3_new(4.316349, 0.815854, 350.765240),
+        } },
+        { pitch = 45.26259698, points = {
+            sp_v3_new(0.000000, 0.000000, 0.000000), sp_v3_new(3.183604, 5.767527, 6.511031), sp_v3_new(6.647341, 11.000455, 13.259368),
+            sp_v3_new(10.670902, 15.119374, 20.514621), sp_v3_new(14.578031, 19.205309, 27.851588), sp_v3_new(18.437442, 23.277569, 35.221450),
+            sp_v3_new(22.238057, 27.332708, 42.631105), sp_v3_new(25.966150, 31.366583, 50.089012), sp_v3_new(29.632554, 35.382140, 57.587194),
+            sp_v3_new(33.204932, 39.369410, 65.145641), sp_v3_new(36.679447, 43.326769, 72.765296), sp_v3_new(40.065344, 47.256560, 80.438824),
+            sp_v3_new(43.329493, 51.147906, 88.184328), sp_v3_new(46.477932, 55.002071, 95.995930), sp_v3_new(49.499584, 58.814808, 103.877770),
+            sp_v3_new(52.389618, 62.583720, 111.829778), sp_v3_new(55.112587, 66.295820, 119.866859), sp_v3_new(57.656149, 69.945569, 127.990687),
+            sp_v3_new(60.001004, 73.524560, 136.204882), sp_v3_new(62.142776, 77.029704, 144.506099), sp_v3_new(64.038101, 80.442830, 152.904993),
+            sp_v3_new(65.631442, 83.739846, 161.412153), sp_v3_new(66.910826, 86.912186, 170.018611), sp_v3_new(67.852172, 89.946155, 178.717887),
+            sp_v3_new(68.370709, 92.801086, 187.512767), sp_v3_new(68.398734, 95.439681, 196.389856), sp_v3_new(67.909275, 97.840317, 205.320641),
+            sp_v3_new(66.792053, 99.938567, 214.270291), sp_v3_new(65.021118, 101.705860, 223.184851), sp_v3_new(62.483925, 103.063177, 231.984359),
+            sp_v3_new(59.179898, 103.985087, 240.583391), sp_v3_new(55.081555, 104.425944, 248.873128), sp_v3_new(50.614622, 104.368082, 256.985378),
+            sp_v3_new(46.137037, 103.754173, 265.068324), sp_v3_new(41.690363, 102.488023, 273.091586), sp_v3_new(37.311159, 100.455576, 280.992745),
+            sp_v3_new(33.042427, 97.595191, 288.694450), sp_v3_new(28.945600, 93.816156, 296.086092), sp_v3_new(25.086492, 89.092472, 303.049055),
+            sp_v3_new(21.524581, 83.462625, 309.475729), sp_v3_new(18.303075, 77.018105, 315.288271), sp_v3_new(15.440838, 69.887427, 320.452425),
+            sp_v3_new(12.925738, 62.218585, 324.990290), sp_v3_new(10.736532, 54.134464, 328.940301), sp_v3_new(8.835950, 45.744612, 332.369414),
+            sp_v3_new(7.191958, 37.126671, 335.335797), sp_v3_new(5.765405, 28.345024, 337.909561), sp_v3_new(4.523978, 19.444253, 340.149447),
+            sp_v3_new(3.445165, 10.453593, 342.096036), sp_v3_new(2.405602, 1.459098, 343.971505),
+        } },
+        { pitch = 79.99971698, points = {
+            sp_v3_new(0.000000, 0.000000, 0.000000), sp_v3_new(3.337702, 6.489720, 6.321587), sp_v3_new(6.898624, 12.583542, 12.854003),
+            sp_v3_new(11.059513, 17.512747, 20.037653), sp_v3_new(15.141235, 22.425854, 27.277736), sp_v3_new(19.160795, 27.325950, 34.561264),
+            sp_v3_new(23.107844, 32.210500, 41.894671), sp_v3_new(26.983269, 37.079395, 49.276529), sp_v3_new(30.772413, 41.929007, 56.715579),
+            sp_v3_new(34.492581, 46.762917, 64.199752), sp_v3_new(38.093895, 51.568912, 71.759644), sp_v3_new(41.579030, 56.346806, 79.391305),
+            sp_v3_new(44.941742, 61.094283, 87.096513), sp_v3_new(48.167687, 65.806667, 94.881361), sp_v3_new(51.260956, 70.483974, 102.740708),
+            sp_v3_new(54.175823, 75.112522, 110.696479), sp_v3_new(56.911565, 79.690378, 118.744565), sp_v3_new(59.446238, 84.209208, 126.891182),
+            sp_v3_new(61.747963, 88.656908, 135.145059), sp_v3_new(63.771011, 93.016031, 143.518514), sp_v3_new(65.507975, 97.279860, 152.004042),
+            sp_v3_new(66.892173, 101.420876, 160.614445), sp_v3_new(67.870265, 105.413000, 169.349801), sp_v3_new(68.376354, 109.221926, 178.205351),
+            sp_v3_new(68.330841, 112.803542, 187.168451), sp_v3_new(67.667991, 116.114428, 196.211323), sp_v3_new(66.257608, 119.072384, 205.288295),
+            sp_v3_new(64.063065, 121.631498, 214.329898), sp_v3_new(60.976085, 123.697724, 223.234086), sp_v3_new(56.949715, 125.196660, 231.873343),
+            sp_v3_new(52.206693, 126.119076, 240.228058), sp_v3_new(47.327711, 126.389739, 248.552850), sp_v3_new(42.453497, 125.909749, 256.869327),
+            sp_v3_new(37.623531, 124.538862, 265.110314), sp_v3_new(32.900262, 122.120022, 273.169205), sp_v3_new(28.373229, 118.527535, 280.893229),
+            sp_v3_new(24.140066, 113.735331, 288.115852), sp_v3_new(20.300355, 107.786632, 294.667098), sp_v3_new(16.900180, 100.868723, 300.468560),
+            sp_v3_new(13.952532, 93.178539, 305.497904), sp_v3_new(11.432224, 84.913931, 309.798229), sp_v3_new(9.279540, 76.251014, 313.471317),
+            sp_v3_new(7.448674, 67.302379, 316.594996), sp_v3_new(5.884713, 58.157417, 319.263455), sp_v3_new(4.545318, 48.873712, 321.548806),
+            sp_v3_new(3.392537, 39.492316, 323.515755), sp_v3_new(2.397842, 30.040236, 325.213000), sp_v3_new(1.536264, 20.537037, 326.682962),
+            sp_v3_new(0.787207, 10.996556, 327.961003), sp_v3_new(-0.008702, 1.597855, 329.318894),
+        } },
+    }
+
+    local function spKillAnchorPair(pitch)
+        local first, last = spKillAnchors[1], spKillAnchors[#spKillAnchors]
+        if pitch <= first.pitch then return first, first, 0 end
+        if pitch >= last.pitch then return last, last, 0 end
+        for j = 2, #spKillAnchors do
+            local b = spKillAnchors[j]
+            if pitch <= b.pitch then
+                local a = spKillAnchors[j-1]
+                return a, b, (pitch-a.pitch)/(b.pitch-a.pitch)
+            end
+        end
+        return last, last, 0
+    end
+
+    local function spKillSample(anchor, u)
+        local k = u * (#anchor.points-1)
+        local j = math.min(math.floor(k)+1, #anchor.points-1)
+        return anchor.points[j]:Lerp(anchor.points[j+1], k-(j-1))
+    end
+
+    local function spPredictKillPath(character, hrp)
+        local forward, pitch = spResolveKillDirection(character, hrp)
+        local right = sp_v3_new(-forward.Z, 0, forward.X)
+        local origin = spGetBallOrigin(character, hrp, forward)
+        local a, b, blend = spKillAnchorPair(pitch)
+        local n = math.max(2, ShotPredictor.MaxPoints)
+        spPointsBuffer[1] = origin
+        for i = 2, n do
+            local u = (i-1)/(n-1)
+            local p = spKillSample(a, u):Lerp(spKillSample(b, u), blend)
+            local point = origin + right*p.X + forward*p.Z + sp_v3_new(0,p.Y,0)
+            if spBarrier then
+                local previous = spPointsBuffer[i-1]
+                local hit = Workspace:Raycast(previous, point-previous, spRayParams)
+                if hit then
+                    spPointsBuffer[i] = hit.Position
+                    return i
+                end
+            end
+            spPointsBuffer[i] = point
+        end
+        return n
+    end
+
     local spShotParamsObj = {
         Velocity = sp_v3_zero,
         CFrame = sp_cf_new(),
@@ -4537,218 +5188,29 @@ do
         maxTime = 3.5,
     }
 
-    -- Rin: Celeron TRJ1 recordings, decoded and resampled offline to 44 points.
-    -- Coordinates are relative to HumanoidRootPart, not the ball origin.
-    local spRinAnchors = {
-        { pitch = 3.00, points = {
-            sp_v3_new(4.12265839, 2.70000000, 12.23371112), sp_v3_new(7.86581801, 4.34093023, 20.01993761), sp_v3_new(15.71896479, 7.71720930, 37.88976282),
-            sp_v3_new(21.27441597, 10.04744186, 51.89739390), sp_v3_new(26.66889844, 12.25069767, 67.26226552), sp_v3_new(30.78395815, 13.83860465, 81.02664578),
-            sp_v3_new(33.60364653, 14.84604651, 92.58698674), sp_v3_new(35.48339349, 15.43209302, 102.21105063), sp_v3_new(37.01047621, 15.77232558, 113.44787908),
-            sp_v3_new(37.72577419, 15.76674419, 122.96306824), sp_v3_new(37.82355599, 15.45837209, 131.80098541), sp_v3_new(37.39744973, 14.90116279, 139.92645926),
-            sp_v3_new(36.67882792, 14.26418605, 146.30727492), sp_v3_new(35.18568185, 13.16604651, 154.27785529), sp_v3_new(33.27158549, 11.87302326, 161.49465285),
-            sp_v3_new(30.94337637, 10.38511628, 168.11473091), sp_v3_new(27.85165251, 8.48883721, 175.07025063), sp_v3_new(24.45680641, 6.46046512, 181.33574412),
-            sp_v3_new(21.15539932, 4.51627907, 186.71942882), sp_v3_new(19.18369352, 3.35953488, 189.83619282), sp_v3_new(18.62368787, 3.02581395, 190.72530791),
-            sp_v3_new(13.72632844, 1.87511628, 196.12293227), sp_v3_new(6.13122505, 0.67372093, 204.42841126), sp_v3_new(0.97330483, 0.81697674, 210.10067273),
-            sp_v3_new(-2.92673137, 1.40418605, 214.41819397), sp_v3_new(-6.27937395, 1.78790698, 218.13006503), sp_v3_new(-9.38106254, 1.87837209, 221.56556576),
-            sp_v3_new(-12.34623821, 1.68116279, 224.85001564), sp_v3_new(-15.16604219, 1.17534884, 227.97144539), sp_v3_new(-17.96224011, 0.33209302, 231.07080965),
-            sp_v3_new(-20.55769264, -0.75953488, 233.95107973), sp_v3_new(-22.64084262, -1.58976744, 236.25797138), sp_v3_new(-24.74635804, -1.64720930, 238.58897637),
-            sp_v3_new(-26.75122903, -1.22023256, 240.81147131), sp_v3_new(-28.69616069, -0.99418605, 242.96934248), sp_v3_new(-30.77260105, -1.07697674, 245.26900012),
-            sp_v3_new(-32.67113497, -1.45790698, 247.37346202), sp_v3_new(-34.09071348, -1.90302326, 248.94606057), sp_v3_new(-35.83007031, -1.84953488, 250.87092531),
-            sp_v3_new(-36.91828060, -1.77651163, 252.08384012), sp_v3_new(-38.17389272, -1.85604651, 253.46805067), sp_v3_new(-39.28836153, -2.06767442, 254.70057079),
-            sp_v3_new(-40.54249706, -2.02139535, 256.09310382), sp_v3_new(-41.66861336, -2.08000000, 257.33769809),
-        } },
-        { pitch = 27.52, points = {
-            sp_v3_new(4.23538574, 4.81000000, 11.64505507), sp_v3_new(7.93775552, 7.71000000, 18.84404514), sp_v3_new(15.37655023, 13.69000000, 34.51255283),
-            sp_v3_new(20.57346833, 18.02000000, 46.54678078), sp_v3_new(25.68472871, 22.44000000, 59.67245857), sp_v3_new(30.91143295, 27.32000000, 75.70737555),
-            sp_v3_new(33.82498853, 30.26000000, 86.32405083), sp_v3_new(36.07471310, 32.91000000, 97.37779406), sp_v3_new(37.64056731, 35.05000000, 107.27822842),
-            sp_v3_new(38.29150331, 36.47000000, 115.36898749), sp_v3_new(38.47036678, 37.72000000, 124.02996364), sp_v3_new(38.01425626, 38.64000000, 132.73346082),
-            sp_v3_new(37.02309111, 39.13000000, 140.26234464), sp_v3_new(35.30019435, 39.30000000, 148.29379076), sp_v3_new(32.44943820, 39.00000000, 157.17748872),
-            sp_v3_new(30.23371017, 38.53000000, 162.40008858), sp_v3_new(26.44042589, 37.51000000, 169.63328942), sp_v3_new(23.64064086, 36.64000000, 174.02898092),
-            sp_v3_new(19.89149457, 35.35000000, 179.10622447), sp_v3_new(15.42612540, 33.71000000, 184.32497702), sp_v3_new(11.44419252, 32.08000000, 188.59289344),
-            sp_v3_new(7.63810571, 30.33000000, 192.62934029), sp_v3_new(3.15566499, 27.85000000, 197.38150035), sp_v3_new(-0.94515539, 25.22000000, 201.71549068),
-            sp_v3_new(-4.07696079, 22.90000000, 205.02644144), sp_v3_new(-6.93152590, 20.56000000, 208.05377658), sp_v3_new(-9.70484212, 18.02000000, 210.98212374),
-            sp_v3_new(-13.92960832, 13.66000000, 215.45481316), sp_v3_new(-16.45296041, 10.70000000, 218.11554505), sp_v3_new(-18.62138873, 7.86000000, 220.42509449),
-            sp_v3_new(-21.08662311, 4.38000000, 223.02240454), sp_v3_new(-23.51479845, 0.60000000, 225.60164174), sp_v3_new(-25.41991435, -1.08000000, 227.61008228),
-            sp_v3_new(-27.17380827, -0.14000000, 229.46382339), sp_v3_new(-28.85209121, 1.30000000, 231.24021478), sp_v3_new(-30.82303521, 2.88000000, 233.32393255),
-            sp_v3_new(-32.65254012, 3.97000000, 235.25502338), sp_v3_new(-34.14668703, 4.59000000, 236.83907673), sp_v3_new(-35.42378386, 4.85000000, 238.19315342),
-            sp_v3_new(-36.67567702, 4.88000000, 239.52144688), sp_v3_new(-37.96255673, 4.60000000, 240.87759607), sp_v3_new(-39.11570773, 4.09000000, 242.09297369),
-            sp_v3_new(-40.20866853, 3.32000000, 243.25471234), sp_v3_new(-40.42571861, 3.14000000, 243.48468899),
-        } },
-        { pitch = 31.34, points = {
-            sp_v3_new(4.15405609, 5.20000000, 11.44878675), sp_v3_new(9.50225327, 9.82976744, 22.01869851), sp_v3_new(14.95660436, 14.67883721, 33.51034563),
-            sp_v3_new(20.93640036, 20.21232558, 47.41373752), sp_v3_new(27.31832187, 26.50534884, 64.46174445), sp_v3_new(31.25193035, 30.50348837, 75.64999303),
-            sp_v3_new(32.02535361, 31.29418605, 77.87001485), sp_v3_new(32.13557189, 31.40860465, 78.19649552), sp_v3_new(33.85455865, 34.17930233, 88.94684780),
-            sp_v3_new(36.48960545, 39.12720930, 109.50583404), sp_v3_new(37.53670994, 42.04279070, 123.15003835), sp_v3_new(37.02427619, 43.49534884, 133.04348999),
-            sp_v3_new(35.91982834, 44.17767442, 140.30850829), sp_v3_new(34.20855291, 44.49441860, 147.27005181), sp_v3_new(31.55484172, 44.42837209, 154.89038562),
-            sp_v3_new(28.86446583, 44.09302326, 161.05588996), sp_v3_new(26.28639453, 43.58581395, 165.89867704), sp_v3_new(23.21006446, 42.81976744, 170.72685686),
-            sp_v3_new(19.56563762, 41.76813953, 175.65207377), sp_v3_new(15.49391760, 40.46627907, 180.43288094), sp_v3_new(10.67217360, 38.69069767, 185.56718527),
-            sp_v3_new(5.99277819, 36.68186047, 190.40897475), sp_v3_new(2.48438268, 34.90906977, 194.02652956), sp_v3_new(-0.73300105, 32.99093023, 197.34702292),
-            sp_v3_new(-4.72555508, 30.24767442, 201.46797205), sp_v3_new(-8.44576094, 27.39139535, 205.30376426), sp_v3_new(-11.27015083, 24.89372093, 208.21506387),
-            sp_v3_new(-14.33545199, 21.84116279, 211.37608698), sp_v3_new(-17.16569828, 18.70930233, 214.29938948), sp_v3_new(-19.56328027, 15.73674419, 216.77325062),
-            sp_v3_new(-22.07418389, 12.31558140, 219.35939767), sp_v3_new(-24.38222396, 8.86906977, 221.73756355), sp_v3_new(-26.36426940, 5.59465116, 223.78340112),
-            sp_v3_new(-28.34116594, 2.11325581, 225.82028352), sp_v3_new(-30.33979249, -0.77790698, 227.88564280), sp_v3_new(-31.98333912, -0.48348837, 229.58427379),
-            sp_v3_new(-33.51483809, 1.03372093, 231.16494620), sp_v3_new(-35.03732050, 2.58255814, 232.73452681), sp_v3_new(-36.58734929, 3.87581395, 234.32782690),
-            sp_v3_new(-37.96649236, 4.73209302, 235.74808102), sp_v3_new(-39.32023714, 5.25186047, 237.14553663), sp_v3_new(-40.44694562, 5.40488372, 238.30518472),
-            sp_v3_new(-41.60913099, 5.29604651, 239.50834314), sp_v3_new(-42.10841710, 5.13000000, 240.01850035),
-        } },
-        { pitch = 52.20, points = {
-            sp_v3_new(4.16891057, 6.57000000, 10.73861651), sp_v3_new(7.77925219, 10.51604651, 17.30346021), sp_v3_new(14.88664329, 18.59069767, 31.27558539),
-            sp_v3_new(20.67853174, 25.51953488, 43.75153099), sp_v3_new(26.76840671, 33.35651163, 58.64224392), sp_v3_new(30.67318544, 38.90860465, 69.86904858),
-            sp_v3_new(33.21930711, 43.03348837, 78.81377926), sp_v3_new(35.46645733, 47.37581395, 88.94588163), sp_v3_new(36.72570876, 50.44604651, 96.66635651),
-            sp_v3_new(37.50006813, 53.21767442, 104.23980339), sp_v3_new(37.77975730, 55.91279070, 112.38326273), sp_v3_new(37.55583630, 58.06069767, 119.62817110),
-            sp_v3_new(36.81383505, 59.77674419, 126.37575414), sp_v3_new(35.44207405, 61.19581395, 133.21188701), sp_v3_new(33.33519010, 62.32488372, 140.33002789),
-            sp_v3_new(30.81384301, 63.00209302, 146.71215189), sp_v3_new(27.83095062, 63.26162791, 152.53611440), sp_v3_new(24.54191178, 63.20116279, 157.83915142),
-            sp_v3_new(20.98276097, 62.85093023, 162.65775013), sp_v3_new(16.77396193, 62.16441860, 167.49966655), sp_v3_new(12.46802912, 61.23976744, 171.93349329),
-            sp_v3_new(8.25107106, 60.06395349, 176.03476606), sp_v3_new(4.18042352, 58.64767442, 179.96261736), sp_v3_new(0.61442644, 57.11651163, 183.40554556),
-            sp_v3_new(-2.80040818, 55.37511628, 186.70658321), sp_v3_new(-6.38063874, 53.23186047, 190.16337561), sp_v3_new(-10.23868752, 50.45767442, 193.88463795),
-            sp_v3_new(-13.79246131, 47.52697674, 197.31316738), sp_v3_new(-16.19400269, 45.22813953, 199.63379780), sp_v3_new(-18.35054257, 42.92627907, 201.71502328),
-            sp_v3_new(-20.68130046, 40.17395349, 203.96332492), sp_v3_new(-23.30416463, 36.74697674, 206.48854715), sp_v3_new(-25.57952273, 33.45720930, 208.69120773),
-            sp_v3_new(-27.29622514, 30.69767442, 210.35195626), sp_v3_new(-29.25457293, 27.27558140, 212.24191758), sp_v3_new(-31.15211308, 23.62627907, 214.06873519),
-            sp_v3_new(-32.88757192, 19.99116279, 215.74214513), sp_v3_new(-34.21109364, 16.99395349, 217.01865247), sp_v3_new(-35.84978670, 12.95325581, 218.60296722),
-            sp_v3_new(-37.19695313, 9.31651163, 219.90525680), sp_v3_new(-38.61796540, 5.18906977, 221.27884555), sp_v3_new(-39.91810970, 1.21093023, 222.53057574),
-            sp_v3_new(-41.08290425, -0.80767442, 223.65698052), sp_v3_new(-41.60647879, -0.29000000, 224.16409843),
-        } },
-        { pitch = 56.62, points = {
-            sp_v3_new(4.09480538, 6.65000000, 10.51444572), sp_v3_new(7.72004791, 10.69000000, 17.00376900), sp_v3_new(13.93816716, 17.70000000, 28.37922473),
-            sp_v3_new(20.22209099, 25.57000000, 42.25311392), sp_v3_new(24.46835161, 31.11000000, 52.29951978), sp_v3_new(29.28960998, 37.94000000, 65.33346269),
-            sp_v3_new(33.51249514, 44.72000000, 79.15617013), sp_v3_new(35.68969506, 49.23000000, 89.36501926), sp_v3_new(36.96972952, 52.51000000, 97.26235500),
-            sp_v3_new(37.69072667, 55.53000000, 105.27491783), sp_v3_new(37.84057168, 58.16000000, 112.98984793), sp_v3_new(37.55358531, 60.25000000, 119.75964400),
-            sp_v3_new(36.77081094, 61.83000000, 125.79555025), sp_v3_new(35.19835607, 63.73000000, 134.02485676), sp_v3_new(34.61024391, 64.39000000, 136.94624754),
-            sp_v3_new(34.49119300, 64.53000000, 137.56108645), sp_v3_new(34.46665804, 64.55000000, 137.66595797), sp_v3_new(24.00964957, 65.37000000, 156.66098821),
-            sp_v3_new(19.49048384, 65.06000000, 162.86975146), sp_v3_new(15.11919668, 64.37000000, 167.72093158), sp_v3_new(10.94631196, 63.47000000, 171.81373418),
-            sp_v3_new(6.43464120, 62.18000000, 176.14004057), sp_v3_new(2.35337549, 60.63000000, 180.03686879), sp_v3_new(-1.54967189, 58.83000000, 183.77514662),
-            sp_v3_new(-4.79078050, 57.04000000, 186.87684212), sp_v3_new(-8.22687846, 54.83000000, 190.15986372), sp_v3_new(-11.31792760, 52.53000000, 193.11739905),
-            sp_v3_new(-14.60396609, 49.70000000, 196.25626047), sp_v3_new(-16.77638623, 47.57000000, 198.33594572), sp_v3_new(-19.22226762, 44.94000000, 200.67967443),
-            sp_v3_new(-21.91645374, 41.67000000, 203.25328301), sp_v3_new(-24.27397654, 38.47000000, 205.51279319), sp_v3_new(-26.32449608, 35.39000000, 207.46270847),
-            sp_v3_new(-28.36362776, 32.01000000, 209.42100926), sp_v3_new(-30.57109110, 27.95000000, 211.53635926), sp_v3_new(-32.08307365, 24.91000000, 212.96957549),
-            sp_v3_new(-33.86701627, 20.99000000, 214.67672186), sp_v3_new(-35.33256777, 17.45000000, 216.08265885), sp_v3_new(-36.80800594, 13.62000000, 217.49009701),
-            sp_v3_new(-38.23851424, 9.55000000, 218.86036925), sp_v3_new(-39.51896307, 5.64000000, 220.08648132), sp_v3_new(-40.67601012, 1.81000000, 221.19271010),
-            sp_v3_new(-41.52305156, -0.75000000, 222.00911736), sp_v3_new(-41.52305156, -0.75000000, 222.00911736),
-        } },
-        { pitch = 68.57, points = {
-            sp_v3_new(4.09019190, 6.94000000, 10.31202842), sp_v3_new(8.06407327, 11.57000000, 17.31061877), sp_v3_new(16.28903695, 21.75000000, 33.39951160),
-            sp_v3_new(21.98756363, 29.14000000, 45.49570909), sp_v3_new(27.34484959, 36.78000000, 58.74674630), sp_v3_new(31.04686711, 42.61000000, 69.40275241),
-            sp_v3_new(34.03321464, 48.06000000, 80.06281472), sp_v3_new(36.04066075, 52.50000000, 89.34957735), sp_v3_new(37.14409458, 55.87000000, 96.99084255),
-            sp_v3_new(37.82805397, 59.56000000, 106.11002560), sp_v3_new(38.16900457, 62.18000000, 112.79315755), sp_v3_new(37.29813707, 64.41000000, 120.15134278),
-            sp_v3_new(36.11446605, 66.28000000, 126.97599829), sp_v3_new(34.23208333, 67.89000000, 134.08491068), sp_v3_new(32.17568914, 68.91000000, 139.80464344),
-            sp_v3_new(29.52724321, 69.59000000, 145.47170037), sp_v3_new(26.35625928, 69.93000000, 150.92555780), sp_v3_new(23.04111880, 69.93000000, 155.67222438),
-            sp_v3_new(18.29319869, 69.54000000, 161.40567487), sp_v3_new(14.16767789, 68.91000000, 165.59396548), sp_v3_new(9.41677994, 67.89000000, 170.08705670),
-            sp_v3_new(5.34309748, 66.71000000, 173.90533002), sp_v3_new(1.19799088, 65.18000000, 177.79359330), sp_v3_new(-2.57876798, 63.45000000, 181.34050638),
-            sp_v3_new(-5.83441754, 61.65000000, 184.40477562), sp_v3_new(-8.92142010, 59.69000000, 187.29538372), sp_v3_new(-11.79283653, 57.56000000, 189.98593529),
-            sp_v3_new(-14.46586597, 55.32000000, 192.49888447), sp_v3_new(-16.99604715, 52.90000000, 194.87185374), sp_v3_new(-19.46340379, 50.28000000, 197.18606014),
-            sp_v3_new(-21.24828994, 48.20000000, 198.86510195), sp_v3_new(-24.18121717, 44.39000000, 201.62432972), sp_v3_new(-26.03884120, 41.65000000, 203.36344816),
-            sp_v3_new(-28.19207508, 38.16000000, 205.38384017), sp_v3_new(-29.89693753, 35.15000000, 206.98166495), sp_v3_new(-31.87889692, 31.28000000, 208.84822248),
-            sp_v3_new(-33.52093481, 27.78000000, 210.38728438), sp_v3_new(-35.11006149, 24.08000000, 211.86889716), sp_v3_new(-36.56231198, 20.36000000, 213.24158376),
-            sp_v3_new(-38.06018787, 16.22000000, 214.65057908), sp_v3_new(-39.33519179, 12.41000000, 215.83837747), sp_v3_new(-40.54605741, 8.46000000, 216.97732630),
-            sp_v3_new(-41.61276102, 4.71000000, 217.98620855), sp_v3_new(-41.61276102, 4.71000000, 217.98620855),
-        } },
-        { pitch = 80.00, points = {
-            sp_v3_new(4.43848561, 7.15000000, 10.19063519), sp_v3_new(10.30726686, 13.86023256, 19.94551575), sp_v3_new(16.59829617, 21.40000000, 31.32572005),
-            sp_v3_new(25.15736753, 32.30883721, 48.58204826), sp_v3_new(29.50183862, 38.27883721, 58.51620841), sp_v3_new(33.66691684, 44.64255814, 69.79411165),
-            sp_v3_new(36.76281122, 50.08232558, 80.11338452), sp_v3_new(38.98095119, 54.95069767, 90.13078497), sp_v3_new(40.27489194, 58.60697674, 98.21910816),
-            sp_v3_new(40.85253023, 62.13813953, 106.99313758), sp_v3_new(40.88578007, 64.45023256, 113.23814417), sp_v3_new(40.28611770, 66.70604651, 120.22839536),
-            sp_v3_new(38.97776399, 68.72581395, 127.62324694), sp_v3_new(37.24945600, 70.18395349, 134.10788738), sp_v3_new(35.05639609, 71.13976744, 139.89059009),
-            sp_v3_new(32.41025752, 71.73558140, 145.34721338), sp_v3_new(29.45387187, 72.00418605, 150.37094211), sp_v3_new(26.04840019, 71.96930233, 155.22494562),
-            sp_v3_new(22.44631284, 71.67162791, 159.63741438), sp_v3_new(18.66500133, 71.12604651, 163.67432585), sp_v3_new(14.53275866, 70.27372093, 167.80424046),
-            sp_v3_new(10.51009062, 69.16581395, 171.77172857), sp_v3_new(6.90166181, 67.88139535, 175.32252271), sp_v3_new(3.40152176, 66.33209302, 178.76574423),
-            sp_v3_new(0.14740307, 64.61558140, 181.97020896), sp_v3_new(-2.74729101, 62.81279070, 184.81752011), sp_v3_new(-5.76778507, 60.63395349, 187.78963700),
-            sp_v3_new(-8.66338301, 58.25395349, 190.64446555), sp_v3_new(-11.05837943, 56.00186047, 192.99954288), sp_v3_new(-13.47353130, 53.43302326, 195.37062890),
-            sp_v3_new(-16.22147911, 50.12395349, 198.07497605), sp_v3_new(-19.04520002, 46.32023256, 200.85329368), sp_v3_new(-20.87449348, 43.51000000, 202.64956801),
-            sp_v3_new(-22.69392754, 40.46069767, 204.43983338), sp_v3_new(-24.57520207, 36.96953488, 206.29266497), sp_v3_new(-26.41848320, 33.20581395, 208.11013573),
-            sp_v3_new(-27.97840594, 29.73837209, 209.64351042), sp_v3_new(-29.37057198, 26.36860465, 211.01319496), sp_v3_new(-30.69159079, 22.91627907, 212.30944637),
-            sp_v3_new(-32.12287089, 18.82697674, 213.72225648), sp_v3_new(-33.48475335, 14.61302326, 215.06337998), sp_v3_new(-34.27804438, 11.94465116, 215.85063782),
-            sp_v3_new(-35.31063009, 8.28116279, 216.86199323), sp_v3_new(-36.07405880, 5.39000000, 217.60720021),
-        } },
-    }
-    local spRinRayParams = RaycastParams.new()
-    spRinRayParams.FilterType = Enum.RaycastFilterType.Exclude
-    spRinRayParams.RespectCanCollide = true
-
-    local function spPredictRin(targetChar, targetHrp, isEnemy)
-        local cam = Workspace.CurrentCamera
-        local look = (not isEnemy and cam) and cam.CFrame.LookVector or targetHrp.CFrame.LookVector
-        local forward = sp_v3_new(look.X, 0, look.Z)
-        if forward.Magnitude < 0.001 then return 0 end
-        forward = forward.Unit
-        local right = sp_v3_new(-forward.Z, 0, forward.X)
-        local pitch = math.clamp(math.deg(math.asin(math.clamp(look.Y, -1, 1))),
-            spRinAnchors[1].pitch, spRinAnchors[#spRinAnchors].pitch)
-        local low, high = spRinAnchors[1], spRinAnchors[1]
-        for i = 1, #spRinAnchors - 1 do
-            if pitch <= spRinAnchors[i + 1].pitch then
-                low, high = spRinAnchors[i], spRinAnchors[i + 1]
-                break
-            end
-        end
-        local alpha = high.pitch > low.pitch and (pitch - low.pitch) / (high.pitch - low.pitch) or 0
-        local ignore = {spLineModel, targetChar}
-        local map = Workspace:FindFirstChild("map")
-        local barriers = map and map:FindFirstChild("gkbarriar")
-        if barriers then
-            for _, name in ipairs({"Abarriar", "Bbarriar"}) do
-                local barrier = barriers:FindFirstChild(name)
-                if barrier then table.insert(ignore, barrier) end
-            end
-        end
-        spRinRayParams.FilterDescendantsInstances = ignore
-        local origin = targetHrp.Position
-        local travelled = 0
-        local n = math.min(#low.points, ShotPredictor.MaxPoints)
-        for i = 1, n do
-            local q = low.points[i]:Lerp(high.points[i], alpha)
-            local point = origin + right * q.X + sp_v3_new(0, q.Y, 0) + forward * q.Z
-            if i > 1 then
-                local previous = spPointsBuffer[i - 1]
-                local step = point - previous
-                local distance = step.Magnitude
-                local capped = travelled + distance > 180
-                if capped then point = previous + step.Unit * (180 - travelled) end
-                if (point - previous).Magnitude > 0.0001 then
-                    for _ = 1, 5 do
-                        local hit = Workspace:Raycast(previous, point - previous, spRinRayParams)
-                        if not hit then break end
-                        if hit.Instance.Parent ~= Workspace.Terrain then
-                            spPointsBuffer[i] = hit.Position
-                            return i
-                        end
-                        table.insert(ignore, hit.Instance)
-                        spRinRayParams.FilterDescendantsInstances = ignore
-                    end
-                end
-                if capped then
-                    spPointsBuffer[i] = point
-                    return i
-                end
-                travelled = travelled + distance
-            end
-            spPointsBuffer[i] = point
-        end
-        return n
-    end
-
     local spStraightPool, spStraightMarker
+    local spRinKillPool, spRinKillMarker
 
-    local function spEnsureStraightVisuals()
-        if spStraightPool then return end
-        spStraightPool = table.create(ShotPredictor.MaxPoints)
+    local function spCreateExtraVisuals(prefix, config)
+        local pool = table.create(ShotPredictor.MaxPoints)
         for i = 1, ShotPredictor.MaxPoints do
             local part = AzlLife.New("Part")
-            part.Name = "StraightTrace_" .. i
+            part.Name = prefix .. "Trace_" .. i
             part.Anchored = true
             part.CanCollide = false
             part.CanQuery = false
             part.CanTouch = false
             part.CastShadow = false
             part.Material = Enum.Material.Neon
-            part.Color = spStraightConfig.LineColor
+            part.Color = config.LineColor
             part.Transparency = 1
             part.Size = sp_v3_new(ShotPredictor.LineThickness, ShotPredictor.LineThickness, 1)
             part.CFrame = sp_cf_new(0, -500, 0)
             part.Parent = spLineModel
-            spStraightPool[i] = part
+            pool[i] = part
         end
         local marker = AzlLife.New("Part")
-        marker.Name = "StraightLandingMarker"
+        marker.Name = prefix .. "LandingMarker"
         marker.Anchored = true
         marker.CanCollide = false
         marker.CanQuery = false
@@ -4757,11 +5219,23 @@ do
         marker.Material = Enum.Material.Neon
         marker.Shape = Enum.PartType.Cylinder
         marker.Size = ShotPredictor.LandingMarkerSize
-        marker.Color = spStraightConfig.LandingMarkerColor
+        marker.Color = config.LandingMarkerColor
         marker.Transparency = 1
         marker.CFrame = sp_cf_new(0, -500, 0)
         marker.Parent = spLineModel
-        spStraightMarker = marker
+        return pool, marker
+    end
+
+    local function spEnsureStraightVisuals()
+        if not spStraightPool then
+            spStraightPool, spStraightMarker = spCreateExtraVisuals("Straight", spStraightConfig)
+        end
+    end
+
+    local function spEnsureRinKillVisuals()
+        if not spRinKillPool then
+            spRinKillPool, spRinKillMarker = spCreateExtraVisuals("RinKill", spRinKillConfig)
+        end
     end
 
     local function spHidePool(pool, marker)
@@ -4782,6 +5256,7 @@ do
     local function spHideVisuals()
         spHidePool(spPartPool, spLandingMarker)
         spHidePool(spStraightPool, spStraightMarker)
+        spHidePool(spRinKillPool, spRinKillMarker)
     end
 
     function ShotPredictor.IsInOurGoalbox(pos, myTeam)
@@ -4889,6 +5364,38 @@ do
         end
     end
 
+    local function spFindRealGKBlock(pointsCount, team)
+        if not team then return nil end
+        local chars = Workspace:FindFirstChild("characters")
+        if not chars then return nil end
+        local gks = {}
+        for _, c in ipairs(chars:GetChildren()) do
+            local state = c:FindFirstChild("state")
+            local role = state and state:FindFirstChild("role")
+            local h = c:FindFirstChild("HumanoidRootPart")
+            local t = GetTeam(c.Name)
+            if h and role and role.Value == "GK" and (t == "A" or t == "B") and t ~= team then
+                table.insert(gks, h.Position)
+            end
+        end
+        local acc = 0
+        for i = 1, pointsCount - 1 do
+            local a,b = spPointsBuffer[i],spPointsBuffer[i+1]
+            local d = b-a
+            local h2 = d.X*d.X+d.Z*d.Z
+            local best
+            for _, p in ipairs(gks) do
+                local u = h2 > 1e-6 and math.clamp(((p.X-a.X)*d.X+(p.Z-a.Z)*d.Z)/h2,0,1) or 0
+                local q = a:Lerp(b,u)
+                if acc+d.Magnitude*u > 3.5 and (q.X-p.X)^2+(q.Z-p.Z)^2 <= 4.5^2 and q.Y >= p.Y-2.8 and q.Y <= p.Y+4.8 then
+                    if not best or u < best then best = u end
+                end
+            end
+            if best then return i, a:Lerp(b,best) end
+            acc = acc+d.Magnitude
+        end
+    end
+
     local function spRenderPath(pointsCount, pool, marker, config, colors, isEnemy, straight, team)
         if pointsCount < 2 then
             spHidePool(pool, marker)
@@ -4900,9 +5407,18 @@ do
             if idx then
                 pointsCount = idx + 1
                 spPointsBuffer[pointsCount] = pos
-                highlight = top and Color3.fromRGB(255, 215, 0) or Color3.fromRGB(0, 255, 90)
+                highlight = top and ShotPredictor.TopBinColor or ShotPredictor.GoalColor
             end
         end
+        if ShotPredictor.BlockedWarning and not isEnemy then
+            local idx, pos = spFindRealGKBlock(pointsCount, team)
+            if idx then
+                pointsCount = idx+1
+                spPointsBuffer[pointsCount] = pos
+                highlight = ShotPredictor.BlockedColor
+            end
+        end
+        if not highlight and ShotPredictor.UseCustomBrickColor and not isEnemy then highlight = ShotPredictor.BrickColor end
         local segCount = pointsCount - 1
         local opacity = (straight and not highlight) and ShotPredictor.StraightLineTransparency or ShotPredictor.LineTransparency
         for i = 1, segCount do
@@ -4945,14 +5461,66 @@ do
         end
     end
 
+    -- Straight Flow is a ground-only projection, independent of vertical aim,
+    -- curve physics and the shared ballistic bounce state.
+    local function spPredictStraightGround(targetChar, targetHrp, isEnemy, profile)
+        local look = isEnemy and targetHrp.CFrame.LookVector or spResolveDirection(targetHrp, profile)
+        local flat = sp_v3_new(look.X, 0, look.Z)
+        if flat.Magnitude < 0.001 then
+            local rootLook = targetHrp.CFrame.LookVector
+            flat = sp_v3_new(rootLook.X, 0, rootLook.Z)
+        end
+        if flat.Magnitude < 0.001 then return 0 end
+        flat = flat.Unit
+        local origin = isEnemy and targetHrp.Position or spGetBallOrigin(targetChar, targetHrp, flat)
+        -- Same ball-center ground level as the existing pitch simulation.
+        local startPos = sp_v3_new(origin.X, 0.85, origin.Z)
+        local speed = profile.DefaultSpeed or spStraightConfig.DefaultSpeed
+        local velocity = (ShotPredictor.StraightShotPower / 10) * 50
+        local elapsed, distance = 0, 0
+        while elapsed < spStraightConfig.MaxTime and velocity >= 0.1 do
+            local dt = math.min(1 / 60, spStraightConfig.MaxTime - elapsed)
+            if dt <= 0 then break end
+            elapsed = elapsed + dt
+            local scaledDt = dt / speed
+            velocity = velocity * sp_m_pow(0.1, scaledDt)
+            distance = distance + velocity * scaledDt
+        end
+        if distance < 0.02 then return 0 end
+        local endPos = startPos + flat * distance
+        if spBarrier then
+            local hit = Workspace:Raycast(startPos, endPos - startPos, spRayParams)
+            if hit then
+                -- Stop at the obstacle instead of reflecting sideways.
+                endPos = sp_v3_new(hit.Position.X, startPos.Y, hit.Position.Z)
+            end
+        end
+        -- Reuse the original short-segment visual pool. Each segment stays
+        -- collinear and on the same ground plane, including at the endpoint.
+        local length = (endPos - startPos).Magnitude
+        if length <= 0.02 then return 0 end
+        local segments = math.min(ShotPredictor.MaxPoints - 1, math.max(1, math.ceil(length / 8)))
+        for i = 0, segments do
+            spPointsBuffer[i + 1] = startPos:Lerp(endPos, i / segments)
+        end
+        return segments + 1
+    end
+
     local function spPredictPath(targetChar, targetHrp, targetConfig, isEnemy, straight, profile)
+        if straight then
+            return spPredictStraightGround(targetChar, targetHrp, isEnemy, profile or targetConfig)
+        end
+        if not straight and not isEnemy and targetConfig == spRinKillConfig then
+            return spPredictKillPath(targetChar, targetHrp)
+        end
         local dir, vel, startPos, startCF
         profile = profile or targetConfig
         local power = straight and ShotPredictor.StraightShotPower or (targetConfig.DefaultShotPower or 110)
         if not isEnemy and profile == STYLES_CONFIG.otoya and AntiCounter.OtoyaTimingPredictor then
             power = profile.CritShotPower or power
         end
-        local baseSpeed = (power / 10) * 50
+        local exact = not straight and not isEnemy and targetConfig.UseExactPhysics == true
+        local baseSpeed = exact and targetConfig.V0 or (power / 10) * 50
 
         if isEnemy then
             local look = targetHrp.CFrame.LookVector
@@ -4969,6 +5537,12 @@ do
             dir = spResolveDirection(targetHrp, profile)
             vel = dir * baseSpeed
             startPos = spGetBallOrigin(targetChar, targetHrp, dir)
+            if exact then
+                local flat = sp_v3_new(dir.X, 0, dir.Z)
+                if flat.Magnitude > 0.0001 then
+                    startPos = targetHrp.Position + flat.Unit * 1.8 + sp_v3_new(0, targetConfig.SpawnYOffset or -0.35, 0)
+                end
+            end
             startCF = sp_cf_lookAt(startPos, startPos + dir)
         end
 
@@ -4986,27 +5560,32 @@ do
         spShotParamsObj.curvePower = targetConfig.CurvePower
         spShotParamsObj.maxTime = targetConfig.MaxTime
         spShotParamsObj.NoY = isEnemy
+        spShotParamsObj.GroundRoll = false
+        spShotParamsObj.UseExactPhysics = exact
+        spShotParamsObj.Gravity = targetConfig.Gravity
+        spShotParamsObj.DragK = targetConfig.DragK
+        spShotParamsObj.CurveAccelAbs = targetConfig.CurveAccelAbs
+        spShotParamsObj.CurveTimeSec = targetConfig.CurveTimeSec
+        spShotParamsObj.WaveAmp = targetConfig.WaveAmp
+        spShotParamsObj.WaveOmega = targetConfig.WaveOmega
+        spShotParamsObj.WavePhase = targetConfig.WavePhase
+        spShotParamsObj.WaveInitYaw = targetConfig.WaveInitYaw
 
-        local pointsCount
-        if not straight and ShotPredictor.UseRecordedRin and targetConfig == STYLES_CONFIG["rin"] then
-            pointsCount = spPredictRin(targetChar, targetHrp, isEnemy)
-        else
-            pointsCount = spSimulateTrajectory(spShotParamsObj)
-            local cut = not straight and targetConfig.TailCut
-            if not isEnemy and cut and cut > 0 and cut < 0.9 then
-                local total = 0
-                for i = 1, pointsCount - 1 do total = total + (spPointsBuffer[i+1] - spPointsBuffer[i]).Magnitude end
-                local maxDist, acc = total * (1 - cut), 0
-                for i = 1, pointsCount - 1 do
-                    local p1, p2 = spPointsBuffer[i], spPointsBuffer[i+1]
-                    local len = (p2 - p1).Magnitude
-                    if acc + len >= maxDist and len > 0.001 then
-                        spPointsBuffer[i+1] = p1:Lerp(p2, (maxDist - acc)/len)
-                        pointsCount = i+1
-                        break
-                    end
-                    acc = acc + len
+        local pointsCount = (exact or curveVal == "wave") and spSimulateUpdatedTrajectory(spShotParamsObj) or spSimulateTrajectory(spShotParamsObj)
+        local cut = not straight and targetConfig.TailCut
+        if not isEnemy and cut and cut > 0 and cut < 0.9 then
+            local total = 0
+            for i = 1, pointsCount - 1 do total = total + (spPointsBuffer[i+1] - spPointsBuffer[i]).Magnitude end
+            local maxDist, acc = total * (1 - cut), 0
+            for i = 1, pointsCount - 1 do
+                local p1, p2 = spPointsBuffer[i], spPointsBuffer[i+1]
+                local len = (p2 - p1).Magnitude
+                if acc + len >= maxDist and len > 0.001 then
+                    spPointsBuffer[i+1] = p1:Lerp(p2, (maxDist - acc)/len)
+                    pointsCount = i+1
+                    break
                 end
+                acc = acc + len
             end
         end
         return pointsCount
@@ -5049,6 +5628,12 @@ do
             spRayParams.FilterDescendantsInstances = barrier and {barrier} or {char}
         end
         local myTeam = spGetMyTeam()
+        local hasBall = HasBall and HasBall(Player.Name)
+        local camera = Workspace.CurrentCamera
+        if camera and camera.CameraType == Enum.CameraType.Scriptable then
+            spHideVisuals()
+            return
+        end
 
         local targetChar = nil
         local targetHrp = nil
@@ -5057,7 +5642,7 @@ do
         local isEnemy = false
         local showStraightFlow = false
 
-        if HasBall and HasBall(Player.Name) then
+        if hasBall then
             local now = os.clock()
             spUpdateActiveStyle(char, now)
             showStraightFlow = spCanPredictStraightFlow(char, spGetCharacterStyle(char), false)
@@ -5114,15 +5699,6 @@ do
             return
         end
 
-        local isCurve = targetConfig and targetConfig.Curve ~= nil
-        if targetConfig and ((isCurve and ShotPredictor.ShowCurveShots) or (not isCurve and ShotPredictor.ShowNoCurveStyles)) then
-            spUpdateColorGradient(targetConfig, targetStyleKey)
-            local pointsCount = spPredictPath(targetChar, targetHrp, targetConfig, isEnemy, false)
-            spRenderPath(pointsCount, spPartPool, spLandingMarker, targetConfig, spCachedColors, isEnemy, not isCurve, myTeam)
-        else
-            spHidePool(spPartPool, spLandingMarker)
-        end
-
         if showStraightFlow then
             spEnsureStraightVisuals()
             local pointsCount = spPredictPath(targetChar, targetHrp, spStraightConfig, isEnemy, true, targetConfig or spStraightConfig)
@@ -5130,6 +5706,32 @@ do
         else
             spHidePool(spStraightPool, spStraightMarker)
         end
+
+        if ShotPredictor.FlowPredictor and not isEnemy and IsInFlow() then
+            if targetStyleKey == "yukimiya" then
+                targetConfig = STYLES_CONFIG.yukimiya_flow
+            elseif targetStyleKey == "rin" and not spCanPredictRinKill(targetStyleKey, false) then
+                targetConfig = STYLES_CONFIG.rin_trivela
+            end
+        end
+        local isCurve = targetConfig and targetConfig.Curve ~= nil
+        if targetConfig and ((isCurve and ShotPredictor.ShowCurveShots) or (not isCurve and ShotPredictor.ShowNoCurveStyles)) then
+            spUpdateColorGradient(targetConfig, targetStyleKey .. tostring(targetConfig))
+            local pointsCount = spPredictPath(targetChar, targetHrp, targetConfig, isEnemy, false)
+            spRenderPath(pointsCount, spPartPool, spLandingMarker, targetConfig, spCachedColors, isEnemy, not isCurve, myTeam)
+        else
+            spHidePool(spPartPool, spLandingMarker)
+        end
+
+        if spCanPredictRinKill(targetStyleKey, isEnemy) then
+            spEnsureRinKillVisuals()
+            local pointsCount = spPredictPath(targetChar, targetHrp, spRinKillConfig, false, false)
+            spRenderPath(pointsCount, spRinKillPool, spRinKillMarker, spRinKillConfig, nil, false, false, myTeam)
+        else
+            spHidePool(spRinKillPool, spRinKillMarker)
+        end
+
+
     end
 
     function ShotPredictor.Start()
@@ -5176,11 +5778,6 @@ do
         Callback = function(v) ShotPredictor.GoalColorHighlight = v end
     })
     Library:CreateToggle(ShotPredictorSection, {
-        Name = "Use Recorded Rin Predictor",
-        Default = false,
-        Callback = function(v) ShotPredictor.UseRecordedRin = v end
-    })
-    Library:CreateToggle(ShotPredictorSection, {
         Name = "Straight Flow Shots",
         Default = true,
         Callback = function(v) ShotPredictor.ShowStraightShots = v end
@@ -5212,6 +5809,14 @@ do
         Default = false,
         Callback = function(v) ShotPredictor.OnlyWhenGK = v end
     })
+
+    Library:CreateToggle(ShotPredictorSection, {Name = "Flow Predictor", Default = false, Callback = function(v) ShotPredictor.FlowPredictor = v end})
+    Library:CreateToggle(ShotPredictorSection, {Name = "Blocked Warning (Real GK Only)", Default = false, Callback = function(v) ShotPredictor.BlockedWarning = v end})
+    Library:CreateToggle(ShotPredictorSection, {Name = "Custom Brick Color", Default = false, Callback = function(v) ShotPredictor.UseCustomBrickColor = v end})
+    for _, field in ipairs({{"Goal Color", "GoalColor"}, {"Top Bin Color", "TopBinColor"}, {"Brick Color", "BrickColor"}, {"Blocked Color", "BlockedColor"}}) do
+        local label, key = field[1], field[2]
+        Library:CreateColorPicker(ShotPredictorSection, {Name = label, Default = ShotPredictor[key], Callback = function(v) ShotPredictor[key] = v end})
+    end
 
     Library:CreateToggle(ShotPredictorSection, {
         Name = "Only Near Goal",
@@ -6226,6 +6831,9 @@ function AutoLineUps.PerformAction(cfg, isCancelled, onFirstDispatch)
         if onFirstDispatch then onFirstDispatch() end
     end
     local function executeSkillTrigger(name, key, isHold)
+        if startupNetworkVersion == "named" then
+            return NET:FireServer(buffer.fromstring(buffers["base"]), { { name, isHold == true } })
+        end
         local byteNet = ReplicatedStorage:FindFirstChild("ByteNetReliable")
         if byteNet then
             pcall(function() byteNet:FireServer(BN_UseBuffer(), { { name, isHold == true } }) end)
@@ -7004,6 +7612,7 @@ LineUpCreator = {
         ["114955963969575"] = "kiyora",
         ["106320194059952"] = "shidou",
         ["106307629508344"] = "sae_reflex",
+        ["83477287588669"] = "sae_reflex",
         ["73786427576386"] = "nagi",
         ["98975331828005"] = "reo",
     },
@@ -7784,6 +8393,9 @@ function LineUpCreator.Start()
         end
 
         if hadBall and not hasBall then
+            if not lastAnimStyle and AutoLineUps.GetStyle() == "sae_reflex" and IsSkillOnCooldown("skill3") then
+                lastAnimStyle = "sae_reflex"
+            end
             if lastAnimStyle then
                 if not coordsSaved then
                     savedPosition = Player.Character and Player.Character:FindFirstChild("HumanoidRootPart") and
@@ -9646,8 +10258,7 @@ function InstantSkill.Create(section, config)
         if not bypass and data.requireFlowDrop and (not data.ready or (data.blockOnce and data.animUsed)) then return false end
 
         if IsSkillOnCooldown(data.skillName) then return false end
-        local rel = GetByteNetReliable()
-        if not rel then return false end
+        if startupNetworkVersion == "legacy" and not GetByteNetReliable() then return false end
 
         if bypass then SecretAwakening.UsedSkill = true end
 
@@ -11207,7 +11818,7 @@ do
                 end
             end
 
-            local rel = ReplicatedStorage:FindFirstChild("ByteNetReliable") or AutoDefensive.ByteNetReliable
+            local rel = startupNetworkVersion == "legacy" and (ReplicatedStorage:FindFirstChild("ByteNetReliable") or AutoDefensive.ByteNetReliable)
             if rel then
                 pcall(function() NET:FireServer(buffer.fromstring(buffers["base"]), { { skillToUse } }) end)
                 pcall(function() NET:FireServer(buffer.fromstring(buffers["base"]), { { skillToUse, true } }) end)
@@ -11385,6 +11996,228 @@ do
         requireBall = true,
         delay = 0
     })
+    local AikuFlowSaveSection = Library:CreateSection(AikuCat, "Flow Box Save", "right")
+    local AikuFlowSave = {
+        Enabled = false,
+        TeleportToBox = false,
+        OnlyEnemyShots = true,
+        MinBallSpeed = 40,
+        Lookahead = 0.20,
+        TPWait = 0.08,
+        MaxTPDistance = 200,
+        Cooldown = 5.0,
+        Connection = nil,
+        LastBallOwnerTeam = nil,
+        LastTriggerTime = 0,
+        IsActivating = false,
+        Goalboxes = {
+            A = { minX = -668.15, maxX = -407.51, minZ = 1611.19, maxZ = 1706.13 },
+            B = { minX = -668.01, maxX = -407.68, minZ = 841.70, maxZ = 935.59 },
+        },
+    }
+
+    local function afsIsInBox(pos, team)
+        local g = AikuFlowSave.Goalboxes[team]
+        return g and pos.X >= g.minX and pos.X <= g.maxX and pos.Z >= g.minZ and pos.Z <= g.maxZ
+    end
+
+    local function afsClampToBox(pos, team, yVal)
+        local g = AikuFlowSave.Goalboxes[team]
+        if not g then return Vector3.new(pos.X, yVal, pos.Z) end
+        return Vector3.new(math.clamp(pos.X, g.minX + 4, g.maxX - 4), yVal, math.clamp(pos.Z, g.minZ + 4, g.maxZ - 4))
+    end
+
+    local function afsGetFlow(char)
+        local chars = Workspace:FindFirstChild("characters")
+        local my = (chars and chars:FindFirstChild(Player.Name)) or char
+        local st = my and my:FindFirstChild("state")
+        local f = st and st:FindFirstChild("flow")
+        return f and tonumber(f.Value) or 0
+    end
+
+    local function afsTapG()
+        local vim = game:GetService("VirtualInputManager")
+        pcall(function() AzlLife.Key(vim, true, Enum.KeyCode.G, false, game) end)
+        task.wait(0.04)
+        pcall(function() AzlLife.Key(vim, false, Enum.KeyCode.G, false, game) end)
+    end
+
+    local function afsTrigger(char, hrp, ball, vel, myTeam)
+        if AikuFlowSave.IsActivating then return end
+        AikuFlowSave.IsActivating = true
+        AikuFlowSave.LastTriggerTime = os.clock()
+
+        AzlLife.Spawn(function()
+            local alreadyInBox = afsIsInBox(hrp.Position, myTeam)
+            local distToBall = (hrp.Position - ball.Position).Magnitude
+
+            if AikuFlowSave.TeleportToBox and hrp and hrp.Parent and (not alreadyInBox or distToBall > 35) then
+                local groundY = math.clamp(hrp.Position.Y, 2.5, 5.5)
+                local predPos = ball.Position + vel * (AikuFlowSave.Lookahead * 0.5)
+                local tpPos = afsClampToBox(predPos, myTeam, groundY)
+                local lookPos = Vector3.new(ball.Position.X, groundY, ball.Position.Z)
+                hrp.CFrame = (lookPos - tpPos).Magnitude > 0.2 and CFrame.lookAt(tpPos, lookPos) or CFrame.new(tpPos)
+                pcall(function() hrp.AssemblyLinearVelocity = Vector3.zero end)
+                if AikuFlowSave.TPWait > 0 then
+                    task.wait(AikuFlowSave.TPWait)
+                else
+                    RunService.Heartbeat:Wait()
+                end
+            end
+
+            local cam = Workspace.CurrentCamera
+            local cut = cam and cam.CameraType == Enum.CameraType.Scriptable
+            if AikuFlowSave.Enabled and char and char.Parent and not cut and afsGetFlow(char) >= 99.5 then
+                afsTapG()
+                task.wait(0.12)
+                cam = Workspace.CurrentCamera
+                cut = cam and cam.CameraType == Enum.CameraType.Scriptable
+                if AikuFlowSave.Enabled and char and char.Parent and not cut and afsGetFlow(char) >= 99.5 then
+                    afsTapG()
+                end
+            end
+
+            task.wait(0.4)
+            AikuFlowSave.IsActivating = false
+        end)
+    end
+
+    function AikuFlowSave.Start()
+        AikuFlowSave.Enabled = true
+        if AikuFlowSave.Connection then AikuFlowSave.Connection:Disconnect() end
+        AikuFlowSave.Connection = AzlLife.Connect(RunService.Heartbeat, function()
+            if not AikuFlowSave.Enabled then return end
+            local char = Player.Character
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            if not char or not hrp then return end
+
+            local style = Player:GetAttribute("style")
+            style = style and string.lower(tostring(style)) or ""
+            if style ~= "aiku" and style ~= "aiku2" then return end
+
+            local myTeam = GetTeam(Player.Name)
+            if myTeam ~= "A" and myTeam ~= "B" then return end
+
+            local rsw = ReplicatedStorage:FindFirstChild("workspace")
+            local bh = rsw and rsw:FindFirstChild("ballHolder")
+            local holder = bh and bh.Value or nil
+            if not holder then
+                local chars = Workspace:FindFirstChild("characters")
+                if chars then
+                    for _, c in ipairs(chars:GetChildren()) do
+                        if c:FindFirstChild("Ball") or c:FindFirstChild("AlternateBallRig") then
+                            holder = c
+                            break
+                        end
+                    end
+                end
+            end
+            if holder then
+                local hTeam = GetTeam(holder.Name)
+                if hTeam == "A" or hTeam == "B" then
+                    AikuFlowSave.LastBallOwnerTeam = hTeam
+                end
+                return
+            end
+
+            if afsGetFlow(char) < 100 then return end
+            if AikuFlowSave.IsActivating or (os.clock() - AikuFlowSave.LastTriggerTime) < AikuFlowSave.Cooldown then return end
+            local cam = Workspace.CurrentCamera
+            if cam and cam.CameraType == Enum.CameraType.Scriptable then return end
+            if char:GetAttribute("cantgetball") or char:GetAttribute("InMarble") then return end
+
+            local ball = Workspace.Terrain:FindFirstChild("Ball") or Workspace:FindFirstChild("Ball")
+            if not ball or not ball:IsA("BasePart") then return end
+            local vel = Vector3.zero
+            local cfBall = ReplicatedStorage:FindFirstChild("CFBall")
+            local velObj = cfBall and cfBall:FindFirstChild("velocity")
+            if velObj and typeof(velObj.Value) == "Vector3" and velObj.Value.Magnitude > 0.1 then
+                vel = velObj.Value
+            else
+                vel = ball.AssemblyLinearVelocity
+            end
+
+            if vel.Magnitude < AikuFlowSave.MinBallSpeed then return end
+            if AikuFlowSave.OnlyEnemyShots and AikuFlowSave.LastBallOwnerTeam and AikuFlowSave.LastBallOwnerTeam == myTeam then return end
+            if myTeam == "A" and vel.Z <= 15 then return end
+            if myTeam == "B" and vel.Z >= -15 then return end
+
+            local ballPos = ball.Position
+            local predPos = ballPos + vel * AikuFlowSave.Lookahead
+            local inBoxNow = afsIsInBox(ballPos, myTeam)
+            local inBoxSoon = afsIsInBox(predPos, myTeam)
+            if not (inBoxNow or inBoxSoon) then return end
+
+            local interceptPos = afsClampToBox(inBoxNow and ballPos or predPos, myTeam, hrp.Position.Y)
+            if (hrp.Position - interceptPos).Magnitude > AikuFlowSave.MaxTPDistance then return end
+
+            afsTrigger(char, hrp, ball, vel, myTeam)
+        end)
+        SafeNotify("Aiku Flow Box Save Enabled", 2, "Enable")
+    end
+
+    function AikuFlowSave.Stop()
+        AikuFlowSave.Enabled = false
+        if AikuFlowSave.Connection then
+            AikuFlowSave.Connection:Disconnect()
+            AikuFlowSave.Connection = nil
+        end
+        SafeNotify("Aiku Flow Box Save Disabled", 2, "Disable")
+    end
+
+    Library:CreateToggle(AikuFlowSaveSection, {
+        Name = "Auto Flow Box Save",
+        Default = false,
+        Callback = function(v) if v then AikuFlowSave.Start() else AikuFlowSave.Stop() end end
+    })
+    Library:CreateToggle(AikuFlowSaveSection, {
+        Name = "Teleport To Box",
+        Default = false,
+        Callback = function(v) AikuFlowSave.TeleportToBox = v end
+    })
+    Library:CreateToggle(AikuFlowSaveSection, {
+        Name = "Only Enemy Shots",
+        Default = true,
+        Callback = function(v) AikuFlowSave.OnlyEnemyShots = v end
+    })
+    Library:CreateSlider(AikuFlowSaveSection, {
+        Name = "Max TP Distance",
+        Min = 30,
+        Max = 800,
+        Default = 200,
+        Step = 10,
+        Suffix = " studs",
+        Callback = function(v) AikuFlowSave.MaxTPDistance = v end
+    })
+    Library:CreateSlider(AikuFlowSaveSection, {
+        Name = "Min Ball Speed",
+        Min = 5,
+        Max = 200,
+        Default = 40,
+        Step = 5,
+        Suffix = "",
+        Callback = function(v) AikuFlowSave.MinBallSpeed = v end
+    })
+    Library:CreateSlider(AikuFlowSaveSection, {
+        Name = "Lookahead",
+        Min = 0.04,
+        Max = 0.40,
+        Default = 0.20,
+        Step = 0.02,
+        Suffix = "s",
+        Callback = function(v) AikuFlowSave.Lookahead = v end
+    })
+    Library:CreateSlider(AikuFlowSaveSection, {
+        Name = "TP Wait",
+        Min = 0.00,
+        Max = 0.20,
+        Default = 0.08,
+        Step = 0.01,
+        Suffix = "s",
+        Callback = function(v) AikuFlowSave.TPWait = v end
+    })
+    AzlLife.RegisterStop(function() AikuFlowSave.Stop() end)
+
 end
 
 do
@@ -12306,7 +13139,7 @@ do
         AutoFinalMatchup.IsSpamming = true
         local st = tick()
         while tick() - st < AutoFinalMatchup.SpamDuration and AutoFinalMatchup.Enabled do
-            if AutoFinalMatchup.ByteNetReliable then
+            if startupNetworkVersion == "named" or AutoFinalMatchup.ByteNetReliable then
                 pcall(function() NET:FireServer(buffer.fromstring(buffers["base"]), { { "baseAwaken", false } }) end)
             end
             task.wait(0.1)
@@ -12345,6 +13178,76 @@ do
         Name = "Auto Final Matchup",
         Default = false,
         Callback = function(v) if v then AutoFinalMatchup.Start() else AutoFinalMatchup.Stop() end end
+    })
+    local RinStealSection = Library:CreateSection(RinCat, "Destroyer Auto Steal", "right")
+    Library:CreateToggle(RinStealSection, {
+        Name = "Enable Destroyer Auto Steal",
+        Default = false,
+        Callback = function(v)
+            local avs = _G._EvoAutoVariantSteal
+            if not avs then return end
+            avs.CharacterConfig.RinDestroyer.enabled = v
+            if v and not avs.Enabled then
+                avs.Start()
+            elseif not v and not avs.GeneralEnabled then
+                avs.Stop()
+            end
+        end
+    })
+    Library:CreateToggle(RinStealSection, {
+        Name = "Auto Track Aimbot",
+        Default = false,
+        Callback = function(v)
+            local avs = _G._EvoAutoVariantSteal
+            if avs then avs.CharacterConfig.RinDestroyer.aimbot = v end
+        end
+    })
+    Library:CreateToggle(RinStealSection, {
+        Name = "Fast Approach",
+        Default = false,
+        Callback = function(v)
+            local avs = _G._EvoAutoVariantSteal
+            if avs then
+                avs.CharacterConfig.RinDestroyer.fastApproach = v
+                avs.FastApproach = v
+            end
+        end
+    })
+    Library:CreateSlider(RinStealSection, {
+        Name = "Steal Radius",
+        Min = 15,
+        Max = 120,
+        Default = 55,
+        Step = 1,
+        Suffix = " studs",
+        Callback = function(v)
+            local avs = _G._EvoAutoVariantSteal
+            if avs then avs.CharacterConfig.RinDestroyer.radius = v end
+        end
+    })
+    Library:CreateSlider(RinStealSection, {
+        Name = "Approach Speed",
+        Min = 30,
+        Max = 240,
+        Default = 120,
+        Step = 5,
+        Suffix = "",
+        Callback = function(v)
+            local avs = _G._EvoAutoVariantSteal
+            if avs then avs.ApproachSpeed = v end
+        end
+    })
+    Library:CreateSlider(RinStealSection, {
+        Name = "Track Duration",
+        Min = 0.20,
+        Max = 1.20,
+        Default = 0.45,
+        Step = 0.05,
+        Suffix = "s",
+        Callback = function(v)
+            local avs = _G._EvoAutoVariantSteal
+            if avs then avs.TrackDuration = v end
+        end
     })
 end
 
@@ -12821,6 +13724,203 @@ do
             task.wait(0.25)
         end
     end)
+    local NelIsagiStealSection = Library:CreateSection(NelIsagiCat, "Auto Steal", "right")
+    local NelIsagiAutoSteal = {
+        Enabled = false,
+        Radius = 55,
+        Aimbot = false,
+        FastApproach = false,
+        ApproachSpeed = 120,
+        StopDistance = 3.5,
+        TrackDuration = 0.55,
+        Cooldown = 0.8,
+        Connection = nil,
+        TrackConn = nil,
+        LastTriggerTime = 0,
+    }
+
+    local function nisStopTrack()
+        if NelIsagiAutoSteal.TrackConn then
+            pcall(function() NelIsagiAutoSteal.TrackConn:Disconnect() end)
+            NelIsagiAutoSteal.TrackConn = nil
+        end
+    end
+
+    local function nisStartTrack(targetPart)
+        if not targetPart then return end
+        nisStopTrack()
+        local endTime = os.clock() + NelIsagiAutoSteal.TrackDuration
+        NelIsagiAutoSteal.TrackConn = AzlLife.Connect(RunService.RenderStepped, function(dt)
+            local char = Player.Character
+            if not char or HasBall(Player.Name) or os.clock() > endTime or not targetPart or not targetPart.Parent then
+                nisStopTrack()
+                return
+            end
+            local hrp = char:FindFirstChild("HumanoidRootPart")
+            if not hrp then
+                nisStopTrack()
+                return
+            end
+            local cam = Workspace.CurrentCamera
+            local tPos = targetPart.Position
+            if NelIsagiAutoSteal.Aimbot and cam and cam.CameraType ~= Enum.CameraType.Scriptable and cam.CameraType ~= Enum.CameraType.Fixed then
+                cam.CFrame = CFrame.lookAt(cam.CFrame.Position, tPos)
+            end
+            local flat = Vector3.new(tPos.X, hrp.Position.Y, tPos.Z)
+            local diff = flat - hrp.Position
+            local dist = diff.Magnitude
+            if dist > 0.1 then
+                local dir = diff.Unit
+                local nextPos = hrp.Position
+                if NelIsagiAutoSteal.FastApproach and dist > NelIsagiAutoSteal.StopDistance then
+                    local step = math.min(NelIsagiAutoSteal.ApproachSpeed * dt, dist - NelIsagiAutoSteal.StopDistance)
+                    if step > 0 then
+                        nextPos = hrp.Position + dir * step
+                    end
+                end
+                if NelIsagiAutoSteal.Aimbot then
+                    hrp.CFrame = CFrame.lookAt(nextPos, nextPos + dir)
+                elseif nextPos ~= hrp.Position then
+                    hrp.CFrame = hrp.CFrame + (nextPos - hrp.Position)
+                end
+            end
+        end)
+    end
+
+    local function nisFindTarget(char)
+        if HasBall(Player.Name) then return nil end
+        if char:GetAttribute("cantgetball") or char:GetAttribute("InMarble") then return nil end
+        local myTeam = GetTeam(Player.Name)
+        if myTeam ~= "A" and myTeam ~= "B" then return nil end
+        local root = char:FindFirstChild("HumanoidRootPart")
+        if not root then return nil end
+
+        local rsw = ReplicatedStorage:FindFirstChild("workspace")
+        local serverHolder = rsw and rsw:FindFirstChild("ballHolder") and rsw.ballHolder.Value
+        local bestPart, bestDist = nil, NelIsagiAutoSteal.Radius
+        local checked = {}
+
+        local function consider(c, name)
+            if not c or c.Name == Player.Name or checked[c] then return end
+            checked[c] = true
+            if not (c:FindFirstChild("Ball") or c:FindFirstChild("AlternateBallRig") or c == serverHolder) then return end
+            local ot = GetTeam(name or c.Name)
+            if not ot or ot == "lobby" or ot == myTeam then return end
+            local ohrp = c:FindFirstChild("HumanoidRootPart") or c:FindFirstChild("Ball")
+            local hbId = c:GetAttribute("HitboxId")
+            if hbId then
+                local fx = Workspace:FindFirstChild("Effects")
+                local hv = fx and fx:FindFirstChild("HitboxVisuals")
+                local box = hv and hv:FindFirstChild(hbId)
+                if box and box:IsA("BasePart") then ohrp = box end
+            end
+            if not ohrp then return end
+            local d = (root.Position - ohrp.Position).Magnitude
+            if d <= bestDist then
+                bestDist = d
+                bestPart = ohrp
+            end
+        end
+
+        local chars = Workspace:FindFirstChild("characters")
+        if chars then
+            for _, c in ipairs(chars:GetChildren()) do consider(c, c.Name) end
+        end
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= Player and p.Character then consider(p.Character, p.Name) end
+        end
+        return bestPart
+    end
+
+    function NelIsagiAutoSteal.Start()
+        NelIsagiAutoSteal.Enabled = true
+        if NelIsagiAutoSteal.Connection then NelIsagiAutoSteal.Connection:Disconnect() end
+        NelIsagiAutoSteal.Connection = AzlLife.Connect(RunService.Heartbeat, function()
+            if not NelIsagiAutoSteal.Enabled then return end
+            local char = Player.Character
+            if not char then return end
+            if HasBall(Player.Name) then
+                nisStopTrack()
+                return
+            end
+            local style = Player:GetAttribute("style")
+            if not style or string.lower(tostring(style)) ~= "nelisagi" then return end
+            if IsSkillOnCooldown("skill3") then return end
+            if (os.clock() - NelIsagiAutoSteal.LastTriggerTime) < NelIsagiAutoSteal.Cooldown then return end
+
+            local targetPart = nisFindTarget(char)
+            if not targetPart then return end
+
+            NelIsagiAutoSteal.LastTriggerTime = os.clock()
+            if NelIsagiAutoSteal.Aimbot or NelIsagiAutoSteal.FastApproach then
+                nisStartTrack(targetPart)
+            end
+            pcall(function() NET:FireServer(buffer.fromstring(buffers["base"]), { { "skill3" } }) end)
+            pcall(function()
+                local vim = game:GetService("VirtualInputManager")
+                AzlLife.Key(vim, true, Enum.KeyCode.Three, false, game)
+                AzlLife.Delay(0.03, function()
+                    pcall(function() AzlLife.Key(vim, false, Enum.KeyCode.Three, false, game) end)
+                end)
+            end)
+        end)
+        SafeNotify("NEL Isagi Auto Steal Enabled", 2, "Enable")
+    end
+
+    function NelIsagiAutoSteal.Stop()
+        NelIsagiAutoSteal.Enabled = false
+        if NelIsagiAutoSteal.Connection then
+            NelIsagiAutoSteal.Connection:Disconnect()
+            NelIsagiAutoSteal.Connection = nil
+        end
+        nisStopTrack()
+        SafeNotify("NEL Isagi Auto Steal Disabled", 2, "Disable")
+    end
+
+    Library:CreateToggle(NelIsagiStealSection, {
+        Name = "Auto Steal (Skill 3)",
+        Default = false,
+        Callback = function(v) if v then NelIsagiAutoSteal.Start() else NelIsagiAutoSteal.Stop() end end
+    })
+    Library:CreateToggle(NelIsagiStealSection, {
+        Name = "Auto Track Aimbot",
+        Default = false,
+        Callback = function(v) NelIsagiAutoSteal.Aimbot = v end
+    })
+    Library:CreateToggle(NelIsagiStealSection, {
+        Name = "Fast Approach",
+        Default = false,
+        Callback = function(v) NelIsagiAutoSteal.FastApproach = v end
+    })
+    Library:CreateSlider(NelIsagiStealSection, {
+        Name = "Steal Radius",
+        Min = 15,
+        Max = 120,
+        Default = 55,
+        Step = 1,
+        Suffix = " studs",
+        Callback = function(v) NelIsagiAutoSteal.Radius = v end
+    })
+    Library:CreateSlider(NelIsagiStealSection, {
+        Name = "Approach Speed",
+        Min = 30,
+        Max = 240,
+        Default = 120,
+        Step = 5,
+        Suffix = "",
+        Callback = function(v) NelIsagiAutoSteal.ApproachSpeed = v end
+    })
+    Library:CreateSlider(NelIsagiStealSection, {
+        Name = "Track Duration",
+        Min = 0.20,
+        Max = 1.20,
+        Default = 0.55,
+        Step = 0.05,
+        Suffix = "s",
+        Callback = function(v) NelIsagiAutoSteal.TrackDuration = v end
+    })
+    AzlLife.RegisterStop(function() NelIsagiAutoSteal.Stop() end)
+
 end
 
 do
@@ -12901,7 +14001,7 @@ do
                 end
             end
 
-            local rel = ReplicatedStorage:FindFirstChild("ByteNetReliable") or AutoDefensive.ByteNetReliable
+            local rel = startupNetworkVersion == "legacy" and (ReplicatedStorage:FindFirstChild("ByteNetReliable") or AutoDefensive.ByteNetReliable)
             if rel then
                 pcall(function() NET:FireServer(buffer.fromstring(buffers["base"]), { { skillToUse } }) end)
                 pcall(function() NET:FireServer(buffer.fromstring(buffers["base"]), { { skillToUse, true } }) end)
