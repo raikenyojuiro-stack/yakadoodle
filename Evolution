@@ -16045,3 +16045,5 @@ Library:CreateButton(MiscUISection, {
     end
 })
 AzlLife.Boot = nil
+
+for autolineup, make it detect when you shoot and turn on lineups but only lock the character to the lineup when its about to shoot, use the character reverse thing as a reference for the flick
