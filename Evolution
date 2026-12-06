@@ -7056,6 +7056,16 @@ function AutoLineUps.LateShotStyle(track)
     return style, id
 end
 
+-- Estimate one-way network delay from RTT, once per recognized shot.
+-- Cap the adjustment to avoid excessively early alignment on lag spikes.
+function AutoLineUps.GetLateShotPingLead()
+    local ok, rtt = pcall(function() return Player:GetNetworkPing() end)
+    if not ok or type(rtt) ~= "number" or rtt ~= rtt or rtt < 0 or rtt == math.huge then
+        return 0
+    end
+    return math.min(rtt * 0.5, 0.050)
+end
+
 function AutoLineUps.UpdateLateShot(dt)
     local char = Player.Character
     local hum = char and char:FindFirstChildOfClass("Humanoid")
@@ -7109,6 +7119,7 @@ function AutoLineUps.UpdateLateShot(dt)
                             track = track, style = style, start = start,
                             snapAt = start + duration, deadline = start + windup + 0.12,
                             snapped = false,
+                            pingLead = AutoLineUps.GetLateShotPingLead(),
                         }
                         AutoLineUps.LateShot = shot
                         break
@@ -7128,7 +7139,8 @@ function AutoLineUps.UpdateLateShot(dt)
     end
     -- Standard Sae gets an extra 15 ms over the other styles.
     local extraLead = shot.style == "sae" and 0.035 or 0.020
-    if now < math.max(shot.start, shot.snapAt - extraLead) then return end
+    -- No FPS compensation. Apply the per-shot latency estimate only here.
+    if now < math.max(shot.start, shot.snapAt - extraLead - (shot.pingLead or 0)) then return end
 
     local style = AutoLineUps.LateShotStyle(shot.track) or shot.style
     local pt, cfg = AutoLineUps.GetActivePoint(style)
