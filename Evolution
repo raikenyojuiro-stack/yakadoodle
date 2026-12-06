@@ -233,16 +233,24 @@ local function CreateMobileButton(name, position, onPress, onRelease, mode)
     gui.Name = "MobileButton_" .. name
     gui.ResetOnSpawn = false
     gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.DisplayOrder = 100
     gui.Parent = Player:WaitForChild("PlayerGui")
 
-    local btn = AzlLife.New("Frame")
-    btn.Size = UDim2.new(0, 60, 0, 60)
+    local initSize = _G._EvoMobileActionSize or 64
+    local btn = AzlLife.New("TextButton")
+    btn.Size = UDim2.fromOffset(initSize, initSize)
     btn.Position = position or UDim2.new(0.85, 0, 0.7, 0)
     btn.AnchorPoint = Vector2.new(0.5, 0.5)
     btn.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
-    btn.BackgroundTransparency = 0.3
+    btn.BackgroundTransparency = 0.25
     btn.BorderSizePixel = 0
-    btn.Active = false
+    btn.Active = true
+    btn.AutoButtonColor = false
+    btn.Text = name
+    btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 12
+    btn.TextWrapped = true
     btn.Parent = gui
 
     local corner = AzlLife.New("UICorner")
@@ -255,79 +263,97 @@ local function CreateMobileButton(name, position, onPress, onRelease, mode)
     stroke.Transparency = 0.5
     stroke.Parent = btn
 
-    local label = AzlLife.New("TextLabel")
-    label.Size = UDim2.fromScale(1, 1)
-    label.BackgroundTransparency = 1
-    label.Text = name
-    label.TextColor3 = Color3.fromRGB(255, 255, 255)
-    label.Font = Enum.Font.GothamBold
-    label.TextSize = 12
-    label.TextWrapped = true
-    label.Parent = btn
-
-    local dragStart, startPos, wasDragged, isActive, trackedTouch = nil, nil, false, false, nil
+    local trackedInput = nil
+    local dragStart = nil
+    local startPos = nil
+    local wasDragged = false
+    local isActive = false
+    local conns = {}
+    local pressMode = nil
+    local destroyed = false
 
     local function clampPosition(x, y)
-        local screenSize, btnSize = gui.AbsoluteSize, btn.AbsoluteSize
-        return math.clamp(x, 5, math.max(5, screenSize.X - btnSize.X - 5)),
-            math.clamp(y, 5, math.max(5, screenSize.Y - btnSize.Y - 5))
+        local screenSize = gui.AbsoluteSize
+        local btnSize = btn.AbsoluteSize
+        local halfW = btnSize.X * 0.5
+        local halfH = btnSize.Y * 0.5
+        return math.clamp(x, halfW + 5, math.max(halfW + 5, screenSize.X - halfW - 5)),
+            math.clamp(y, halfH + 5, math.max(halfH + 5, screenSize.Y - halfH - 5))
     end
 
     local function isPlayerMoving()
         local char = Player.Character
         local hum = char and char:FindFirstChildOfClass("Humanoid")
-        return hum and hum.MoveDirection.Magnitude > 0.1
+        return hum ~= nil and hum.MoveDirection.Magnitude > 0.1
     end
 
-    AzlLife.Connect(UserInputService.TouchStarted, function(touch, gp)
-        if gp then return end
-        local pos, btnPos, btnSize = touch.Position, btn.AbsolutePosition, btn.AbsoluteSize
-        if pos.X >= btnPos.X and pos.X <= btnPos.X + btnSize.X and pos.Y >= btnPos.Y and pos.Y <= btnPos.Y + btnSize.Y then
-            trackedTouch, wasDragged, dragStart, startPos = touch, false, Vector2.new(pos.X, pos.Y), btn.Position
-            if mode == "hold" then
-                isActive = true
-                btn.BackgroundColor3 = Color3.fromRGB(40, 120, 40)
-                if onPress then onPress() end
-            end
-        end
-    end)
+    local function resolveMode()
+        if type(mode) == "function" then return mode() end
+        return mode or "tap"
+    end
 
-    AzlLife.Connect(UserInputService.TouchMoved, function(touch)
-        if touch ~= trackedTouch then return end
-        local pos = touch.Position
-        local delta = Vector2.new(pos.X - dragStart.X, pos.Y - dragStart.Y)
-        if delta.Magnitude > 10 and not isPlayerMoving() then
+    table.insert(conns, AzlLife.Connect(btn.InputBegan, function(input)
+        if input.UserInputType ~= Enum.UserInputType.Touch and input.UserInputType ~= Enum.UserInputType.MouseButton1 then
+            return
+        end
+        if destroyed or trackedInput ~= nil then return end
+        trackedInput = input
+        wasDragged = false
+        dragStart = Vector2.new(input.Position.X, input.Position.Y)
+        startPos = Vector2.new(btn.AbsolutePosition.X + btn.AbsoluteSize.X * 0.5, btn.AbsolutePosition.Y + btn.AbsoluteSize.Y * 0.5)
+        pressMode = resolveMode()
+        if pressMode == "hold" then
+            isActive = true
+            btn.BackgroundColor3 = Color3.fromRGB(40, 120, 40)
+            if onPress then AzlLife.Spawn(onPress) end
+        end
+    end))
+
+    table.insert(conns, AzlLife.Connect(UserInputService.InputChanged, function(input)
+        if not trackedInput then return end
+        if input ~= trackedInput and not (trackedInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseMovement) then return end
+        if input.UserInputType ~= Enum.UserInputType.Touch and input.UserInputType ~= Enum.UserInputType.MouseMovement then
+            return
+        end
+        if _G._EvoLockMobileButtons then return end
+        local delta = Vector2.new(input.Position.X - dragStart.X, input.Position.Y - dragStart.Y)
+        if delta.Magnitude > 14 and not isPlayerMoving() then
             wasDragged = true
-            local cx, cy = clampPosition(startPos.X.Offset + delta.X, startPos.Y.Offset + delta.Y)
+            local cx, cy = clampPosition(startPos.X + delta.X, startPos.Y + delta.Y)
             btn.Position = UDim2.fromOffset(cx, cy)
         end
-    end)
+    end))
 
-    AzlLife.Connect(UserInputService.TouchEnded, function(touch)
-        if touch ~= trackedTouch then return end
-        trackedTouch = nil
-        if not wasDragged then
-            if mode == "toggle" then
+    table.insert(conns, AzlLife.Connect(UserInputService.InputEnded, function(input)
+        if input ~= trackedInput then return end
+        trackedInput = nil
+        local m = pressMode or resolveMode()
+        pressMode = nil
+        if m == "hold" then
+            isActive = false
+            btn.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+            if onRelease then AzlLife.Spawn(onRelease) end
+        elseif not wasDragged then
+            if m == "toggle" then
                 isActive = not isActive
                 btn.BackgroundColor3 = isActive and Color3.fromRGB(40, 120, 40) or Color3.fromRGB(20, 20, 20)
                 if isActive then
-                    if onPress then onPress() end
+                    if onPress then AzlLife.Spawn(onPress) end
                 elseif onRelease then
-                    onRelease()
+                    AzlLife.Spawn(onRelease)
                 end
-            elseif mode == "hold" then
-                isActive = false
-                btn.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
-                if onRelease then onRelease() end
-            elseif mode == "tap" then
+            elseif m == "tap" then
                 btn.BackgroundColor3 = Color3.fromRGB(40, 120, 40)
-                if onPress then onPress() end
-                task.wait(0.15)
-                btn.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+                if onPress then AzlLife.Spawn(onPress) end
+                AzlLife.Delay(0.15, function()
+                    if btn and btn.Parent then
+                        btn.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+                    end
+                end)
             end
         end
         wasDragged = false
-    end)
+    end))
 
     local buttonObj = {
         GUI = gui,
@@ -337,9 +363,23 @@ local function CreateMobileButton(name, position, onPress, onRelease, mode)
             isActive = active
             btn.BackgroundColor3 = active and Color3.fromRGB(40, 120, 40) or Color3.fromRGB(20, 20, 20)
         end,
-        Destroy = function() gui:Destroy() end
+        Destroy = function()
+            if destroyed then return end
+            destroyed = true
+            if isActive and onRelease then pcall(onRelease) end
+            isActive = false
+            for _, c in ipairs(conns) do
+                pcall(function() c:Disconnect() end)
+            end
+            conns = {}
+            if gui then gui:Destroy() end
+        end
     }
 
+    _G._EvoMobileActionBtns = _G._EvoMobileActionBtns or {}
+    table.insert(_G._EvoMobileActionBtns, buttonObj)
+
+    AzlLife.RegisterStop(buttonObj.Destroy)
     return buttonObj
 end
 
@@ -3339,19 +3379,20 @@ do
         Forward = 1,
         Power = 29,
         VectorScale = 50,
+        MobileMode = "tap",
     }
 
     local function AD_HasBall()
         local chars = Workspace:FindFirstChild("characters")
         local c = chars and chars:FindFirstChild(Player.Name)
-        return c and c:FindFirstChild("Ball")
+        return c ~= nil and c:FindFirstChild("Ball") ~= nil
     end
 
     function AirDribble.PerformAutoJump()
         if not AirDribble.AutoJumpEnabled then return end
         local char = Player.Character
         if not char then return end
-        local hum = char:FindFirstChild("Humanoid")
+        local hum = char:FindFirstChildOfClass("Humanoid")
         if not hum then return end
         local waitStart = tick()
         while tick() - waitStart < 1 do
@@ -3373,15 +3414,22 @@ do
     end
 
     function AirDribble.PlayAnim()
-        if AirDribble.CurrentTrack then AirDribble.CurrentTrack:Stop() end
+        if AirDribble.CurrentTrack then
+            pcall(function() AirDribble.CurrentTrack:Stop(0) end)
+            AirDribble.CurrentTrack = nil
+        end
         local char = Player.Character
         if not char then return end
-        local hum = char:FindFirstChild("Humanoid")
+        local hum = char:FindFirstChildOfClass("Humanoid")
         if not hum then return end
+        local animator = hum:FindFirstChildOfClass("Animator") or hum
         local anim = AzlLife.New("Animation")
         anim.AnimationId = "rbxassetid://76587445975710"
-        AirDribble.CurrentTrack = AzlLife.LoadAnimation(hum, anim)
-        AirDribble.CurrentTrack:Play()
+        local ok, track = pcall(function() return AzlLife.LoadAnimation(animator, anim) end)
+        anim:Destroy()
+        if not ok or not track then return end
+        AirDribble.CurrentTrack = track
+        track:Play(0)
         AirDribble.IsPlayingAnimation = true
         AirDribble.JumpAfterKick = true
         AzlLife.Delay(AirDribble.AnimationDuration, function()
@@ -3391,7 +3439,7 @@ do
 
     function AirDribble.StopAnim()
         if AirDribble.CurrentTrack then
-            AirDribble.CurrentTrack:Stop()
+            pcall(function() AirDribble.CurrentTrack:Stop(0) end)
             AirDribble.CurrentTrack = nil
         end
         AirDribble.IsPlayingAnimation = false
@@ -3408,6 +3456,7 @@ do
     function AirDribble.ExecuteDribble()
         if not AirDribble.Enabled then return end
         if AirDribble.IsExecuting then return end
+        if AD_IsCutsceneActive() then return end
         if HasMyIFrame() then return end
         local now = tick()
         if now - AirDribble.LastExecution > 1.5 then
@@ -3434,7 +3483,7 @@ do
             task.wait(AirDribble.Delay)
         end
 
-        if not AirDribble.Enabled or not AD_HasBall() then
+        if not AirDribble.Enabled or AD_IsCutsceneActive() or not AD_HasBall() then
             AirDribble.IsExecuting = false
             return
         end
@@ -3447,18 +3496,20 @@ do
         end
 
         local kickVec = AirDribble.GetKickVector(currentHrp)
-        pcall(function()
+        local ok = pcall(function()
             NET:FireServer(buffer.fromstring(buffers["base"]),
                 { { "kick", AirDribble.Power, false, kickVec } })
         end)
-        AirDribble.KickCount = AirDribble.KickCount + 1
-        if AirDribble.AutoJumpEnabled then
-            AzlLife.Spawn(function()
-                if AirDribble.JumpCount == 0 then
-                    task.wait(0.15)
-                end
-                AirDribble.PerformAutoJump()
-            end)
+        if ok then
+            AirDribble.KickCount = AirDribble.KickCount + 1
+            if AirDribble.AutoJumpEnabled then
+                AzlLife.Spawn(function()
+                    if AirDribble.JumpCount == 0 then
+                        task.wait(0.15)
+                    end
+                    AirDribble.PerformAutoJump()
+                end)
+            end
         end
         AirDribble.LastExecution = tick()
         AirDribble.IsExecuting = false
@@ -3475,6 +3526,21 @@ do
         end
     end
 
+    function AirDribble.StartHold()
+        if not AirDribble.Enabled then return end
+        if AirDribble.IsKeyHeld then return end
+        AirDribble.IsKeyHeld = true
+        AirDribble.IsActive = true
+        AzlLife.Spawn(AirDribble.CheckKeyHold)
+    end
+
+    function AirDribble.StopHold()
+        AirDribble.IsKeyHeld = false
+        AirDribble.IsActive = false
+        AirDribble.KickCount = 0
+        AirDribble.JumpCount = 0
+    end
+
     function AirDribble.Start()
         if AirDribble.Connection then AirDribble.Connection:Disconnect() end
         AirDribble.Enabled = true
@@ -3486,7 +3552,7 @@ do
         SafeNotify("Air Dribble Enabled", 2, "Enable")
     end
 
-    AzlLife.RegisterStop(function() if AirDribble.Enabled or AirDribble.enabled then AirDribble.Stop() end end)
+    AzlLife.RegisterStop(function() AirDribble.Stop() end)
     function AirDribble.Stop()
         AirDribble.Enabled = false
         AirDribble.IsActive = false
@@ -3581,9 +3647,27 @@ do
     if IS_MOBILE then
         function AirDribble.SetMobileButton(v)
             if v and not AirDribble.MobileButton then
-                AirDribble.MobileButton = CreateMobileButton("Air Dribble", UDim2.new(0.42, 0, 0.5, 0),
-                    AirDribble.ExecuteDribble, nil, "tap")
+                AirDribble.MobileButton = CreateMobileButton(
+                    "Air Dribble",
+                    UDim2.new(0.42, 0, 0.5, 0),
+                    function()
+                        if AirDribble.MobileMode == "hold" then
+                            AirDribble.StartHold()
+                        else
+                            AirDribble.ExecuteDribble()
+                        end
+                    end,
+                    function()
+                        if AirDribble.MobileMode == "hold" then
+                            AirDribble.StopHold()
+                        end
+                    end,
+                    function()
+                        return AirDribble.MobileMode
+                    end
+                )
             elseif not v and AirDribble.MobileButton then
+                AirDribble.StopHold()
                 AirDribble.MobileButton.Destroy()
                 AirDribble.MobileButton = nil
             end
@@ -3594,10 +3678,19 @@ do
             Default = true,
             Callback = AirDribble.SetMobileButton
         })
+
+        Library:CreateDropdown(AirDribbleSection, {
+            Name = "Mobile Button Mode",
+            Options = { "Tap", "Hold" },
+            Default = "Tap",
+            Callback = function(v)
+                AirDribble.StopHold()
+                AirDribble.MobileMode = (v == "Hold") and "hold" or "tap"
+            end
+        })
         AirDribble.SetMobileButton(true)
     end
 end
-
 local AutoVSSection = Library:CreateSection(MainCat, "Auto Variant Steal", "right")
 
 do
@@ -3953,34 +4046,109 @@ local ShotPredictorSection = Library:CreateSection(MainCat, "Shot Predictor", "l
 do
     local STYLES_CONFIG = {
         ["yukimiya"] = {
+            UseExactPhysics = true,
             Curve = "left",
-            CurvePower = 3.4,
-            CurveTime = 0.30,
-            DefaultShotPower = 120.7125,
-            DefaultSpeed = 1.215,
-            MaxTime = 3.0,
+            V0 = 483.42,
+            Gravity = -323.89,
+            DragK = 1.9253,
+            InitialCurve = 0.2472,
+            CurveAccelAbs = 602.16,
+            CurveTimeSec = 0.6199,
+            SpawnYOffset = -0.32,
+            DefaultShotPower = 130,
+            DefaultSpeed = 1.4,
+            MaxTime = 2.6,
+            TailCut = 0.20,
+            ElevTable = {
+                { -0.850, 0.1539 },
+                { -0.700, 0.1514 },
+                { -0.550, 0.1525 },
+                { -0.450, 0.1534 },
+                { -0.350, 0.1509 },
+                { -0.250, 0.1524 },
+                { -0.200, 0.1523 },
+                { -0.150, 0.1513 },
+                { -0.100, 0.1503 },
+                { -0.050, 0.1513 },
+                { 0.000, 0.1522 },
+                { 0.050, 0.1506 },
+                { 0.100, 0.1523 },
+                { 0.160, 0.1630 },
+                { 0.240, 0.2381 },
+                { 0.340, 0.3284 },
+                { 0.460, 0.4231 },
+                { 0.600, 0.5198 },
+                { 0.760, 0.6136 },
+                { 0.920, 0.6842 },
+            },
+            MinElevationY = 0.1487,
+            MaxElevationY = 0.7031,
+            ElevationPower = 0.7662,
+            MinCamY = 0.1474,
             LineColor = Color3.fromRGB(255, 85, 0),
             SecondaryColor = Color3.fromRGB(255, 170, 0),
             LandingMarkerColor = Color3.fromRGB(255, 70, 70),
         },
+        ["yukimiya_flow"] = {
+            Curve = "wave",
+            WaveInitYaw = -0.1234,
+            WaveAmp = -7.1625,
+            WaveOmega = 8.1831,
+            WavePhase = 1.3928,
+            CurvePower = 0,
+            CurveTime = 0,
+            DefaultShotPower = 131.78,
+            DefaultSpeed = 1.199,
+            MaxTime = 3.2,
+            TailCut = 0.20,
+            MinElevationY = 0.23,
+            MaxElevationY = 0.60,
+            ElevationPower = 0.90,
+            MinCamY = 0.04,
+            LineColor = Color3.fromRGB(255, 140, 0),
+            SecondaryColor = Color3.fromRGB(255, 220, 90),
+            LandingMarkerColor = Color3.fromRGB(255, 180, 40),
+        },
         ["kaiser"] = {
             UseExactPhysics = true,
             Curve = "left",
-            V0 = 533.66,
-            Gravity = -387.60,
-            DragK = 1.5039,
-            InitialCurve = 0.5289,
-            CurveAccelAbs = 520.23,
-            CurveTimeSec = 0.5889,
-            SpawnYOffset = -0.23,
-            DefaultShotPower = 145,
-            DefaultSpeed = 1.5,
+            V0 = 491.93,
+            Gravity = -223.92,
+            DragK = 1.6363,
+            InitialCurve = 0.5226,
+            CurveAccelAbs = 372.5,
+            CurveTimeSec = 0.7008,
+            SpawnYOffset = -0.21,
+            DefaultShotPower = 130,
+            DefaultSpeed = 1.4,
             MaxTime = 2.6,
             TailCut = 0.20,
-            MinElevationY = 0.1474,
-            MaxElevationY = 0.8085,
-            ElevationPower = 0.7820,
-            MinCamY = 0.1215,
+            ElevTable = {
+                { -0.850, 0.1202 },
+                { -0.700, 0.1170 },
+                { -0.550, 0.1122 },
+                { -0.450, 0.1094 },
+                { -0.350, 0.1074 },
+                { -0.250, 0.1045 },
+                { -0.200, 0.1052 },
+                { -0.150, 0.1028 },
+                { -0.100, 0.1027 },
+                { -0.050, 0.1027 },
+                { 0.000, 0.1016 },
+                { 0.050, 0.1008 },
+                { 0.100, 0.1016 },
+                { 0.160, 0.1581 },
+                { 0.240, 0.2356 },
+                { 0.340, 0.3226 },
+                { 0.460, 0.4197 },
+                { 0.600, 0.5171 },
+                { 0.760, 0.6080 },
+                { 0.920, 0.6820 },
+            },
+            MinElevationY = 0.1069,
+            MaxElevationY = 0.6936,
+            ElevationPower = 0.5531,
+            MinCamY = 0.2178,
             LineColor = Color3.fromRGB(0, 140, 255),
             SecondaryColor = Color3.fromRGB(79, 126, 255),
             LandingMarkerColor = Color3.fromRGB(0, 200, 255),
@@ -3988,189 +4156,439 @@ do
         ["masterykaiser"] = {
             UseExactPhysics = true,
             Curve = "left",
-            V0 = 533.66,
-            Gravity = -387.60,
-            DragK = 1.5039,
-            InitialCurve = 0.5289,
-            CurveAccelAbs = 520.23,
-            CurveTimeSec = 0.5889,
-            SpawnYOffset = -0.23,
-            DefaultShotPower = 145,
-            DefaultSpeed = 1.5,
+            V0 = 491.93,
+            Gravity = -223.92,
+            DragK = 1.6363,
+            InitialCurve = 0.5226,
+            CurveAccelAbs = 372.5,
+            CurveTimeSec = 0.7008,
+            SpawnYOffset = -0.21,
+            DefaultShotPower = 130,
+            DefaultSpeed = 1.4,
             MaxTime = 2.6,
             TailCut = 0.20,
-            MinElevationY = 0.1474,
-            MaxElevationY = 0.8085,
-            ElevationPower = 0.7820,
-            MinCamY = 0.1215,
+            ElevTable = {
+                { -0.850, 0.1202 },
+                { -0.700, 0.1170 },
+                { -0.550, 0.1122 },
+                { -0.450, 0.1094 },
+                { -0.350, 0.1074 },
+                { -0.250, 0.1045 },
+                { -0.200, 0.1052 },
+                { -0.150, 0.1028 },
+                { -0.100, 0.1027 },
+                { -0.050, 0.1027 },
+                { 0.000, 0.1016 },
+                { 0.050, 0.1008 },
+                { 0.100, 0.1016 },
+                { 0.160, 0.1581 },
+                { 0.240, 0.2356 },
+                { 0.340, 0.3226 },
+                { 0.460, 0.4197 },
+                { 0.600, 0.5171 },
+                { 0.760, 0.6080 },
+                { 0.920, 0.6820 },
+            },
+            MinElevationY = 0.1069,
+            MaxElevationY = 0.6936,
+            ElevationPower = 0.5531,
+            MinCamY = 0.2178,
             LineColor = Color3.fromRGB(0, 150, 255),
             SecondaryColor = Color3.fromRGB(90, 140, 255),
             LandingMarkerColor = Color3.fromRGB(0, 220, 255),
         },
         ["sae"] = {
+            UseExactPhysics = true,
             Curve = "right",
-            CurvePower = 1.05,
-            CurveTime = 0.50,
-            DefaultShotPower = 132.5,
-            DefaultSpeed = 1.44,
-            MaxTime = 3.5,
-            MinElevationY = 0.0734,
-            MaxElevationY = 0.587,
-            ElevationPower = 0.76,
+            V0 = 437.31,
+            Gravity = -235.31,
+            DragK = 1.6541,
+            InitialCurve = 0.5443,
+            CurveAccelAbs = 380.19,
+            CurveTimeSec = 0.6308,
+            SpawnYOffset = -0.74,
+            DefaultShotPower = 130,
+            DefaultSpeed = 1.4,
+            MaxTime = 2.6,
+            TailCut = 0.20,
+            ElevTable = {
+                { -0.850, 0.1273 },
+                { -0.700, 0.1193 },
+                { -0.550, 0.1170 },
+                { -0.450, 0.1138 },
+                { -0.350, 0.1145 },
+                { -0.250, 0.1102 },
+                { -0.200, 0.1080 },
+                { -0.150, 0.1091 },
+                { -0.100, 0.1100 },
+                { -0.050, 0.1080 },
+                { 0.000, 0.1072 },
+                { 0.050, 0.1073 },
+                { 0.100, 0.1087 },
+                { 0.160, 0.1653 },
+                { 0.240, 0.2404 },
+                { 0.340, 0.3296 },
+                { 0.460, 0.4263 },
+                { 0.600, 0.5261 },
+                { 0.760, 0.6161 },
+                { 0.920, 0.6890 },
+            },
+            MinElevationY = 0.1411,
+            MaxElevationY = 0.7166,
+            ElevationPower = 0.6876,
+            MinCamY = 0.1679,
             LineColor = Color3.fromRGB(225, 40, 110),
             SecondaryColor = Color3.fromRGB(255, 120, 180),
             LandingMarkerColor = Color3.fromRGB(255, 50, 130),
         },
+        ["sae_reflex"] = {
+            UseExactPhysics = true,
+            AlwaysShow = true,
+            Curve = nil,
+            V0 = 432.21,
+            Gravity = -430.89,
+            DragK = 1.6196,
+            InitialCurve = 0.0,
+            CurveAccelAbs = 0.0,
+            CurveTimeSec = 0.0,
+            SpawnYOffset = -0.12,
+            DefaultShotPower = 130,
+            DefaultSpeed = 1.4,
+            MaxTime = 2.6,
+            TailCut = 0.20,
+            MinElevationY = 0.4571,
+            MaxElevationY = 0.4571,
+            ElevationPower = 1.0,
+            MinCamY = 0.04,
+            LineColor = Color3.fromRGB(0, 210, 255),
+            SecondaryColor = Color3.fromRGB(120, 240, 255),
+            LandingMarkerColor = Color3.fromRGB(0, 230, 255),
+        },
         ["rin"] = {
             UseExactPhysics = true,
             Curve = "right",
-            V0 = 546.45,
-            Gravity = -334.18,
-            DragK = 1.7667,
-            InitialCurve = 0.4879,
-            CurveAccelAbs = 598.57,
-            CurveTimeSec = 0.6534,
-            SpawnYOffset = -0.39,
-            DefaultShotPower = 137.39,
-            DefaultSpeed = 1.2477,
+            V0 = 564.59,
+            Gravity = -330.36,
+            DragK = 1.9102,
+            InitialCurve = 0.5177,
+            CurveAccelAbs = 699.01,
+            CurveTimeSec = 0.5920,
+            SpawnYOffset = -0.72,
+            DefaultShotPower = 130,
+            DefaultSpeed = 1.4,
             MaxTime = 2.6,
             TailCut = 0.20,
-            MinElevationY = 0.2488,
-            MaxElevationY = 0.7439,
-            ElevationPower = 0.8097,
-            MinCamY = 0.2409,
+            ElevTable = {
+                { -0.850, 0.2378 },
+                { -0.700, 0.2373 },
+                { -0.550, 0.2373 },
+                { -0.450, 0.2399 },
+                { -0.350, 0.2386 },
+                { -0.250, 0.2372 },
+                { -0.200, 0.2380 },
+                { -0.150, 0.2392 },
+                { -0.100, 0.2379 },
+                { -0.050, 0.2380 },
+                { 0.000, 0.2380 },
+                { 0.050, 0.2379 },
+                { 0.100, 0.2370 },
+                { 0.160, 0.2376 },
+                { 0.240, 0.2457 },
+                { 0.340, 0.3326 },
+                { 0.460, 0.4323 },
+                { 0.600, 0.5292 },
+                { 0.760, 0.6215 },
+                { 0.920, 0.6966 },
+            },
+            MinElevationY = 0.2358,
+            MaxElevationY = 0.7084,
+            ElevationPower = 0.6775,
+            MinCamY = 0.2686,
             LineColor = Color3.fromRGB(0, 220, 160),
             SecondaryColor = Color3.fromRGB(0, 255, 200),
             LandingMarkerColor = Color3.fromRGB(0, 240, 180),
         },
-        ["karasu"] = {
-            Curve = "right",
-            CurvePower = 1.05,
-            CurveTime = 0.50,
-            DefaultShotPower = 112,
-            DefaultSpeed = 1.42,
+        ["rin_trivela"] = {
+            Curve = "left",
+            InitialCurve = 0.50,
+            CurveAccel = 0.90,
+            CurvePower = 1.0,
+            CurveTime = 0.5304,
+            DefaultShotPower = 168.77,
+            DefaultSpeed = 1.3995,
             MaxTime = 3.5,
+            TailCut = 0.15,
+            MinElevationY = 0.1318,
+            MaxElevationY = 0.1318,
+            ElevationPower = 1.0,
+            MinCamY = 0.04,
+            LineColor = Color3.fromRGB(0, 195, 255),
+            SecondaryColor = Color3.fromRGB(130, 235, 255),
+            LandingMarkerColor = Color3.fromRGB(40, 210, 255),
+        },
+        ["karasu"] = {
+            UseExactPhysics = true,
+            Curve = "right",
+            V0 = 410.2,
+            Gravity = -226.36,
+            DragK = 1.6756,
+            InitialCurve = 0.5629,
+            CurveAccelAbs = 360.68,
+            CurveTimeSec = 0.646,
+            SpawnYOffset = -1.34,
+            DefaultShotPower = 130,
+            DefaultSpeed = 1.4,
+            MaxTime = 2.6,
+            TailCut = 0.20,
+            MinElevationY = 0.2298,
+            MaxElevationY = 0.7011,
+            ElevationPower = 0.6619,
+            MinCamY = 0.2667,
             LineColor = Color3.fromRGB(83, 76, 144),
-            SecondaryColor = Color3.fromRGB(83, 76, 144),
-            LandingMarkerColor = Color3.fromRGB(83, 76, 144),
+            SecondaryColor = Color3.fromRGB(125, 115, 200),
+            LandingMarkerColor = Color3.fromRGB(110, 100, 185),
         },
         ["barou"] = {
             UseExactPhysics = true,
             Curve = "right",
-            V0 = 468.42,
-            Gravity = -268.27,
-            DragK = 1.7031,
-            InitialCurve = 0.1406,
-            CurveAccelAbs = 221.06,
-            CurveTimeSec = 0.7228,
-            SpawnYOffset = -0.27,
-            DefaultShotPower = 126.02,
-            DefaultSpeed = 1.406,
+            V0 = 452.04,
+            Gravity = -241.09,
+            DragK = 1.6727,
+            InitialCurve = 0.154,
+            CurveAccelAbs = 224.49,
+            CurveTimeSec = 0.7042,
+            SpawnYOffset = 0.07,
+            DefaultShotPower = 130,
+            DefaultSpeed = 1.4,
             MaxTime = 2.6,
             TailCut = 0.20,
-            MinElevationY = 0.1052,
-            MaxElevationY = 0.7307,
-            ElevationPower = 0.7534,
-            MinCamY = 0.1176,
+            ElevTable = {
+                { -0.850, 0.1240 },
+                { -0.700, 0.1199 },
+                { -0.550, 0.1187 },
+                { -0.450, 0.1141 },
+                { -0.350, 0.1091 },
+                { -0.250, 0.1077 },
+                { -0.200, 0.1072 },
+                { -0.150, 0.1093 },
+                { -0.100, 0.1052 },
+                { -0.050, 0.1052 },
+                { 0.000, 0.1052 },
+                { 0.050, 0.1068 },
+                { 0.100, 0.1052 },
+                { 0.160, 0.1646 },
+                { 0.240, 0.2401 },
+                { 0.340, 0.3307 },
+                { 0.460, 0.4274 },
+                { 0.600, 0.5248 },
+                { 0.760, 0.6187 },
+                { 0.920, 0.6884 },
+            },
+            MinElevationY = 0.1206,
+            MaxElevationY = 0.6963,
+            ElevationPower = 0.6562,
+            MinCamY = 0.1749,
             LineColor = Color3.fromRGB(200, 30, 30),
             SecondaryColor = Color3.fromRGB(255, 95, 95),
             LandingMarkerColor = Color3.fromRGB(255, 50, 50),
         },
         ["shidou"] = {
+            UseExactPhysics = true,
             Curve = "right",
-            InitialCurve = 0.4473,
-            CurveAccel = 0.7963,
-            CurvePower = 1.0,
-            CurveTime = 0.5700,
-            DefaultShotPower = 113.76,
-            DefaultSpeed = 1.4314,
-            MaxTime = 3.2,
+            V0 = 396.92,
+            Gravity = -231.03,
+            DragK = 1.6644,
+            InitialCurve = 0.5276,
+            CurveAccelAbs = 307.71,
+            CurveTimeSec = 0.6913,
+            SpawnYOffset = 0.36,
+            DefaultShotPower = 130,
+            DefaultSpeed = 1.4,
+            MaxTime = 2.6,
             TailCut = 0.20,
-            MinElevationY = 0.2916,
-            MaxElevationY = 0.7400,
-            ElevationPower = 0.90,
-            MinCamY = 0.04,
+            MinElevationY = 0.2534,
+            MaxElevationY = 0.3773,
+            ElevationPower = 1.1629,
+            MinCamY = -0.1874,
             LineColor = Color3.fromRGB(242, 85, 139),
             SecondaryColor = Color3.fromRGB(255, 140, 185),
             LandingMarkerColor = Color3.fromRGB(255, 70, 140),
         },
-        ["nagi"] = {
-            Curve = nil,
-            CurvePower = 0,
-            CurveTime = 0,
-            DefaultShotPower = 123.46,
-            DefaultSpeed = 1.4423,
-            MaxTime = 3.2,
+        ["kiyora"] = {
+            UseExactPhysics = true,
+            FirstBounceRestitution = 0.4643,
+            Curve = "up",
+            V0 = 465.64,
+            Gravity = -177.83,
+            DragK = 1.8320,
+            InitialCurve = 0,
+            CurveAccelAbs = 278.10,
+            CurveTimeSec = 0.5746,
+            SpawnYOffset = 0.83,
+            DefaultShotPower = 130,
+            DefaultSpeed = 1.4,
+            MaxTime = 2.6,
             TailCut = 0.20,
-            MinElevationY = 0.1200,
-            MaxElevationY = 0.7676,
-            ElevationPower = 0.90,
+            ElevTable = {
+                { -0.850, -0.3199 },
+                { -0.700, -0.2893 },
+                { -0.550, -0.2137 },
+                { -0.450, -0.1842 },
+                { -0.350, -0.1204 },
+                { -0.250, -0.0797 },
+                { -0.200, -0.0604 },
+                { -0.150, -0.0453 },
+                { -0.100, -0.0282 },
+                { -0.050, -0.0126 },
+                { 0.000, 0.0034 },
+                { 0.050, 0.0540 },
+                { 0.100, 0.1031 },
+                { 0.160, 0.1627 },
+                { 0.240, 0.2365 },
+                { 0.340, 0.3299 },
+                { 0.460, 0.4286 },
+                { 0.600, 0.5284 },
+                { 0.760, 0.6219 },
+                { 0.920, 0.6966 },
+            },
+            MinElevationY = -0.35,
+            MaxElevationY = 0.72,
+            ElevationPower = 1.0,
+            MinCamY = -0.95,
+            LineColor = Color3.fromRGB(0, 140, 210),
+            SecondaryColor = Color3.fromRGB(100, 210, 255),
+            LandingMarkerColor = Color3.fromRGB(40, 185, 255),
+        },
+        ["bachira"] = {
+            UseExactPhysics = true,
+            Curve = nil,
+            V0 = 412.55,
+            Gravity = -220.86,
+            DragK = 1.5823,
+            InitialCurve = 0.0,
+            CurveAccelAbs = 0.0,
+            CurveTimeSec = 0.0,
+            SpawnYOffset = -0.25,
+            DefaultShotPower = 130,
+            DefaultSpeed = 1.4,
+            MaxTime = 2.6,
+            TailCut = 0.20,
+            MinElevationY = 0.3102,
+            MaxElevationY = 0.3102,
+            ElevationPower = 1.0,
             MinCamY = 0.04,
+            LineColor = Color3.fromRGB(232, 220, 116),
+            SecondaryColor = Color3.fromRGB(255, 240, 150),
+            LandingMarkerColor = Color3.fromRGB(245, 225, 90),
+        },
+        ["nagi"] = {
+            UseExactPhysics = true,
+            Curve = nil,
+            V0 = 430.23,
+            Gravity = -233.66,
+            DragK = 1.6603,
+            InitialCurve = 0.0,
+            CurveAccelAbs = 0.0,
+            CurveTimeSec = 0.0,
+            SpawnYOffset = 0.99,
+            DefaultShotPower = 130,
+            DefaultSpeed = 1.4,
+            MaxTime = 2.6,
+            TailCut = 0.20,
+            MinElevationY = 0.1062,
+            MaxElevationY = 0.6966,
+            ElevationPower = 0.7503,
+            MinCamY = 0.1182,
             LineColor = Color3.fromRGB(230, 235, 250),
             SecondaryColor = Color3.fromRGB(160, 185, 255),
             LandingMarkerColor = Color3.fromRGB(180, 200, 255),
         },
         ["otoya"] = {
-            Curve = nil,
-            CurvePower = 0,
-            CurveTime = 0,
-            DefaultShotPower = 110.0,
+            UseExactPhysics = true,
+            CritV0 = 459.59,
             CritShotPower = 134.04,
-            DefaultSpeed = 1.4668,
-            MaxTime = 3.2,
+            Curve = nil,
+            V0 = 377.16,
+            Gravity = -224.29,
+            DragK = 1.6485,
+            InitialCurve = 0.0,
+            CurveAccelAbs = 0.0,
+            CurveTimeSec = 0.0,
+            SpawnYOffset = -0.81,
+            DefaultShotPower = 130,
+            DefaultSpeed = 1.4,
+            MaxTime = 2.6,
             TailCut = 0.20,
-            MinElevationY = 0.1200,
-            MaxElevationY = 0.7800,
-            ElevationPower = 0.90,
-            MinCamY = 0.04,
+            MinElevationY = 0.1122,
+            MaxElevationY = 0.7118,
+            ElevationPower = 0.757,
+            MinCamY = 0.1139,
             LineColor = Color3.fromRGB(135, 195, 124),
             SecondaryColor = Color3.fromRGB(185, 240, 170),
             LandingMarkerColor = Color3.fromRGB(120, 235, 130),
         },
         ["isagi"] = {
+            UseExactPhysics = true,
             Curve = nil,
-            CurvePower = 0,
-            CurveTime = 0,
-            DefaultShotPower = 135.16,
-            DefaultSpeed = 1.4696,
-            MaxTime = 3.2,
+            V0 = 462.23,
+            Gravity = -220.21,
+            DragK = 1.5924,
+            InitialCurve = 0.0,
+            CurveAccelAbs = 0.0,
+            CurveTimeSec = 0.0,
+            SpawnYOffset = 0.41,
+            DefaultShotPower = 130,
+            DefaultSpeed = 1.4,
+            MaxTime = 2.6,
             TailCut = 0.20,
-            MinElevationY = 0.1200,
-            MaxElevationY = 0.8561,
-            ElevationPower = 0.90,
-            MinCamY = 0.04,
+            MinElevationY = 0.1093,
+            MaxElevationY = 0.5276,
+            ElevationPower = 0.2,
+            MinCamY = 0.2896,
             LineColor = Color3.fromRGB(60, 130, 255),
             SecondaryColor = Color3.fromRGB(130, 185, 255),
             LandingMarkerColor = Color3.fromRGB(80, 160, 255),
         },
         ["nelisagi"] = {
+            UseExactPhysics = true,
             Curve = nil,
-            CurvePower = 0,
-            CurveTime = 0,
-            DefaultShotPower = 141.61,
-            DefaultSpeed = 1.4584,
-            MaxTime = 3.2,
+            V0 = 486.41,
+            Gravity = -221.22,
+            DragK = 1.6194,
+            InitialCurve = 0.0,
+            CurveAccelAbs = 0.0,
+            CurveTimeSec = 0.0,
+            SpawnYOffset = 0.66,
+            DefaultShotPower = 130,
+            DefaultSpeed = 1.4,
+            MaxTime = 2.6,
             TailCut = 0.20,
-            MinElevationY = 0.1200,
-            MaxElevationY = 0.7900,
-            ElevationPower = 0.90,
-            MinCamY = 0.04,
+            MinElevationY = 0.1004,
+            MaxElevationY = 0.6875,
+            ElevationPower = 0.5511,
+            MinCamY = 0.2147,
             LineColor = Color3.fromRGB(0, 180, 255),
             SecondaryColor = Color3.fromRGB(110, 220, 255),
             LandingMarkerColor = Color3.fromRGB(40, 200, 255),
         },
         ["kunigami"] = {
+            UseExactPhysics = true,
             Curve = nil,
-            CurvePower = 0,
-            CurveTime = 0,
-            DefaultShotPower = 128.07,
-            DefaultSpeed = 1.4599,
-            MaxTime = 3.2,
+            V0 = 426.39,
+            Gravity = -217.0,
+            DragK = 1.5761,
+            InitialCurve = 0.0,
+            CurveAccelAbs = 0.0,
+            CurveTimeSec = 0.0,
+            SpawnYOffset = 0.98,
+            DefaultShotPower = 130,
+            DefaultSpeed = 1.4,
+            MaxTime = 2.6,
             TailCut = 0.20,
-            MinElevationY = 0.1200,
-            MaxElevationY = 0.8059,
-            ElevationPower = 0.90,
-            MinCamY = 0.04,
+            MinElevationY = 0.1022,
+            MaxElevationY = 0.6918,
+            ElevationPower = 0.6103,
+            MinCamY = 0.182,
             LineColor = Color3.fromRGB(255, 125, 40),
             SecondaryColor = Color3.fromRGB(255, 180, 100),
             LandingMarkerColor = Color3.fromRGB(255, 110, 30),
@@ -4192,21 +4610,27 @@ do
             LandingMarkerColor = Color3.fromRGB(255, 60, 120),
         },
         ["reo"] = {
+            UseExactPhysics = true,
             Curve = nil,
-            CurvePower = 0,
-            CurveTime = 0,
-            DefaultShotPower = 131.37,
-            DefaultSpeed = 1.4723,
-            MaxTime = 3.2,
+            V0 = 456.3,
+            Gravity = -223.07,
+            DragK = 1.6303,
+            InitialCurve = 0.0,
+            CurveAccelAbs = 0.0,
+            CurveTimeSec = 0.0,
+            SpawnYOffset = -0.09,
+            DefaultShotPower = 130,
+            DefaultSpeed = 1.4,
+            MaxTime = 2.6,
             TailCut = 0.20,
-            MinElevationY = 0.1200,
-            MaxElevationY = 0.7776,
-            ElevationPower = 0.90,
-            MinCamY = 0.04,
+            MinElevationY = 0.0211,
+            MaxElevationY = 0.705,
+            ElevationPower = 0.6525,
+            MinCamY = 0.0822,
             LineColor = Color3.fromRGB(165, 85, 255),
             SecondaryColor = Color3.fromRGB(205, 150, 255),
             LandingMarkerColor = Color3.fromRGB(180, 100, 255),
-        }
+        },
     }
 
     local ShotPredictor = {
@@ -4214,7 +4638,7 @@ do
         Connection = nil,
         ShowForEnemies = false,
         ShowCurveShots = true,
-        ShowNoCurveStyles = false,
+        ShowNoCurveStyles = true,
         GoalColorHighlight = true,
         FlowPredictor = false,
         BlockedWarning = false,
@@ -4224,7 +4648,9 @@ do
         UseCustomBrickColor = false,
         BrickColor = Color3.fromRGB(18, 18, 22),
         StraightLineTransparency = 0.15,
-        LastUpdate = 0,
+        LastUpdate = -math.huge,
+        UpdateInterval = 1 / 20,
+        ExactPhysics = true,
         ShowStraightShots = true,
         StraightShotPower = 110,
         OnlyNearEnemyGoalBox = false,
@@ -4242,71 +4668,6 @@ do
         }
     }
 
-    STYLES_CONFIG.sae_reflex = {
-            UseExactPhysics = true,
-            AlwaysShow = true,
-            Curve = nil,
-            V0 = 432.86,
-            Gravity = -350.15,
-            DragK = 1.9049,
-            InitialCurve = 0,
-            CurveAccelAbs = 0,
-            CurveTimeSec = 0,
-            SpawnYOffset = -0.11,
-            DefaultShotPower = 132.5,
-            DefaultSpeed = 1.44,
-            MaxTime = 2.6,
-            TailCut = 0.20,
-            MinElevationY = 0.4302,
-            MaxElevationY = 0.85,
-            ElevationPower = 0.90,
-            MinCamY = 0.30,
-            LineColor = Color3.fromRGB(0, 210, 255),
-            SecondaryColor = Color3.fromRGB(120, 240, 255),
-            LandingMarkerColor = Color3.fromRGB(0, 230, 255),
-        }
-
-    -- Independent Kill Shot path: approximate shape from overhead and side clips.
-    -- Absolute distances/heights remain estimates, not measured world coordinates.
-    STYLES_CONFIG.yukimiya_flow = {
-            Curve = "wave",
-            WaveInitYaw = -0.1234,
-            WaveAmp = -7.1625,
-            WaveOmega = 8.1831,
-            WavePhase = 1.3928,
-            CurvePower = 0,
-            CurveTime = 0,
-            DefaultShotPower = 131.78,
-            DefaultSpeed = 1.199,
-            MaxTime = 3.2,
-            TailCut = 0.20,
-            MinElevationY = 0.23,
-            MaxElevationY = 0.60,
-            ElevationPower = 0.90,
-            MinCamY = 0.04,
-            LineColor = Color3.fromRGB(255, 140, 0),
-            SecondaryColor = Color3.fromRGB(255, 220, 90),
-            LandingMarkerColor = Color3.fromRGB(255, 180, 40),
-        }
-
-    STYLES_CONFIG.rin_trivela = {
-            Curve = "left",
-            InitialCurve = 0.50,
-            CurveAccel = 0.90,
-            CurvePower = 1.0,
-            CurveTime = 0.5304,
-            DefaultShotPower = 168.77,
-            DefaultSpeed = 1.3995,
-            MaxTime = 3.5,
-            TailCut = 0.15,
-            MinElevationY = 0.1318,
-            MaxElevationY = 0.65,
-            ElevationPower = 0.90,
-            MinCamY = 0.04,
-            LineColor = Color3.fromRGB(0, 195, 255),
-            SecondaryColor = Color3.fromRGB(130, 235, 255),
-            LandingMarkerColor = Color3.fromRGB(40, 210, 255),
-        }
 
     local spRinKillConfig = {
         DefaultShotPower = 160,
@@ -4367,10 +4728,10 @@ do
 
     local spPointsBuffer = table.create(ShotPredictor.MaxPoints)
 
-    local spEffectsFolder = Workspace:FindFirstChild("Effects") or Workspace
+    -- Own the visual model directly; transient Effects cleanup must not remove it.
     local spLineModel = AzlLife.New("Model")
     spLineModel.Name = "AzureLockShotPrediction"
-    spLineModel.Parent = spEffectsFolder
+    spLineModel.Parent = Workspace
 
     local spPartPool = table.create(ShotPredictor.MaxPoints)
     for i = 1, ShotPredictor.MaxPoints do
@@ -4423,29 +4784,23 @@ do
 
     local function spGetCharacterStyle(character)
         if not character then return nil end
+        local function normalize(value)
+            if type(value) ~= "string" or value == "" then return nil end
+            local raw = value:lower()
+            if STYLES_CONFIG[raw] then return raw end
+            return (raw:gsub("[%s_%-]", ""))
+        end
         local state = character:FindFirstChild("state")
         local styleVal = state and state:FindFirstChild("style")
-        if styleVal and styleVal.Value and styleVal.Value ~= "" then
-            return string.lower(styleVal.Value)
-        end
-        local attrStyle = character:GetAttribute("Style") or character:GetAttribute("style")
-        if attrStyle and attrStyle ~= "" then
-            return string.lower(attrStyle)
-        end
+        local a = normalize(styleVal and styleVal.Value)
+        local b = normalize(character:GetAttribute("style") or character:GetAttribute("Style"))
         local plr = Players:GetPlayerFromCharacter(character) or Players:FindFirstChild(character.Name)
-        if plr then
-            local playerAttr = plr:GetAttribute("style") or plr:GetAttribute("Style")
-            if playerAttr and playerAttr ~= "" then
-                return string.lower(playerAttr)
-            end
+        if character == Player.Character then plr = Player end
+        local c = plr and normalize(plr:GetAttribute("style") or plr:GetAttribute("Style"))
+        for _, key in ipairs({a or false, b or false, c or false}) do
+            if key and STYLES_CONFIG[key] then return key end
         end
-        if character == Player.Character then
-            local playerAttr = Player:GetAttribute("style") or Player:GetAttribute("Style")
-            if playerAttr and playerAttr ~= "" then
-                return string.lower(playerAttr)
-            end
-        end
-        return nil
+        return a or b or c
     end
 
     -- Straight predictions are for the supported Flow shots only.
@@ -4465,11 +4820,9 @@ do
             local localStyle = spGetCharacterStyle(replicated) or style
             if not spStraightFlowStyles[localStyle] then return false end
             local value = GetFlow()
-            if value <= 0 or value >= 100 then return false end
-            -- A false/stale FlowActive attribute must not veto meter draining.
-            return IsInFlow() == true
-                or character:GetAttribute("FlowActive") == true
-                or (replicated ~= nil and replicated:GetAttribute("FlowActive") == true)
+            if value <= 0 then return false end
+            if character:GetAttribute("FlowActive") == true or (replicated and replicated:GetAttribute("FlowActive") == true) then return true end
+            return value < 100 and IsInFlow() == true
         end
         if not spStraightFlowStyles[style] then return false end
         local state = character:FindFirstChild("state")
@@ -4534,10 +4887,10 @@ do
         local startPos = startCF.Position
         local noY = params.NoY == true
         local gravityY = noY and 0 or (-196.2 * (params.GravityMult or 2.5))
-        local speed = params.Speed
-        local maxTime = params.maxTime
-        local curveTime = params.curveTime
-        local curvePower = params.curvePower
+        local speed = params.Speed or 1.4
+        local maxTime = params.maxTime or 3.2
+        local curveTime = params.curveTime or 0
+        local curvePower = params.curvePower or 0
         local isCurve = params.IsCurve
         local isLeft = (isCurve == "left")
         local isUp = not noY and (isCurve == "up")
@@ -4714,7 +5067,7 @@ do
         local startCF = params.CFrame
         local startPos = startCF.Position
         local noY = params.NoY == true
-        local isExact = (not noY) and (params.UseExactPhysics == true)
+        local isExact = (not noY) and params.UseExactPhysics == true
         local gravityY = noY and 0 or (isExact and (params.Gravity or -300) or (-196.2 * (params.GravityMult or 2.5)))
         local speed = params.Speed or 1.4
         local maxTime = params.maxTime or 3.2
@@ -4747,7 +5100,11 @@ do
             end
         elseif isCurve then
             if isUp then
-                curveVelMag = curveVelMag * 0.5
+                if isExact then
+                    vel = sp_v3_new(vel.X, vel.Y + curveVelMag, vel.Z)
+                else
+                    curveVelMag = curveVelMag * 0.5
+                end
             else
                 if isLeft then
                     vel = vel + (rightVec * curveVelMag)
@@ -4769,10 +5126,13 @@ do
         local currentVelZ = vel.Z
 
         local curTime = 0
-        local stepDt = isExact and (1 / 240) or (1 / 60)
+        -- Halve the exact solver raycast workload without changing fitted constants.
+        local stepDt = isExact and (1 / 120) or (1 / 60)
         local exactDecay = isExact and sp_m_exp(-exactDragK * stepDt) or 1
         local curveElapsed = 0
         local bounceLimit = 5
+        local firstBounce = true
+        local firstBounceRest = params.FirstBounceRestitution or 0.7
         local groundLevel = 0.85
         local hasBarrier = spBarrier ~= nil
         local maxPoints = ShotPredictor.MaxPoints
@@ -4794,7 +5154,9 @@ do
             if isExact then
                 local dec = (dt == stepDt) and exactDecay or sp_m_exp(-exactDragK * dt)
                 currentVelX = currentVelX * dec
-                currentVelY = currentVelY * dec + gravityY * dt
+                if not noY then
+                    currentVelY = currentVelY * dec + gravityY * dt
+                end
                 currentVelZ = currentVelZ * dec
             else
                 if velMagSq > 0.01 then
@@ -4814,23 +5176,29 @@ do
             local horizVelZ = currentVelZ
             local vertVelY = noY and 0 or currentVelY
 
-            if hasBarrier and (not isExact or (stepIdx % 4 == 0)) and (horizVelX ~= 0 or horizVelZ ~= 0) then
-                local rayScale = isExact and (dt * 4) or scaledDt
+            local bouncedBarrier = false
+            if hasBarrier and (horizVelX ~= 0 or horizVelZ ~= 0) then
                 local originV3 = sp_v3_new(currentPosX, currentPosY, currentPosZ)
-                local moveStep = sp_v3_new(horizVelX * rayScale, 0, horizVelZ * rayScale)
+                local moveStep = sp_v3_new(horizVelX * scaledDt, noY and 0 or (vertVelY * scaledDt), horizVelZ * scaledDt)
                 local rayHit = Workspace:Raycast(originV3, moveStep, spRayParams)
                 if rayHit then
                     local norm = rayHit.Normal
                     local dot = horizVelX * norm.X + horizVelZ * norm.Z
-                    horizVelX = horizVelX - 2 * dot * norm.X
-                    horizVelZ = horizVelZ - 2 * dot * norm.Z
-                    currentPosX = rayHit.Position.X + norm.X * 0.1
-                    currentPosZ = rayHit.Position.Z + norm.Z * 0.1
-                    if isCurve or isWave then
-                        horizVelX = horizVelX * 0.5
-                        horizVelZ = horizVelZ * 0.5
-                        isCurve = nil
-                        isWave = false
+                    if dot < 0 then
+                        horizVelX = horizVelX - 2 * dot * norm.X
+                        horizVelZ = horizVelZ - 2 * dot * norm.Z
+                        currentPosX = rayHit.Position.X + norm.X * 0.1
+                        currentPosZ = rayHit.Position.Z + norm.Z * 0.1
+                        if not noY then
+                            currentPosY = rayHit.Position.Y
+                        end
+                        bouncedBarrier = true
+                        if isCurve or isWave then
+                            horizVelX = horizVelX * 0.5
+                            horizVelZ = horizVelZ * 0.5
+                            isCurve = nil
+                            isWave = false
+                        end
                     end
                 end
             end
@@ -4842,7 +5210,9 @@ do
                 horizVelX, horizVelZ = horizVelX * ca - horizVelZ * sa, horizVelX * sa + horizVelZ * ca
             elseif isExact and isCurve and not isWave and curTime <= exactCurveTime then
                 local offsetMag = exactCurveAccel * dt
-                if isLeft then
+                if isUp then
+                    vertVelY = vertVelY + offsetMag
+                elseif isLeft then
                     horizVelX = horizVelX - rightVec.X * offsetMag
                     horizVelZ = horizVelZ - rightVec.Z * offsetMag
                 else
@@ -4870,17 +5240,21 @@ do
                 end
             end
 
-            currentPosX = currentPosX + horizVelX * scaledDt
-            if not noY then
-                currentPosY = currentPosY + vertVelY * scaledDt
+            if not bouncedBarrier then
+                currentPosX = currentPosX + horizVelX * scaledDt
+                if not noY then
+                    currentPosY = currentPosY + vertVelY * scaledDt
+                end
+                currentPosZ = currentPosZ + horizVelZ * scaledDt
             end
-            currentPosZ = currentPosZ + horizVelZ * scaledDt
 
             if not noY and currentPosY <= groundLevel then
                 currentPosY = groundLevel
                 if sp_m_abs(vertVelY) > 0.1 and bounceLimit > 0 then
                     bounceLimit = bounceLimit - 1
-                    vertVelY = -vertVelY * 0.7
+                    local rest = firstBounce and firstBounceRest or 0.7
+                    firstBounce = false
+                    vertVelY = -vertVelY * rest
                 else
                     vertVelY = 0
                 end
@@ -4930,7 +5304,28 @@ do
         local minCamY = (aimConfig and aimConfig.MinCamY) or 0.04
 
         local Y
-        if rawCamY <= minCamY then
+        local elevTable = aimConfig and aimConfig.ElevTable
+        if elevTable and #elevTable >= 2 then
+            local n = #elevTable
+            if rawCamY <= elevTable[1][1] then
+                Y = elevTable[1][2]
+            elseif rawCamY >= elevTable[n][1] then
+                Y = elevTable[n][2]
+            else
+                Y = elevTable[1][2]
+                for i = 1, n - 1 do
+                    local a = elevTable[i]
+                    local b = elevTable[i + 1]
+                    if rawCamY >= a[1] and rawCamY <= b[1] then
+                        local t = (b[1] > a[1]) and ((rawCamY - a[1]) / (b[1] - a[1])) or 0
+                        Y = a[2] + (b[2] - a[2]) * t
+                        break
+                    end
+                end
+            end
+        elseif aimConfig and aimConfig.UseLinearCamElev then
+            Y = sp_m_clamp(rawCamY * (aimConfig.ElevScale or 1) + (aimConfig.ElevBias or 0), minY, maxY)
+        elseif rawCamY <= minCamY then
             Y = minY
         else
             local normT = sp_m_clamp((rawCamY - minCamY) / (0.94 - minCamY), 0, 1.0)
@@ -4958,8 +5353,8 @@ do
         end
 
         local hMag = math.sqrt(shootDir.X * shootDir.X + shootDir.Z * shootDir.Z)
-        local hX = shootDir.X / hMag
-        local hZ = shootDir.Z / hMag
+        local hX = hMag > 0.001 and shootDir.X / hMag or hrp.CFrame.LookVector.X
+        local hZ = hMag > 0.001 and shootDir.Z / hMag or hrp.CFrame.LookVector.Z
         local groundY = hrp.Position.Y - 2.15
 
         return sp_v3_new(hrp.Position.X + hX * 1.8, groundY, hrp.Position.Z + hZ * 1.8)
@@ -5253,7 +5648,303 @@ do
         end
     end
 
+    local SP_HIDDEN_CF = sp_cf_new(0, -500, 0)
+    local spScrewPool, spScrewTrans, spScrewPoints = {}, {}, {}
+    local spScrewVisibleCount, spScrewLastColor = 0, nil
+    local spScrewBounceMarker, spScrewEndMarker, spScrewBeacon
+    local spScrewMarkersVisible = false
+    local function spEnsureScrewVisuals()
+        if spScrewBounceMarker then return end
+        for i = 1, 100 do
+            local p = AzlLife.New("Part")
+            p.Name = "ScrewTrace_" .. i
+            p.Anchored = true
+            p.CanCollide = false
+            p.CanQuery = false
+            p.CanTouch = false
+            p.CastShadow = false
+            p.Material = Enum.Material.Neon
+            p.Color = Color3.fromRGB(0, 235, 255)
+            p.Transparency = 1
+            p.Size = sp_v3_new(ShotPredictor.LineThickness, ShotPredictor.LineThickness, 1)
+            p.CFrame = SP_HIDDEN_CF
+            p.Parent = spLineModel
+            spScrewPool[i] = p
+            spScrewTrans[i] = 1
+        end
+        spScrewVisibleCount = 0
+        spScrewLastColor = nil
+
+        spScrewBounceMarker = AzlLife.New("Part")
+        spScrewBounceMarker.Name = "ScrewBounceMarker"
+        spScrewBounceMarker.Anchored = true
+        spScrewBounceMarker.CanCollide = false
+        spScrewBounceMarker.CanQuery = false
+        spScrewBounceMarker.CanTouch = false
+        spScrewBounceMarker.CastShadow = false
+        spScrewBounceMarker.Material = Enum.Material.Neon
+        spScrewBounceMarker.Shape = Enum.PartType.Cylinder
+        spScrewBounceMarker.Color = Color3.fromRGB(255, 60, 220)
+        spScrewBounceMarker.Size = sp_v3_new(0.25, 6.5, 6.5)
+        spScrewBounceMarker.Transparency = 1
+        spScrewBounceMarker.CFrame = SP_HIDDEN_CF
+        spScrewBounceMarker.Parent = spLineModel
+
+        spScrewEndMarker = AzlLife.New("Part")
+        spScrewEndMarker.Name = "ScrewEndMarker"
+        spScrewEndMarker.Anchored = true
+        spScrewEndMarker.CanCollide = false
+        spScrewEndMarker.CanQuery = false
+        spScrewEndMarker.CanTouch = false
+        spScrewEndMarker.CastShadow = false
+        spScrewEndMarker.Material = Enum.Material.Neon
+        spScrewEndMarker.Shape = Enum.PartType.Cylinder
+        spScrewEndMarker.Color = Color3.fromRGB(0, 235, 255)
+        spScrewEndMarker.Size = sp_v3_new(0.3, 8.0, 8.0)
+        spScrewEndMarker.Transparency = 1
+        spScrewEndMarker.CFrame = SP_HIDDEN_CF
+        spScrewEndMarker.Parent = spLineModel
+
+        spScrewBeacon = AzlLife.New("Part")
+        spScrewBeacon.Name = "ScrewBeacon"
+        spScrewBeacon.Anchored = true
+        spScrewBeacon.CanCollide = false
+        spScrewBeacon.CanQuery = false
+        spScrewBeacon.CanTouch = false
+        spScrewBeacon.CastShadow = false
+        spScrewBeacon.Material = Enum.Material.Neon
+        spScrewBeacon.Shape = Enum.PartType.Cylinder
+        spScrewBeacon.Color = Color3.fromRGB(0, 235, 255)
+        spScrewBeacon.Size = sp_v3_new(18, 1.1, 1.1)
+        spScrewBeacon.Transparency = 1
+        spScrewBeacon.CFrame = SP_HIDDEN_CF
+        spScrewBeacon.Parent = spLineModel
+        spScrewMarkersVisible = false
+    end
+    local function spHideScrewVisuals()
+        if spScrewVisibleCount > 0 then
+            for i = 1, spScrewVisibleCount do
+                if spScrewTrans[i] ~= 1 then
+                    local part = spScrewPool[i]
+                    if part then
+                        part.Transparency = 1
+                        part.CFrame = SP_HIDDEN_CF
+                    end
+                    spScrewTrans[i] = 1
+                end
+            end
+            spScrewVisibleCount = 0
+        end
+        if spScrewMarkersVisible then
+            if spScrewBounceMarker then
+                spScrewBounceMarker.Transparency = 1
+                spScrewBounceMarker.CFrame = SP_HIDDEN_CF
+            end
+            if spScrewEndMarker then
+                spScrewEndMarker.Transparency = 1
+                spScrewEndMarker.CFrame = SP_HIDDEN_CF
+            end
+            if spScrewBeacon then
+                spScrewBeacon.Transparency = 1
+                spScrewBeacon.CFrame = SP_HIDDEN_CF
+            end
+            spScrewMarkersVisible = false
+        end
+    end
+    local spScrewPrevBallPos = nil
+    local spScrewPrevBall = nil
+    local spScrewPrevBallTime = 0
+    local spScrewVelX = 0
+    local spScrewVelZ = 0
+
+    local function spFindWorldBall()
+        local terrain = Workspace:FindFirstChild("Terrain")
+        local b = terrain and terrain:FindFirstChild("Ball")
+        if b and b:IsA("BasePart") then return b end
+        local wb = Workspace:FindFirstChild("Ball")
+        if wb then
+            if wb:IsA("BasePart") then return wb end
+            if wb:IsA("Model") then
+                return wb.PrimaryPart or wb:FindFirstChildWhichIsA("BasePart")
+            end
+        end
+        return nil
+    end
+
+    local function spTrackWorldBall(now)
+        local b = spFindWorldBall()
+        if not b then
+            spScrewPrevBallPos = nil
+            spScrewVelX, spScrewVelZ = 0, 0
+            return nil, 0, 0
+        end
+        if b ~= spScrewPrevBall then
+            spScrewPrevBall = b
+            spScrewPrevBallPos = nil
+            spScrewVelX, spScrewVelZ = 0, 0
+        end
+        local pos = b.Position
+        local vel = b.AssemblyLinearVelocity
+        local vx, vz = vel.X, vel.Z
+        if (vx * vx + vz * vz) < 1 then
+            if spScrewPrevBallPos then
+                local dt = now - spScrewPrevBallTime
+                if dt > 0.004 and dt < 0.25 then
+                    local dx = pos.X - spScrewPrevBallPos.X
+                    local dz = pos.Z - spScrewPrevBallPos.Z
+                    if (dx * dx + dz * dz) > 0.0025 then
+                        spScrewVelX = dx / dt
+                        spScrewVelZ = dz / dt
+                    end
+                end
+            end
+            vx = spScrewVelX
+            vz = spScrewVelZ
+        else
+            spScrewVelX = vx
+            spScrewVelZ = vz
+        end
+        spScrewPrevBallPos = pos
+        spScrewPrevBallTime = now
+        return pos, vx, vz
+    end
+
+    local function spSimulateSwordScrew(startPos, vx1, vz1, outBuf, maxPts)
+        local buf = outBuf or spScrewPoints
+        local px, py, pz = startPos.X, startPos.Y, startPos.Z
+        local ang = math.atan2(vx1, vz1) + 0.2047
+        local hspd = 167.4142
+        local vy = -87.5242
+        local dt = 0.015
+        local phase = 2
+        local t3 = 0
+        local bounced3 = false
+        local count = 1
+        buf[1] = startPos
+        local bouncePos = nil
+        local limit = maxPts or 101
+        for _ = 1, limit - 1 do
+            if phase == 2 then
+                ang = ang - 1.8406 * dt
+                hspd = hspd * math.exp(-0.3753 * dt)
+                local vx = sp_m_sin(ang) * hspd
+                local vz = sp_m_cos(ang) * hspd
+                vy = vy - 282.1877 * dt
+                px = px + vx * dt
+                py = py + vy * dt
+                pz = pz + vz * dt
+                if py <= 0.85 then
+                    py = 0.85
+                    bouncePos = sp_v3_new(px, 0.9, pz)
+                    ang = ang - 0.0539
+                    hspd = 279.4039
+                    vy = 121.6868
+                    phase = 3
+                    t3 = 0
+                    bounced3 = false
+                end
+            else
+                t3 = t3 + dt
+                if not bounced3 and t3 <= 0.3153 then
+                    ang = ang - 1.041 * dt
+                end
+                hspd = hspd * math.exp(-0.5034 * dt)
+                local vx = sp_m_sin(ang) * hspd
+                local vz = sp_m_cos(ang) * hspd
+                vy = vy - 596.0724 * dt
+                px = px + vx * dt
+                py = py + vy * dt
+                pz = pz + vz * dt
+                if py <= 0.85 then
+                    py = 0.85
+                    bounced3 = true
+                    if vy < -5 then
+                        vy = -vy * 0.4523
+                        hspd = hspd * 0.82
+                    else
+                        vy = 0
+                        hspd = hspd * 0.90
+                    end
+                end
+            end
+            count = count + 1
+            buf[count] = sp_v3_new(px, py, pz)
+            if phase == 3 and bounced3 and hspd < 15 then
+                break
+            end
+        end
+        return count, bouncePos
+    end
+
+    local function spRenderScrewLine(startPos, vx1, vz1, myTeam, lineThickness, lineTransparency)
+        spEnsureScrewVisuals()
+        local ptsCount, bouncePos = spSimulateSwordScrew(startPos, vx1, vz1, spScrewPoints, 101)
+        if ptsCount < 2 then
+            spHideScrewVisuals()
+            return
+        end
+        local col = Color3.fromRGB(0, 235, 255)
+        if spScrewLastColor ~= col then
+            spScrewLastColor = col
+            for i = 1, #spScrewPool do
+                spScrewPool[i].Color = col
+            end
+        end
+        local thick = math.max(lineThickness * 2.2, 0.55)
+        local trans = 0
+        local segCount = math.min(ptsCount - 1, #spScrewPool)
+        for i = 1, segCount do
+            local p1 = spScrewPoints[i]
+            local p2 = spScrewPoints[i + 1]
+            local dx = p2.X - p1.X
+            local dy = p2.Y - p1.Y
+            local dz = p2.Z - p1.Z
+            local dist = sp_m_sqrt(dx * dx + dy * dy + dz * dz)
+            local part = spScrewPool[i]
+            if dist > 0.02 then
+                part.Size = sp_v3_new(thick, thick, dist)
+                part.CFrame = sp_cf_lookAt((p1 + p2) * 0.5, p2)
+                if spScrewTrans[i] ~= trans then
+                    part.Transparency = trans
+                    spScrewTrans[i] = trans
+                end
+            elseif spScrewTrans[i] ~= 1 then
+                part.Transparency = 1
+                spScrewTrans[i] = 1
+            end
+        end
+        for i = segCount + 1, spScrewVisibleCount do
+            if spScrewTrans[i] ~= 1 then
+                local part = spScrewPool[i]
+                part.Transparency = 1
+                part.CFrame = SP_HIDDEN_CF
+                spScrewTrans[i] = 1
+            end
+        end
+        spScrewVisibleCount = segCount
+
+        if spScrewBounceMarker and bouncePos then
+            spScrewBounceMarker.CFrame = sp_cf_new(bouncePos) * sp_cf_angles(0, 0, sp_m_rad(90))
+            spScrewBounceMarker.Transparency = 0.1
+        elseif spScrewBounceMarker then
+            spScrewBounceMarker.Transparency = 1
+            spScrewBounceMarker.CFrame = SP_HIDDEN_CF
+        end
+
+        local endPos = spScrewPoints[ptsCount]
+        if endPos and spScrewEndMarker and spScrewBeacon then
+            local gEnd = sp_v3_new(endPos.X, math.max(0.95, endPos.Y), endPos.Z)
+            spScrewEndMarker.Color = col
+            spScrewEndMarker.CFrame = sp_cf_new(endPos.X, 0.95, endPos.Z) * sp_cf_angles(0, 0, sp_m_rad(90))
+            spScrewEndMarker.Transparency = 0.08
+            spScrewBeacon.Color = col
+            spScrewBeacon.CFrame = sp_cf_new(gEnd.X, 9.5, gEnd.Z) * sp_cf_angles(0, 0, sp_m_rad(90))
+            spScrewBeacon.Transparency = 0.35
+        end
+        spScrewMarkersVisible = true
+    end
     local function spHideVisuals()
+        spHideScrewVisuals()
         spHidePool(spPartPool, spLandingMarker)
         spHidePool(spStraightPool, spStraightMarker)
         spHidePool(spRinKillPool, spRinKillMarker)
@@ -5431,10 +6122,13 @@ do
 
             local part = pool[i]
             if dist > 0.02 then
-                part.Size = sp_v3_new(ShotPredictor.LineThickness, ShotPredictor.LineThickness, dist)
-                part.CFrame = sp_cf_lookAt(p1, p2) * sp_cf_new(0, 0, -dist * 0.5)
-                part.Color = highlight or (colors and colors[i]) or config.LineColor
-                part.Transparency = opacity
+                local size = sp_v3_new(ShotPredictor.LineThickness, ShotPredictor.LineThickness, dist)
+                local cf = sp_cf_lookAt(p1, p2) * sp_cf_new(0, 0, -dist * 0.5)
+                local color = highlight or (colors and colors[i]) or config.LineColor
+                if part.Size ~= size then part.Size = size end
+                if part.CFrame ~= cf then part.CFrame = cf end
+                if part.Color ~= color then part.Color = color end
+                if part.Transparency ~= opacity then part.Transparency = opacity end
             else
                 part.Transparency = 1
             end
@@ -5519,8 +6213,11 @@ do
         if not isEnemy and profile == STYLES_CONFIG.otoya and AntiCounter.OtoyaTimingPredictor then
             power = profile.CritShotPower or power
         end
-        local exact = not straight and not isEnemy and targetConfig.UseExactPhysics == true
+        local exact = ShotPredictor.ExactPhysics and not straight and not isEnemy and targetConfig.UseExactPhysics == true
         local baseSpeed = exact and targetConfig.V0 or (power / 10) * 50
+        if exact and profile == STYLES_CONFIG.otoya and AntiCounter.OtoyaTimingPredictor then
+            baseSpeed = profile.CritV0 or baseSpeed
+        end
 
         if isEnemy then
             local look = targetHrp.CFrame.LookVector
@@ -5556,8 +6253,11 @@ do
         spShotParamsObj.CurveAccel = not straight and targetConfig.CurveAccel or nil
         spShotParamsObj.GravityMult = profile.GravityMult
         spShotParamsObj.Speed = profile.DefaultSpeed or 1.4
-        spShotParamsObj.curveTime = targetConfig.CurveTime
-        spShotParamsObj.curvePower = targetConfig.CurvePower
+        spShotParamsObj.curveTime = targetConfig.CurveTime or targetConfig.CurveTimeSec or 0
+        spShotParamsObj.curvePower = targetConfig.CurvePower or 0
+        if not exact and not spShotParamsObj.CurveAccel and targetConfig.CurveAccelAbs and baseSpeed > 0 then
+            spShotParamsObj.CurveAccel = targetConfig.CurveAccelAbs / baseSpeed
+        end
         spShotParamsObj.maxTime = targetConfig.MaxTime
         spShotParamsObj.NoY = isEnemy
         spShotParamsObj.GroundRoll = false
@@ -5570,6 +6270,8 @@ do
         spShotParamsObj.WaveOmega = targetConfig.WaveOmega
         spShotParamsObj.WavePhase = targetConfig.WavePhase
         spShotParamsObj.WaveInitYaw = targetConfig.WaveInitYaw
+        spShotParamsObj.BounceRest = targetConfig.BounceRest
+        spShotParamsObj.FirstBounceRestitution = targetConfig.FirstBounceRestitution
 
         local pointsCount = (exact or curveVal == "wave") and spSimulateUpdatedTrajectory(spShotParamsObj) or spSimulateTrajectory(spShotParamsObj)
         local cut = not straight and targetConfig.TailCut
@@ -5589,6 +6291,56 @@ do
             end
         end
         return pointsCount
+    end
+
+    local spSpecialFlowUsed, spPreviousPossession, spPreviousFlowStyle = false, false, nil
+    local spFlowCharacter = nil
+    local spFlowReleaseCheckUntil = 0
+    local function spLocalFlowActive(char)
+        local chars = Workspace:FindFirstChild("characters")
+        local replicated = chars and chars:FindFirstChild(Player.Name)
+        return GetFlow() > 0 and (char:GetAttribute("FlowActive") == true
+            or (replicated and replicated:GetAttribute("FlowActive") == true) or IsInFlow())
+    end
+    local function spEnsureModel()
+        if spLineModel.Parent == Workspace then return end
+        pcall(function() spLineModel:Destroy() end)
+        spLineModel = AzlLife.New("Model")
+        spLineModel.Name = "AzureLockShotPrediction"
+        spLineModel.Parent = Workspace
+        spPartPool, spLandingMarker = spCreateExtraVisuals("", spStraightConfig)
+        spStraightPool, spStraightMarker, spRinKillPool, spRinKillMarker = nil, nil, nil, nil
+        spScrewPool, spScrewTrans = {}, {}
+        spScrewBounceMarker, spScrewEndMarker, spScrewBeacon = nil, nil, nil
+        spScrewVisibleCount, spScrewLastColor, spScrewMarkersVisible = 0, nil, false
+        spLastColorStyle = ""
+    end
+
+    local failedProfiles = {}
+    local function spSafeRegularPath(char, hrp, config, isEnemy)
+        local wanted = ShotPredictor.ExactPhysics
+        if failedProfiles[config] then ShotPredictor.ExactPhysics = false end
+        local ok, n = pcall(spPredictPath, char, hrp, config, isEnemy, false)
+        ShotPredictor.ExactPhysics = wanted
+        local function valid(count)
+            if type(count) ~= "number" or count < 2 or count > ShotPredictor.MaxPoints then return false end
+            for i = 1, count do
+                local point = spPointsBuffer[i]
+                if not point or point.X ~= point.X or point.Y ~= point.Y or point.Z ~= point.Z or point.Magnitude == math.huge then return false end
+            end
+            return true
+        end
+        if ok and valid(n) then return n end
+        if wanted and config.UseExactPhysics and not failedProfiles[config] then
+            failedProfiles[config] = true
+            warn("[Azl Predictor] Exact profile failed; using lightweight fallback: " .. tostring(n))
+            ShotPredictor.ExactPhysics = false
+            ok, n = pcall(spPredictPath, char, hrp, config, isEnemy, false)
+            ShotPredictor.ExactPhysics = wanted
+            if ok and valid(n) then return n end
+        end
+        if not ok then error(n, 0) end
+        return 0
     end
 
     function ShotPredictor.Update()
@@ -5618,8 +6370,9 @@ do
         end
 
         local updateNow = os.clock()
-        if updateNow - ShotPredictor.LastUpdate < 1 / 30 then return end
+        if updateNow - ShotPredictor.LastUpdate < ShotPredictor.UpdateInterval then return end
         ShotPredictor.LastUpdate = updateNow
+        spEnsureModel()
         local map = Workspace:FindFirstChild("map")
         local barrier = map and map:FindFirstChild("barriar")
         if barrier ~= spBarrier then
@@ -5628,12 +6381,43 @@ do
             spRayParams.FilterDescendantsInstances = barrier and {barrier} or {char}
         end
         local myTeam = spGetMyTeam()
-        local hasBall = HasBall and HasBall(Player.Name)
+        local hasBall = HasBall() or HasBall(Player.Name) or char:FindFirstChild("Ball") ~= nil
+            or char:FindFirstChild("AlternateBallRig") ~= nil
         local camera = Workspace.CurrentCamera
         if camera and camera.CameraType == Enum.CameraType.Scriptable then
             spHideVisuals()
             return
         end
+
+        local activeFlow = spLocalFlowActive(char)
+        if spFlowCharacter ~= char or not activeFlow then
+            spFlowCharacter = char
+            spSpecialFlowUsed = false
+            spPreviousFlowStyle = nil
+            spFlowReleaseCheckUntil = 0
+        elseif spPreviousPossession and not hasBall and spPreviousFlowStyle then
+            spFlowReleaseCheckUntil = updateNow + 0.35
+        end
+        if activeFlow and not hasBall and spPreviousFlowStyle and updateNow <= spFlowReleaseCheckUntil then
+            local skill = spPreviousFlowStyle == "yukimiya_flow" and "skill1" or "skill3"
+            if IsSkillOnCooldown(skill) then spSpecialFlowUsed = true; spFlowReleaseCheckUntil = 0 end
+        end
+        spPreviousPossession = hasBall
+        if not hasBall and spGetCharacterStyle(char) == "yukimiya" and not activeFlow
+            and char:GetAttribute("canReuse") == "skill1" then
+            local pos, vx, vz = spTrackWorldBall(updateNow)
+            if pos and pos.Y >= 14 and vx * vx + vz * vz > 25 then
+                spHidePool(spPartPool, spLandingMarker)
+                spHidePool(spStraightPool, spStraightMarker)
+                spHidePool(spRinKillPool, spRinKillMarker)
+                spRenderScrewLine(pos, vx, vz, myTeam, ShotPredictor.LineThickness, ShotPredictor.LineTransparency)
+                return
+            end
+        else
+            spScrewPrevBallPos = nil
+            spScrewVelX, spScrewVelZ = 0, 0
+        end
+        spHideScrewVisuals()
 
         local targetChar = nil
         local targetHrp = nil
@@ -5707,17 +6491,19 @@ do
             spHidePool(spStraightPool, spStraightMarker)
         end
 
-        if ShotPredictor.FlowPredictor and not isEnemy and IsInFlow() then
+        if ShotPredictor.FlowPredictor and not isEnemy and activeFlow and not spSpecialFlowUsed then
             if targetStyleKey == "yukimiya" then
                 targetConfig = STYLES_CONFIG.yukimiya_flow
+                spPreviousFlowStyle = "yukimiya_flow"
             elseif targetStyleKey == "rin" and not spCanPredictRinKill(targetStyleKey, false) then
                 targetConfig = STYLES_CONFIG.rin_trivela
+                spPreviousFlowStyle = "rin_trivela"
             end
         end
         local isCurve = targetConfig and targetConfig.Curve ~= nil
-        if targetConfig and ((isCurve and ShotPredictor.ShowCurveShots) or (not isCurve and ShotPredictor.ShowNoCurveStyles)) then
+        if targetConfig and (targetConfig.AlwaysShow or (isCurve and ShotPredictor.ShowCurveShots) or (not isCurve and ShotPredictor.ShowNoCurveStyles)) then
             spUpdateColorGradient(targetConfig, targetStyleKey .. tostring(targetConfig))
-            local pointsCount = spPredictPath(targetChar, targetHrp, targetConfig, isEnemy, false)
+            local pointsCount = spSafeRegularPath(targetChar, targetHrp, targetConfig, isEnemy)
             spRenderPath(pointsCount, spPartPool, spLandingMarker, targetConfig, spCachedColors, isEnemy, not isCurve, myTeam)
         else
             spHidePool(spPartPool, spLandingMarker)
@@ -5737,7 +6523,23 @@ do
     function ShotPredictor.Start()
         if ShotPredictor.Connection then ShotPredictor.Connection:Disconnect() end
         ShotPredictor.Enabled = true
-        ShotPredictor.Connection = AzlLife.Connect(RunService.RenderStepped, ShotPredictor.Update)
+        ShotPredictor.LastUpdate = -math.huge
+        table.clear(failedProfiles)
+        local nextRetry = 0
+        local lastWarning = -math.huge
+        ShotPredictor.Connection = AzlLife.Connect(RunService.Heartbeat, function()
+            local now = os.clock()
+            if now < nextRetry or now - ShotPredictor.LastUpdate < ShotPredictor.UpdateInterval then return end
+            local ok, err = pcall(ShotPredictor.Update)
+            if not ok then
+                nextRetry = now + 0.5
+                if now - lastWarning >= 5 then
+                    lastWarning = now
+                    warn("[Azl Predictor] Update failed: " .. tostring(err))
+                end
+                pcall(spHideVisuals)
+            end
+        end)
         AzlLife.Spawn(function()
             task.wait(0.5)
             SafeNotify("Shot Predictor Enabled", 2, "Enable")
@@ -5769,8 +6571,13 @@ do
 
     Library:CreateToggle(ShotPredictorSection, {
         Name = "No-Curve Styles",
-        Default = false,
+        Default = true,
         Callback = function(v) ShotPredictor.ShowNoCurveStyles = v end
+    })
+    Library:CreateToggle(ShotPredictorSection, {
+        Name = "Exact Physics",
+        Default = true,
+        Callback = function(v) ShotPredictor.ExactPhysics = v; table.clear(failedProfiles) end
     })
     Library:CreateToggle(ShotPredictorSection, {
         Name = "Goal / Top Bin Highlight",
@@ -6037,6 +6844,15 @@ AutoLineUps.StylesConfig = {
         flow = true,
         followUpSkill = "Tspecialer",
         followUpDelay = 0.03,
+        points = { A = {}, B = {} }
+    },
+    yukimiya_screw = {
+        skillName = "skill1",
+        markerColor = Color3.fromRGB(0, 235, 255),
+        requiredKey = Enum.KeyCode.One,
+        isSwordScrew = true,
+        variantDelay = 0.50,
+        dropDelay = 0.55,
         points = { A = {}, B = {} }
     },
     karasu = {
@@ -6328,6 +7144,10 @@ function AutoLineUps.CreateMarkers()
         local hasFlowCfg = flowCfg and flowCfg.flow and flowCfg.points and flowCfg.points[team] and AutoLineUps.MatchesRequiredTool(flowCfg)
         local shouldDisableRegular = AutoLineUps.Config.disableRegularInFlow and hasFlow and hasFlowCfg
 
+        if style == "yukimiya" and not hasFlow then
+            local screw = AutoLineUps.StylesConfig.yukimiya_screw
+            if screw and screw.points[team] then table.insert(configsToUse, {config=screw, name="yukimiya_screw", isReo=false}) end
+        end
         if not shouldDisableRegular then
             local cfg = AutoLineUps.StylesConfig[style]
             if cfg and cfg.points[team] and not cfg.flow and AutoLineUps.MatchesRequiredTool(cfg) then
@@ -6440,6 +7260,10 @@ function AutoLineUps.GetActivePoint(shotStyle)
         local hasFlowCfg = flowCfg and flowCfg.flow and flowCfg.points and flowCfg.points[team] and AutoLineUps.MatchesRequiredTool(flowCfg)
         local shouldDisableRegular = AutoLineUps.Config.disableRegularInFlow and hasFlow and hasFlowCfg
 
+        if style == "yukimiya" and not hasFlow and not shotStyle then
+            local screw = AutoLineUps.StylesConfig.yukimiya_screw
+            if screw and screw.points[team] then table.insert(configsToCheck, screw) end
+        end
         if not shouldDisableRegular then
             local cfg = AutoLineUps.StylesConfig[style]
             if cfg and cfg.points[team] and not cfg.flow and AutoLineUps.MatchesRequiredTool(cfg) then table.insert(configsToCheck, cfg) end
@@ -6786,6 +7610,13 @@ function AutoLineUps.AimCamera(pt, cfg)
     if not cam or not char then return false end
     local target = Vector3.new(pt.mouseTargetPosition.X, pt.lookAtHeight, pt.mouseTargetPosition.Z)
     local direction = pt.lookVector
+    if cfg.isSwordScrew then
+        if direction and direction.Magnitude > 0.001 then direction = direction.Unit
+        else
+            local delta = target - cam.CFrame.Position
+            direction = delta.Magnitude > 0.001 and delta.Unit or cam.CFrame.LookVector
+        end
+    end
 
     -- Preserve the existing optional accuracy setting, sampled once per entry.
     if AutoLineUps.Config.shootingMode == "Automatic Shooting" and AutoLineUps.Config.useAccuracy and AutoLineUps.Config.accuracy < 100 then
@@ -6834,6 +7665,77 @@ function AutoLineUps.UnlockMouse()
         AutoLineUps.MouseLocked = false
         AutoLineUps.OriginalMouseDelta = nil
     end
+end
+
+function AutoLineUps.PerformSwordScrew(cfg, isCancelled, beforeDispatch)
+    local char = Player.Character
+    local pt = AutoLineUps.CurrentPoint
+    if not char or not HasBall() or AutoLineUps.IsSkillOnCooldown(cfg.skillName) then return false end
+    if char:GetAttribute("canReuse") == "skill1" then return false end
+    local stage, firstArm, secondArm, sawClear = 1, nil, nil, false
+    local tFirst, rtt = os.clock(), 0.06
+    local function valid()
+        return not isCancelled() and Player.Character == char and char.Parent ~= nil
+    end
+    local function sample()
+        local value = char:GetAttribute("canReuse")
+        if stage == 1 then
+            if value == "skill1" and not firstArm then
+                firstArm = os.clock()
+                rtt = math.clamp(firstArm - tFirst, 0.015, 0.30)
+            end
+        elseif stage == 2 then
+            if value ~= "skill1" then sawClear = true
+            elseif sawClear and not secondArm then secondArm = os.clock() end
+        end
+    end
+    local conn = AzlLife.Connect(char:GetAttributeChangedSignal("canReuse"), sample)
+    local function send()
+        if not valid() then return false end
+        AutoLineUps.ApplyLineupAim()
+        BN_SendClientCFrame()
+        local ok, sent = pcall(function()
+            return NET:FireServer(buffer.fromstring(buffers["base"]), {{cfg.skillName}})
+        end)
+        return ok and sent ~= false
+    end
+    local ok, result = pcall(function()
+        beforeDispatch()
+        tFirst = os.clock()
+        if not send() then return false end
+        local variantDelay = math.clamp(tonumber(cfg.variantDelay) or 0.50, 0.35, 0.75)
+        while valid() and os.clock() - tFirst < 0.85 do
+            sample()
+            if firstArm and os.clock() - tFirst >= variantDelay then break end
+            RunService.Heartbeat:Wait()
+        end
+        if not valid() or not firstArm or char:GetAttribute("canReuse") ~= "skill1" then return false end
+        stage = 2
+        sawClear = false
+        local tSecond = os.clock()
+        if not send() then return false end
+        local released = false
+        while valid() and os.clock() - tSecond < 0.90 do
+            sample()
+            if not HasBall() then released = true end
+            if released and secondArm then break end
+            RunService.Heartbeat:Wait()
+        end
+        if not valid() or not released or not secondArm then return false end
+        local serverDrop = (pt and tonumber(pt.dropServerDelay))
+            or (pt and tonumber(pt.dropDelay) and (tonumber(pt.dropDelay) + 0.04))
+            or ((cfg.dropDelay or 0.55) + 0.04)
+        local dropAt = secondArm + math.max(0.02, math.clamp(serverDrop, 0.08, 1.65) - rtt - 0.004)
+        while valid() and os.clock() < dropAt do
+            if char:GetAttribute("canReuse") ~= "skill1" then return false end
+            RunService.Heartbeat:Wait()
+        end
+        if not valid() or char:GetAttribute("canReuse") ~= "skill1" then return false end
+        return send()
+    end)
+    conn:Disconnect()
+    if not ok then warn("[Sword Screw] " .. tostring(result)); return false end
+    return result == true
 end
 
 function AutoLineUps.PerformAction(cfg, isCancelled, onFirstDispatch)
@@ -6905,6 +7807,7 @@ function AutoLineUps.PerformAction(cfg, isCancelled, onFirstDispatch)
     end
 
     if not AutoLineUps.MatchesRequiredTool(cfg) or isCancelled() then return false end
+    if cfg.isSwordScrew then return AutoLineUps.PerformSwordScrew(cfg, isCancelled, beforeDispatch) end
     if cfg.singleTap then
         if AutoLineUps.IsSkillOnCooldown(cfg.skillName) then return false end
         beforeDispatch()
@@ -7250,6 +8153,8 @@ function AutoLineUps.Execute(dt)
         AutoLineUps.NearBallWaitStart = AutoLineUps.NearBallWaitStart or tick()
     end
 
+    if cfg.isSwordScrew and not hasBall then return end
+
     -- Center and freeze on entry; optional body spin occurs only when a shot is ready.
     if AutoLineUps.IsSkillOnCooldown(cfg.skillName) then return end
     if cfg.followUpSkill and AutoLineUps.IsSkillOnCooldown(cfg.followUpSkill) then return end
@@ -7361,7 +8266,12 @@ function AutoLineUps.Execute(dt)
         -- PerformAction dispatches the first attempt synchronously.
         actionConfirmed = AutoLineUps.PerformAction(cfg, isCancelled, function()
             nonSpinStarted = os.clock()
-            AutoLineUps.BeginWindupSpin(cfg, startedWithBall)
+            if cfg.isSwordScrew then
+                AutoLineUps.BodyLocked = true
+                AutoLineUps.ApplyLineupAim()
+            else
+                AutoLineUps.BeginWindupSpin(cfg, startedWithBall)
+            end
         end) == true
         if isCancelled() then return end
         -- A rejected early attempt should not consume the lineup or hold its pose.
@@ -7954,6 +8864,8 @@ function LineUpCreator.ApplyCustomLineUps()
                 lookVector = lineup.lookVector and
                     Vector3.new(lineup.lookVector.X, lineup.lookVector.Y, lineup.lookVector.Z) or nil,
                 isCustom = true,
+                dropDelay = lineup.dropDelay,
+                dropServerDelay = lineup.dropServerDelay,
                 savedRecord = lineup,
             })
         end
@@ -8307,7 +9219,7 @@ function LineUpCreator.OnShotDetected(styleName, savedPosition, savedMouseTarget
     local team = AutoLineUps.GetTeam()
     local isFlow = string.find(styleName, "_flow") ~= nil
     if not savedPosition or not savedMouseTarget or not team then return end
-    if LineUpCreator.IsNearExistingLineup(savedPosition, styleName, team) then return end
+    if styleName ~= "yukimiya" and styleName ~= "yukimiya_screw" and LineUpCreator.IsNearExistingLineup(savedPosition, styleName, team) then return end
 
     LineUpCreator.LastShotData = {
         style = styleName,
@@ -8319,6 +9231,69 @@ function LineUpCreator.OnShotDetected(styleName, savedPosition, savedMouseTarget
     }
     LineUpCreator.WaitingForGoal = true
     LineUpCreator.ShotTime = tick()
+
+    if styleName == "yukimiya" or styleName == "yukimiya_screw" then
+        local shotData = LineUpCreator.LastShotData
+        local myShotTime = LineUpCreator.ShotTime
+        local myPitch = LineUpCreator.ActivePitch
+        local myMap = LineUpCreator.PitchMap
+        local char = Player.Character
+        if char then
+            local sawNil = (char:GetAttribute("canReuse") ~= "skill1")
+            local armedScrew = false
+            local armTime = nil
+            local done = false
+            local t0 = os.clock()
+            local crConn = nil
+            local function stopConn()
+                done = true
+                if crConn then
+                    pcall(function() crConn:Disconnect() end)
+                    crConn = nil
+                end
+            end
+            crConn = AzlLife.Connect(char:GetAttributeChangedSignal("canReuse"), function()
+                if done or not LineUpCreator.Enabled or LineUpCreator.ShotTime ~= myShotTime or Player.Character ~= char or LineUpCreator.ActivePitch ~= myPitch or LineUpCreator.PitchMap ~= myMap or not char.Parent then
+                    stopConn()
+                    return
+                end
+                local cr = char:GetAttribute("canReuse")
+                if not armedScrew then
+                    if cr ~= "skill1" then
+                        sawNil = true
+                    elseif sawNil and cr == "skill1" then
+                        armedScrew = true
+                        armTime = os.clock()
+                        shotData.style = "yukimiya_screw"
+                    end
+                else
+                    if cr ~= "skill1" and armTime then
+                        local serverElapsed = os.clock() - armTime
+                        if serverElapsed >= 0.08 and serverElapsed <= 1.65 then
+                            shotData.dropServerDelay = math.floor(serverElapsed * 1000) / 1000
+                            shotData.dropDelay = math.floor(math.max(0.04, serverElapsed - 0.04) * 1000) / 1000
+                        end
+                        stopConn()
+                    end
+                end
+            end)
+            AzlLife.Spawn(function()
+                task.wait(0.18)
+                if not done and LineUpCreator.Enabled and LineUpCreator.ActivePitch == myPitch and LineUpCreator.PitchMap == myMap and Player.Character == char and LineUpCreator.ShotTime == myShotTime and char.Parent and not armedScrew and not sawNil and not HasBall() and char:GetAttribute("canReuse") == "skill1" then
+                    armedScrew = true
+                    armTime = t0
+                    shotData.style = "yukimiya_screw"
+                end
+                task.wait(0.37)
+                if not done and not armedScrew then
+                    stopConn()
+                    return
+                end
+                task.wait(1.75)
+                stopConn()
+            end)
+        end
+    end
 
     AzlLife.Spawn(function()
         local myShotTime = LineUpCreator.ShotTime
@@ -8362,6 +9337,8 @@ function LineUpCreator.SaveLatest()
             lookVector = lineup.lookVector and Vector3.new(lineup.lookVector.X, lineup.lookVector.Y, lineup.lookVector.Z) or
                 nil,
             isCustom = true,
+            dropDelay = lineup.dropDelay,
+            dropServerDelay = lineup.dropServerDelay,
             savedRecord = lineup,
         })
     end
@@ -8412,6 +9389,7 @@ function LineUpCreator.Start()
     local savedPosition, savedMouseTarget, savedLookVector = nil, nil, nil
     local animStartTime, coordsSaved = 0, false
     local lastGoodTarget, lastGoodLookVector, lastGoodPosition = nil, nil, nil
+    local ignoreAnimId, ignoreAnimUntil = nil, 0
     local kiyoraStrongSoundDetected = false
     local recordedPitch = LineUpCreator.ActivePitch
     local recordedMap = LineUpCreator.PitchMap
@@ -8463,6 +9441,8 @@ function LineUpCreator.Start()
         if not recordedPitch then return end
         local hasBall = HasBall()
         local animId, animStyle = LineUpCreator.GetCurrentAnimationId()
+        if hasBall then ignoreAnimId, ignoreAnimUntil = nil, 0
+        elseif animId and animId == ignoreAnimId and tick() < ignoreAnimUntil then animId, animStyle = nil, nil end
 
         if not animId then
             lastGoodTarget = LineUpCreator.GetMouseTarget()
@@ -8541,6 +9521,15 @@ function LineUpCreator.Start()
         end
 
         if hadBall and not hasBall then
+            if lastAnimId then ignoreAnimId, ignoreAnimUntil = lastAnimId, tick() + 1.4 end
+            if lastAnimId == "102279684195373" then
+                local hrp = Player.Character and Player.Character:FindFirstChild("HumanoidRootPart")
+                local cam = Workspace.CurrentCamera
+                savedPosition = (hrp and hrp.Position) or savedPosition
+                savedMouseTarget = LineUpCreator.GetMouseTarget() or lastGoodTarget or savedMouseTarget
+                savedLookVector = (cam and cam.CFrame.LookVector) or lastGoodLookVector or savedLookVector
+                coordsSaved = true
+            end
             if not lastAnimStyle and AutoLineUps.GetStyle() == "sae_reflex" and IsSkillOnCooldown("skill3") then
                 lastAnimStyle = "sae_reflex"
             end
@@ -8624,12 +9613,12 @@ local function GetLineUpOptions()
     if LineUpCreator.CustomLineUps and currentStyle then
         local displayIndex = 1
         for i, lineup in ipairs(LineUpCreator.CustomLineUps) do
-            local baseStyle = lineup.style:gsub("_flow%d?$", ""):gsub("_curve$", ""):gsub("_strong$", "")
+            local baseStyle = lineup.style:gsub("_flow%d?$", ""):gsub("_curve$", ""):gsub("_strong$", ""):gsub("_screw$", "")
             if baseStyle == currentStyle then
                 local flowText = lineup.isFlow and " (flow)" or ""
                 local curveText = string.find(lineup.style, "_curve") and " (curve)" or ""
                 local strongText = string.find(lineup.style, "_strong") and " (strong)" or ""
-                table.insert(options, displayIndex .. ". " .. lineup.team .. flowText .. curveText .. strongText)
+                table.insert(options, displayIndex .. ". " .. lineup.team .. flowText .. curveText .. strongText .. (lineup.style:find("_screw", 1, true) and " (screw)" or ""))
                 LineUpIndexMap[displayIndex] = i
                 displayIndex = displayIndex + 1
             end
@@ -9137,10 +10126,13 @@ function NameProtect.Init()
     end
     table.insert(NameProtect.Connections, AzlLife.Connect(Player.CharacterAdded, NameProtect.MonitorCharacter))
 
+    local npLastDecalCheck = 0
     table.insert(NameProtect.Connections, AzlLife.Connect(RunService.Heartbeat, function()
-        if NameProtect.Enabled then
-            NameProtect.RemoveBackDecal()
-        end
+        if not NameProtect.Enabled then return end
+        local now = os.clock()
+        if (now - npLastDecalCheck) < 0.5 then return end
+        npLastDecalCheck = now
+        NameProtect.RemoveBackDecal()
     end))
 end
 
@@ -11298,6 +12290,338 @@ do
         { name = "Lane Splitter Distance Increase", animIds = { "126021811944208" }, delay = 0.4, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
     MoveBuff.Create(YukimiyaSection,
         { name = "Full Breakthrough Distance Increase", animIds = { "96872849167773", "97563821982092", "105545130257223", "134599636818066" }, delay = 0.4, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
+
+    local YukimiyaChainSection = Library:CreateSection(YukimiyaCat, "Awakening Chain", "right")
+    local YukiChain = {
+        Enabled = false,
+        OnlyAwk = true,
+        AllForward = true,
+        Preset = "F -> L -> R -> B",
+        StepDelay = 0.22,
+        Running = false,
+    }
+    local YUKI_CHAIN_PRESETS = {
+        ["F -> L -> R -> B"] = { "Front", "Left", "Right", "Back" },
+        ["F -> R -> L -> B"] = { "Front", "Right", "Left", "Back" },
+        ["L -> R -> F -> B"] = { "Left", "Right", "Front", "Back" },
+        ["R -> L -> F -> B"] = { "Right", "Left", "Front", "Back" },
+    }
+    local YUKI_YAW_OFFSET = {
+        Front = 0,
+        Left = -math.rad(90),
+        Right = math.rad(90),
+        Back = math.rad(180),
+    }
+    local YUKI_BT_ANIMS = {
+        ["96872849167773"] = true,
+        ["97563821982092"] = true,
+        ["105545130257223"] = true,
+        ["134599636818066"] = true,
+    }
+
+    local function ycSendClientCF(rotLook, camCF)
+        pcall(function()
+            local pk = NET and NET.GetPackets and NET.GetPackets()
+            local cfPk = pk and (pk.clientCFrame or pk.bytenet_clientCFrame)
+            if cfPk and type(cfPk.send) == "function" and camCF then
+                local clampY = math.clamp(camCF.LookVector.Y, -1, 1)
+                cfPk.send({
+                    adjustedDirection = Vector3.new(rotLook.X, clampY, rotLook.Z),
+                    camCFrame = camCF,
+                })
+            end
+        end)
+    end
+
+    local function ycHasBreakThrough(char)
+        local tn = ""
+        pcall(function()
+            local pGui = Player:FindFirstChild("PlayerGui")
+            local hb = pGui and pGui:FindFirstChild("Hotbar")
+            local bp = hb and hb:FindFirstChild("Backpack")
+            local bar = bp and bp:FindFirstChild("Hotbar")
+            local slot = bar and bar:FindFirstChild("skill3")
+            local base = slot and slot:FindFirstChild("Base")
+            local lbl = base and base:FindFirstChild("ToolName")
+            if lbl and lbl:IsA("TextLabel") then tn = string.lower(lbl.Text) end
+        end)
+        if tn:find("break", 1, true) ~= nil then return true end
+        return char and char:GetAttribute("FlowActive") == true
+    end
+
+    local function ycHasBall(char)
+        local rsw = ReplicatedStorage:FindFirstChild("workspace")
+        local bh = rsw and rsw:FindFirstChild("ballHolder")
+        if bh and bh.Value and (bh.Value == char or bh.Value.Name == Player.Name) then return true end
+        local chars = Workspace:FindFirstChild("characters")
+        local c = (chars and chars:FindFirstChild(Player.Name)) or char
+        return c ~= nil and (c:FindFirstChild("Ball") ~= nil or c:FindFirstChild("AlternateBallRig") ~= nil)
+    end
+
+    local function ycDirVec(dirName)
+        if dirName == "Left" then return Vector3.new(-1, 0, 0) end
+        if dirName == "Right" then return Vector3.new(1, 0, 0) end
+        if dirName == "Back" then return Vector3.new(0, 0, 1) end
+        return Vector3.new(0, 0, -1)
+    end
+
+    local ycRestore
+    AzlLife.RegisterStop(function()
+        YukiChain.Enabled = false
+        if ycRestore then pcall(ycRestore); ycRestore = nil end
+        YukiChain.Running = false
+        _G._EvoYukiRunBreakThrough = nil
+    end)
+    local function ycRunChain()
+        if not YukiChain.Enabled or YukiChain.Running then return end
+        local char = Player.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if not char or not hrp or AutoLineUps.IsExecuting then return end
+        if string.lower(tostring(Player:GetAttribute("style") or "")) ~= "yukimiya" then return end
+        if YukiChain.OnlyAwk and not ycHasBreakThrough(char) then return end
+        if not ycHasBall(char) then return end
+
+        YukiChain.Running = true
+        local dirs = YUKI_CHAIN_PRESETS[YukiChain.Preset] or YUKI_CHAIN_PRESETS["F -> L -> R -> B"]
+        local stepDelay = math.max(0.22, YukiChain.StepDelay or 0.22)
+        local cam = Workspace.CurrentCamera
+        local baseLook = cam and cam.CFrame.LookVector or hrp.CFrame.LookVector
+        local fwdXZ = Vector3.new(baseLook.X, 0, baseLook.Z)
+        if fwdXZ.Magnitude < 0.001 then fwdXZ = Vector3.new(hrp.CFrame.LookVector.X, 0, hrp.CFrame.LookVector.Z) end
+        if fwdXZ.Magnitude < 0.001 then fwdXZ = Vector3.new(0, 0, 1) else fwdXZ = fwdXZ.Unit end
+
+        AzlLife.Spawn(function()
+            local oldAutoRotate = hum and hum.AutoRotate
+            local oldCamType = cam and cam.CameraType
+            local oldCamCF = cam and cam.CFrame
+            local oldCamOffset = (cam and oldCamCF) and (oldCamCF.Position - hrp.Position) or Vector3.new(0, 5, -16)
+            local oldCamLook = (cam and oldCamCF) and oldCamCF.LookVector or fwdXZ
+            local camDist = math.max(8, Vector3.new(oldCamOffset.X, 0, oldCamOffset.Z).Magnitude)
+            local camHeight = oldCamOffset.Y
+            ycRestore = function()
+                if cam and cam.Parent then
+                    if oldCamCF then cam.CFrame = oldCamCF end
+                    if oldCamType then cam.CameraType = oldCamType end
+                end
+                if hum and hum.Parent and oldAutoRotate ~= nil then hum.AutoRotate = oldAutoRotate end
+            end
+
+            local animCount = 0
+            local animConn = nil
+            local animator = hum and hum:FindFirstChildOfClass("Animator")
+            if animator then
+                animConn = AzlLife.Connect(animator.AnimationPlayed, function(track)
+                    local anim = track and track.Animation
+                    local id = anim and anim.AnimationId and tostring(anim.AnimationId):match("(%d+)")
+                    if id and YUKI_BT_ANIMS[id] then
+                        animCount = animCount + 1
+                    end
+                end)
+            end
+
+            local holdYaw = 0
+            local holdActive = false
+            local holdConn = nil
+            local lastRotLook = fwdXZ
+            local lastCamCF = oldCamCF
+
+            if YukiChain.AllForward then
+                if hum then hum.AutoRotate = false end
+                if cam then cam.CameraType = Enum.CameraType.Scriptable end
+                holdConn = AzlLife.Connect(RunService.RenderStepped, function()
+                    if not holdActive or not hrp or not hrp.Parent then return end
+                    local pos = hrp.Position
+                    local baseCF = CFrame.lookAt(pos, pos + fwdXZ)
+                    local rotCF = baseCF * CFrame.Angles(0, holdYaw, 0)
+                    hrp.CFrame = rotCF
+                    lastRotLook = rotCF.LookVector
+                    if cam then
+                        local camOrigin = pos + Vector3.new(0, camHeight, 0) - lastRotLook * camDist
+                        lastCamCF = CFrame.lookAt(camOrigin, pos + Vector3.new(0, 2, 0))
+                        cam.CFrame = lastCamCF
+                    end
+                end)
+            end
+
+            for i, dirName in ipairs(dirs) do
+                if not YukiChain.Enabled or Player.Character ~= char or not hrp or not hrp.Parent or not ycHasBall(char) then break end
+                local beforeAnim = animCount
+
+                if YukiChain.AllForward then
+                    holdYaw = YUKI_YAW_OFFSET[dirName] or 0
+                    holdActive = true
+                    task.wait(0.055)
+                    ycSendClientCF(lastRotLook, lastCamCF)
+                    task.wait(0.015)
+                    ycSendClientCF(lastRotLook, lastCamCF)
+                end
+
+                local isLeft = (dirName == "Left")
+                pcall(function()
+                    NET:FireServer(buffer.fromstring(buffers["base"]), { { "skill3", isLeft, dirName, ycDirVec(dirName) } })
+                end)
+
+                local tFired = os.clock()
+                local animStarted = false
+                while (os.clock() - tFired) < 0.25 do
+                    if animCount > beforeAnim then
+                        animStarted = true
+                        break
+                    end
+                    task.wait(0.01)
+                end
+
+                if i < #dirs then
+                    local minWait = animStarted and math.max(0.14, stepDelay - 0.05) or stepDelay
+                    local maxWait = stepDelay + 0.12
+                    local tTurn = os.clock()
+                    while (os.clock() - tTurn) < maxWait do
+                        local elapsed = os.clock() - tTurn
+                        local canReuse = char:GetAttribute("canReuse")
+                        if elapsed >= minWait and (canReuse == "skill3" or elapsed >= stepDelay) then
+                            break
+                        end
+                        task.wait(0.01)
+                    end
+                else
+                    task.wait(0.18)
+                end
+            end
+
+            holdActive = false
+            if holdConn then pcall(function() holdConn:Disconnect() end) end
+            if animConn then pcall(function() animConn:Disconnect() end) end
+
+            if YukiChain.AllForward then
+                if hrp and hrp.Parent then
+                    hrp.CFrame = CFrame.lookAt(hrp.Position, hrp.Position + fwdXZ)
+                end
+                if cam and oldCamCF then
+                    local restorePos = hrp.Position + oldCamOffset
+                    local restoreCF = CFrame.lookAt(restorePos, restorePos + oldCamLook)
+                    cam.CFrame = restoreCF
+                    ycSendClientCF(fwdXZ, restoreCF)
+                    cam.CameraType = oldCamType
+                end
+                if hum and oldAutoRotate ~= nil then
+                    hum.AutoRotate = oldAutoRotate
+                end
+            end
+
+            ycRestore = nil
+            YukiChain.Running = false
+        end)
+    end
+
+    _G._EvoYukiRunBreakThrough = ycRunChain
+
+    Library:CreateToggle(YukimiyaChainSection, {
+        Name = "4x Break Through Chain",
+        Default = false,
+        Callback = function(v) YukiChain.Enabled = v end
+    })
+    Library:CreateToggle(YukimiyaChainSection, {
+        Name = "All Forward",
+        Default = true,
+        Callback = function(v) YukiChain.AllForward = v end
+    })
+    Library:CreateToggle(YukimiyaChainSection, {
+        Name = "Only In Awakening",
+        Default = true,
+        Callback = function(v) YukiChain.OnlyAwk = v end
+    })
+    Library:CreateDropdown(YukimiyaChainSection, {
+        Name = "Chain Order",
+        Options = { "F -> L -> R -> B", "F -> R -> L -> B", "L -> R -> F -> B", "R -> L -> F -> B" },
+        Default = "F -> L -> R -> B",
+        Callback = function(v) YukiChain.Preset = v end
+    })
+    Library:CreateSlider(YukimiyaChainSection, {
+        Name = "Step Delay",
+        Min = 0.22,
+        Max = 0.35,
+        Default = 0.22,
+        Step = 0.01,
+        Suffix = "s",
+        Callback = function(v) YukiChain.StepDelay = v end
+    })
+    Library:CreateKeybind(YukimiyaChainSection, {
+        Name = "Break Through Key",
+        Default = Enum.KeyCode.X,
+        Mode = "Toggle",
+        ManualWatermark = true,
+        Callback = function(active)
+            if active then
+                ycRunChain()
+            end
+        end
+    })
+
+    local YukimiyaScrewSection = Library:CreateSection(YukimiyaCat, "Sword Screw", "right")
+    local YukiScrew = {
+        Enabled = false,
+        VariantDelay = 0.50,
+        Running = false,
+    }
+
+    local function ysIsYukiBase(char)
+        if not char or char:GetAttribute("FlowActive") == true then return false end
+        local st = char:FindFirstChild("state")
+        local sv = st and st:FindFirstChild("style")
+        if sv and string.lower(tostring(sv.Value)) == "yukimiya" then return true end
+        local pStyle = Player:GetAttribute("style")
+        return pStyle ~= nil and string.lower(tostring(pStyle)) == "yukimiya"
+    end
+
+    AzlLife.Connect(UserInputService.InputBegan, function(input, gp)
+        if gp or not YukiScrew.Enabled or YukiScrew.Running or AutoLineUps.IsExecuting then return end
+        if input.KeyCode ~= Enum.KeyCode.One then return end
+        local char = Player.Character
+        if not char or not ycHasBall(char) or not ysIsYukiBase(char) then return end
+
+        YukiScrew.Running = true
+        local tClick1 = os.clock()
+        AzlLife.Spawn(function()
+            local armed = false
+            while (os.clock() - tClick1) < 0.75 do
+                if Player.Character ~= char or not char.Parent or not YukiScrew.Enabled then break end
+                if char:GetAttribute("canReuse") == "skill1" then
+                    armed = true
+                end
+                if armed and (os.clock() - tClick1) >= YukiScrew.VariantDelay then
+                    break
+                end
+                task.wait(0.01)
+            end
+            if armed and YukiScrew.Enabled and char and char.Parent and char:GetAttribute("canReuse") == "skill1" then
+                pcall(function()
+                    NET:FireServer(buffer.fromstring(buffers["base"]), { { "skill1" } })
+                end)
+            end
+            task.wait(0.25)
+            YukiScrew.Running = false
+        end)
+    end)
+
+    Library:CreateToggle(YukimiyaScrewSection, {
+        Name = "Auto Sword Screw Variant",
+        Default = false,
+        Callback = function(v)
+            YukiScrew.Enabled = v
+            SafeNotify("Auto Sword Screw " .. (v and "Enabled" or "Disabled"), 2, v and "Enable" or "Disable")
+        end
+    })
+
+    Library:CreateSlider(YukimiyaScrewSection, {
+        Name = "Variant Delay",
+        Min = 0.35,
+        Max = 0.60,
+        Default = 0.50,
+        Step = 0.01,
+        Suffix = "s",
+        Callback = function(v) YukiScrew.VariantDelay = v end
+    })
 end
 
 do
@@ -13581,6 +14905,83 @@ do
         })
     end
 end
+do
+    local GagamaruCat = Window:CreateCategory(PlayerTab, "Gagamaru")
+    local GagamaruSection = Library:CreateSection(GagamaruCat, "Distance Increase", "left")
+    local GagamaruFlowSection = Library:CreateSection(GagamaruCat, "Auto Flow Moves", "right")
+
+    MoveBuff.Create(GagamaruSection, {
+        name = "Scorpion Distance Increase",
+        animIds = { "126121761510176" },
+        delay = 0.1,
+        duration = 0.45,
+        maxDistance = 12,
+        defaultDistance = 6.0,
+        useMovement = true,
+    })
+
+    MoveBuff.Create(GagamaruSection, {
+        name = "Diving Header Distance Increase",
+        animIds = { "91506202951715" },
+        delay = 0.1,
+        duration = 0.5,
+        maxDistance = 10,
+        defaultDistance = 4.0,
+        useMovement = true,
+    })
+
+    local GagamaruFlowSave
+    GagamaruFlowSave = {
+        enabled = false,
+        autoShachioko = false,
+        autoPerfectSave = false,
+        ownGoalboxOnly = true,
+        targetTeam = "enemy",
+        minBallSpeed = 35,
+        isSupported = function(style)
+            return style == "gagamaru"
+        end,
+        performDefense = function(ball, myPos, inOwnGoalbox, ctx)
+            local char = Player.Character
+            if not char then return false end
+            if char:GetAttribute("FlowActive") ~= true and not IsInFlow() then return false end
+            local skillToUse = nil
+            if GagamaruFlowSave.autoPerfectSave and not IsSkillOnCooldown("skill4") then
+                skillToUse = "skill4"
+            elseif GagamaruFlowSave.autoShachioko and not IsSkillOnCooldown("skill5") then
+                skillToUse = "skill5"
+            end
+            if not skillToUse then return false end
+            pcall(function()
+                NET:FireServer(buffer.fromstring(buffers["base"]), { { skillToUse } })
+            end)
+            return true
+        end,
+    }
+    AutoDefensive.Register(GagamaruFlowSave)
+
+    Library:CreateToggle(GagamaruFlowSection, {
+        Name = "Auto Shachioko",
+        Default = false,
+        Callback = function(v)
+            GagamaruFlowSave.autoShachioko = v
+            GagamaruFlowSave.enabled = GagamaruFlowSave.autoShachioko or GagamaruFlowSave.autoPerfectSave
+            AutoDefensive.CheckAnyEnabled()
+            SafeNotify("Auto Shachioko " .. (v and "Enabled" or "Disabled"), 2, v and "Enable" or "Disable")
+        end
+    })
+
+    Library:CreateToggle(GagamaruFlowSection, {
+        Name = "Auto Perfect Save",
+        Default = false,
+        Callback = function(v)
+            GagamaruFlowSave.autoPerfectSave = v
+            GagamaruFlowSave.enabled = GagamaruFlowSave.autoShachioko or GagamaruFlowSave.autoPerfectSave
+            AutoDefensive.CheckAnyEnabled()
+            SafeNotify("Auto Perfect Save " .. (v and "Enabled" or "Disabled"), 2, v and "Enable" or "Disable")
+        end
+    })
+end
 
 do
     local NelIsagiCat = Window:CreateCategory(PlayerTab, "Nel Isagi")
@@ -14688,6 +16089,19 @@ do
         table.insert(StyleIndicator.Connections, AzlLife.Connect(Players.PlayerRemoving, function(plr)
             StyleIndicator.RemovePlayer(plr)
         end))
+        local lastEspTick = 0
+        table.insert(StyleIndicator.Connections, AzlLife.Connect(RunService.Heartbeat, function()
+            if not ESPCamera or not StyleIndicator.Enabled then return end
+            if _G._EvoLagFixActive then
+                local now = os.clock()
+                if (now - lastEspTick) < 0.033 then return end
+                lastEspTick = now
+            end
+            local camPos = ESPCamera.CFrame.Position
+            for _, cache in pairs(StyleIndicator.Cache) do
+                StyleIndicator.UpdatePlayer(cache, camPos)
+            end
+        end))
         SafeNotify("Indicators Enabled", 2, "Enable")
     end
 
@@ -14961,6 +16375,7 @@ do
             task.wait(0.5)
             if SelfChams.Enabled then SelfChams.Apply() end
         end)
+        if SelfChams.Cache._selfHeartbeat then SelfChams.Cache._selfHeartbeat:Disconnect(); SelfChams.Cache._selfHeartbeat = nil end
         SelfChams.Cache._selfHeartbeat = AzlLife.Connect(RunService.RenderStepped, function()
             if SelfChams.Enabled then
                 SelfChams
@@ -14978,17 +16393,10 @@ do
             pcall(function() SelfChams.Cache.charAdded:Disconnect() end)
             SelfChams.Cache.charAdded = nil
         end
+        if SelfChams.Cache._selfHeartbeat then SelfChams.Cache._selfHeartbeat:Disconnect(); SelfChams.Cache._selfHeartbeat = nil end
         SafeNotify("Self Chams Disabled", 2, "Disable")
     end
 
-    AzlLife.Connect(RunService.Heartbeat, function()
-        if not ESPCamera then return end
-        if not StyleIndicator.Enabled then return end
-        local camPos = ESPCamera.CFrame.Position
-        for _, cache in pairs(StyleIndicator.Cache) do
-            StyleIndicator.UpdatePlayer(cache, camPos)
-        end
-    end)
 
     Library:CreateToggle(ESPSection, {
         Name = "Indicators",
@@ -15559,6 +16967,400 @@ do
 
     _G.__UIKeybind = UIKeybind
 end
+
+do
+    local section = Library:CreateSection(MiscCat, "Lag Fix", "left")
+    local Lighting = game:GetService("Lighting")
+    local state = {enabled = false, preset = "Balanced", generation = 0, changes = {}, conn = nil, removing = nil}
+    local fx = {ParticleEmitter=true, Trail=true, Beam=true, Fire=true, Smoke=true, Sparkles=true, PointLight=true, SpotLight=true, SurfaceLight=true, BloomEffect=true, BlurEffect=true, DepthOfFieldEffect=true, SunRaysEffect=true, ColorCorrectionEffect=true}
+    local function set(obj, key, value)
+        pcall(function()
+            local props = state.changes[obj]
+            if not props then props = {}; state.changes[obj] = props end
+            local entry = props[key]
+            if not entry then entry = {original = obj[key]}; props[key] = entry end
+            obj[key] = value
+            entry.last = obj[key]
+        end)
+    end
+    local function protected(inst)
+        if AzlLife.Objects[inst] then return true end
+        local p = inst
+        while p and p ~= Workspace do
+            if AzlLife.Objects[p] or p.Name == "Ball" or p.Name == "Football" or p.Name == "barriar" or p.Name == "characters" or p.Name == "Goals" or p.Name == "Goal" then return true end
+            p = p.Parent
+        end
+        return false
+    end
+    local function strip(inst)
+        if not state.enabled or not inst.Parent or protected(inst) then return end
+        if fx[inst.ClassName] then set(inst,"Enabled",false)
+        elseif inst:IsA("BasePart") then
+            set(inst,"CastShadow",false)
+            if state.preset ~= "Light" and inst.Material ~= Enum.Material.Neon then
+                set(inst,"Material",Enum.Material.SmoothPlastic); set(inst,"Reflectance",0)
+            end
+        elseif state.preset == "Potato" and (inst:IsA("Decal") or inst:IsA("Texture")) then
+            local n = inst.Name:lower()
+            if not n:find("line",1,true) and not n:find("field",1,true) and not n:find("grass",1,true) then set(inst,"Transparency",1) end
+        end
+    end
+    local function stop()
+        state.enabled = false; state.generation += 1
+        _G._EvoLagFixActive = false
+        if state.conn then state.conn:Disconnect(); state.conn = nil end
+        if state.removing then state.removing:Disconnect(); state.removing = nil end
+        for obj, props in pairs(state.changes) do
+            for key, entry in pairs(props) do
+                pcall(function() if obj[key] == entry.last then obj[key] = entry.original end end)
+            end
+        end
+        table.clear(state.changes)
+    end
+    local function start()
+        stop(); state.enabled = true; _G._EvoLagFixActive = true
+        local g = state.generation
+        set(Lighting,"GlobalShadows",false)
+        if state.preset ~= "Light" then
+            set(Lighting,"EnvironmentDiffuseScale",0); set(Lighting,"EnvironmentSpecularScale",0)
+            pcall(function() set(settings().Rendering,"QualityLevel",Enum.QualityLevel.Level01) end)
+        end
+        local queue, queued, head, tail = {}, {}, 1, 0
+        local function enqueue(inst)
+            if not queued[inst] then
+                queued[inst] = true
+                tail = tail + 1
+                queue[tail] = inst
+            end
+        end
+        state.conn = AzlLife.Connect(Workspace.DescendantAdded,function(inst)
+            if state.enabled and g == state.generation then enqueue(inst) end
+        end)
+        state.removing = AzlLife.Connect(Workspace.DescendantRemoving,function(inst)
+            local props = state.changes[inst]
+            if props then
+                for key, entry in pairs(props) do
+                    pcall(function() if inst[key] == entry.last then inst[key] = entry.original end end)
+                end
+                state.changes[inst] = nil
+            end
+        end)
+        for _, child in ipairs(Workspace:GetChildren()) do enqueue(child) end
+        for _, child in ipairs(Lighting:GetChildren()) do enqueue(child) end
+        AzlLife.Spawn(function()
+            while state.enabled and g == state.generation do
+                local started = os.clock()
+                local count = 0
+                while head <= tail and count < 32 and os.clock() - started < 0.001 do
+                    local inst = queue[head]
+                    queue[head] = nil
+                    head = head + 1
+                    queued[inst] = nil
+                    if inst.Parent and not protected(inst) then
+                        strip(inst)
+                        for _, child in ipairs(inst:GetChildren()) do enqueue(child) end
+                    end
+                    count = count + 1
+                end
+                if head > tail then
+                    head, tail = 1, 0
+                    task.wait(0.10)
+                else
+                    RunService.Heartbeat:Wait()
+                end
+            end
+        end)
+    end
+    AzlLife.RegisterStop(stop)
+    Library:CreateToggle(section,{Name="Enable Lag Fix",Default=false,Callback=function(v) if v then start() else stop() end end})
+    Library:CreateDropdown(section,{Name="Preset",Options={"Light","Balanced","Potato"},Default="Balanced",Callback=function(v) state.preset=v; if state.enabled then start() end end})
+end
+
+if IS_MOBILE then
+    AzlLife.RegisterStop(function()
+        _G._EvoMobileActionBtns = nil
+        _G._EvoLockMobileButtons = nil
+        _G._EvoMobileActionSize = nil
+    end)
+    local MiscMobileSection = Library:CreateSection(MiscCat, "Mobile Settings", "left")
+    local MobileCfg = {
+        LockMenuButton = true,
+        DoubleTapMenu = false,
+        LockActionButtons = true,
+        MenuSize = 50,
+        MenuTransparency = 0.2,
+        MenuPreset = "Top Left",
+        ActionSize = 62,
+    }
+    local MENU_PRESETS = {
+        ["Top Left"] = UDim2.new(0, 14, 0, 62),
+        ["Top Center"] = UDim2.new(0.5, -25, 0, 14),
+        ["Top Right"] = UDim2.new(1, -66, 0, 62),
+        ["Mid Left"] = UDim2.new(0, 14, 0.45, -25),
+        ["Mid Right"] = UDim2.new(1, -66, 0.45, -25),
+    }
+    local patchedMenuBtn = nil
+    local btMobileBtn = nil
+
+    local function clampAbs(sg, btn, absX, absY)
+        local ss = sg.AbsoluteSize
+        local bs = btn.AbsoluteSize
+        return math.clamp(absX, 6, math.max(6, ss.X - bs.X - 6)),
+            math.clamp(absY, 6, math.max(6, ss.Y - bs.Y - 6))
+    end
+
+    local function bindSafeMobileBtn(sg, container, interactBtn, isLockedFn, requireDoubleTapFn, onTap)
+        local tracked = nil
+        local dragStart = nil
+        local startAbs = nil
+        local wasDragged = false
+        local lastTap = 0
+
+        AzlLife.Connect(interactBtn.InputBegan, function(input)
+            if input.UserInputType ~= Enum.UserInputType.Touch and input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+            if tracked ~= nil then return end
+            tracked = input
+            wasDragged = false
+            dragStart = Vector2.new(input.Position.X, input.Position.Y)
+            startAbs = container.AbsolutePosition
+        end)
+
+        AzlLife.Connect(UserInputService.InputChanged, function(input)
+            if input ~= tracked then return end
+            if input.UserInputType ~= Enum.UserInputType.Touch and input.UserInputType ~= Enum.UserInputType.MouseMovement then return end
+            if isLockedFn and isLockedFn() then return end
+            local delta = Vector2.new(input.Position.X, input.Position.Y) - dragStart
+            if delta.Magnitude > 14 then
+                wasDragged = true
+                local cx, cy = clampAbs(sg, container, startAbs.X + delta.X, startAbs.Y + delta.Y)
+                container.AnchorPoint = Vector2.new(0, 0)
+                container.Position = UDim2.fromOffset(cx, cy)
+            end
+        end)
+
+        AzlLife.Connect(UserInputService.InputEnded, function(input)
+            if input ~= tracked then return end
+            tracked = nil
+            if not wasDragged then
+                local pos = input.Position
+                local bp = container.AbsolutePosition
+                local bs = container.AbsoluteSize
+                if pos.X >= (bp.X - 10) and pos.X <= (bp.X + bs.X + 10) and pos.Y >= (bp.Y - 10) and pos.Y <= (bp.Y + bs.Y + 10) then
+                    if requireDoubleTapFn and requireDoubleTapFn() then
+                        local now = os.clock()
+                        if (now - lastTap) <= 0.38 then
+                            lastTap = 0
+                            if onTap then AzlLife.Spawn(onTap) end
+                        else
+                            lastTap = now
+                        end
+                    else
+                        if onTap then AzlLife.Spawn(onTap) end
+                    end
+                end
+            end
+            wasDragged = false
+        end)
+    end
+
+    local function applyMenuStyle()
+        if not patchedMenuBtn or not patchedMenuBtn.Parent then return end
+        patchedMenuBtn.Size = UDim2.fromOffset(MobileCfg.MenuSize, MobileCfg.MenuSize)
+        patchedMenuBtn.BackgroundTransparency = MobileCfg.MenuTransparency
+    end
+
+    local function applyMenuPos(preset)
+        MobileCfg.MenuPreset = preset
+        if not patchedMenuBtn or not patchedMenuBtn.Parent then return end
+        local pos = MENU_PRESETS[preset]
+        if pos then
+            patchedMenuBtn.AnchorPoint = Vector2.new(0, 0)
+            patchedMenuBtn.Position = pos
+        end
+    end
+
+    local function patchMenuButton()
+        local btn = Window and Window.MobileButton
+        if not btn or not btn.Parent then return end
+        local sg = btn:FindFirstAncestorOfClass("ScreenGui")
+        if not sg then return end
+        for _, ch in ipairs(btn:GetChildren()) do
+            if ch:IsA("TextButton") then ch:Destroy() end
+        end
+        local safeInteract = AzlLife.New("TextButton")
+        safeInteract.Name = "SafeMobileInteract"
+        safeInteract.Size = UDim2.fromScale(1, 1)
+        safeInteract.BackgroundTransparency = 1
+        safeInteract.Text = ""
+        safeInteract.ZIndex = 105
+        safeInteract.Active = true
+        safeInteract.AutoButtonColor = false
+        safeInteract.Parent = btn
+
+        patchedMenuBtn = btn
+        applyMenuStyle()
+        bindSafeMobileBtn(
+            sg,
+            btn,
+            safeInteract,
+            function() return MobileCfg.LockMenuButton end,
+            function() return MobileCfg.DoubleTapMenu end,
+            function()
+                if Window and Window.Toggle then Window:Toggle() end
+            end
+        )
+    end
+
+    AzlLife.Defer(patchMenuButton)
+
+    local function setBreakThroughMobileBtn(v)
+        if v and not btMobileBtn then
+            local sg = AzlLife.New("ScreenGui")
+            sg.Name = "MobileBtn_BreakThrough"
+            sg.ResetOnSpawn = false
+            sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+            sg.DisplayOrder = 100
+            sg.Parent = Player:WaitForChild("PlayerGui")
+
+            local fr = AzlLife.New("Frame")
+            fr.Size = UDim2.fromOffset(MobileCfg.ActionSize, MobileCfg.ActionSize)
+            fr.Position = UDim2.new(0.82, 0, 0.38, 0)
+            fr.BackgroundColor3 = Color3.fromRGB(20, 20, 26)
+            fr.BackgroundTransparency = 0.25
+            fr.BorderSizePixel = 0
+            fr.Active = true
+            fr.Parent = sg
+
+            local cr = AzlLife.New("UICorner")
+            cr.CornerRadius = UDim.new(0, 12)
+            cr.Parent = fr
+
+            local st = AzlLife.New("UIStroke")
+            st.Color = Color3.fromRGB(255, 134, 35)
+            st.Thickness = 2
+            st.Transparency = 0.35
+            st.Parent = fr
+
+            local tb = AzlLife.New("TextButton")
+            tb.Size = UDim2.fromScale(1, 1)
+            tb.BackgroundTransparency = 1
+            tb.Text = "Break Through"
+            tb.TextColor3 = Color3.fromRGB(255, 255, 255)
+            tb.Font = Enum.Font.GothamBold
+            tb.TextSize = 11
+            tb.TextWrapped = true
+            tb.Active = true
+            tb.AutoButtonColor = false
+            tb.Parent = fr
+
+            bindSafeMobileBtn(
+                sg,
+                fr,
+                tb,
+                function() return MobileCfg.LockActionButtons end,
+                nil,
+                function()
+                    fr.BackgroundColor3 = Color3.fromRGB(45, 135, 80)
+                    if _G._EvoYukiRunBreakThrough then _G._EvoYukiRunBreakThrough() end
+                    AzlLife.Delay(0.18, function()
+                        if fr and fr.Parent then fr.BackgroundColor3 = Color3.fromRGB(20, 20, 26) end
+                    end)
+                end
+            )
+            btMobileBtn = { GUI = sg, Frame = fr }
+        elseif not v and btMobileBtn then
+            pcall(function() btMobileBtn.GUI:Destroy() end)
+            btMobileBtn = nil
+        end
+    end
+
+    Library:CreateToggle(MiscMobileSection, {
+        Name = "Lock Menu Button",
+        Default = true,
+        Callback = function(v) MobileCfg.LockMenuButton = v end
+    })
+
+    Library:CreateToggle(MiscMobileSection, {
+        Name = "Double-Tap To Open Menu",
+        Default = false,
+        Callback = function(v) MobileCfg.DoubleTapMenu = v end
+    })
+
+    Library:CreateDropdown(MiscMobileSection, {
+        Name = "Menu Button Position",
+        Options = { "Top Left", "Top Center", "Top Right", "Mid Left", "Mid Right" },
+        Default = "Top Left",
+        Callback = function(v) applyMenuPos(v) end
+    })
+
+    Library:CreateSlider(MiscMobileSection, {
+        Name = "Menu Button Size",
+        Min = 40,
+        Max = 80,
+        Default = 50,
+        Step = 2,
+        Suffix = "px",
+        Callback = function(v)
+            MobileCfg.MenuSize = v
+            applyMenuStyle()
+        end
+    })
+
+    Library:CreateSlider(MiscMobileSection, {
+        Name = "Menu Button Transparency",
+        Min = 0,
+        Max = 80,
+        Default = 20,
+        Step = 5,
+        Suffix = "%",
+        Callback = function(v)
+            MobileCfg.MenuTransparency = v / 100
+            applyMenuStyle()
+        end
+    })
+
+    _G._EvoLockMobileButtons = MobileCfg.LockActionButtons
+    _G._EvoMobileActionSize = MobileCfg.ActionSize
+
+    Library:CreateToggle(MiscMobileSection, {
+        Name = "Lock Mobile Action Buttons",
+        Default = true,
+        Callback = function(v)
+            MobileCfg.LockActionButtons = v
+            _G._EvoLockMobileButtons = v
+        end
+    })
+
+    Library:CreateSlider(MiscMobileSection, {
+        Name = "Action Button Size",
+        Min = 45,
+        Max = 85,
+        Default = 62,
+        Step = 2,
+        Suffix = "px",
+        Callback = function(v)
+            MobileCfg.ActionSize = v
+            _G._EvoMobileActionSize = v
+            if btMobileBtn and btMobileBtn.Frame and btMobileBtn.Frame.Parent then
+                btMobileBtn.Frame.Size = UDim2.fromOffset(v, v)
+            end
+            if _G._EvoMobileActionBtns then
+                for _, mb in ipairs(_G._EvoMobileActionBtns) do
+                    if mb and mb.Frame and mb.Frame.Parent then
+                        mb.Frame.Size = UDim2.fromOffset(v, v)
+                    end
+                end
+            end
+        end
+    })
+
+    Library:CreateToggle(MiscMobileSection, {
+        Name = "Break Through Mobile Button",
+        Default = false,
+        Callback = function(v) setBreakThroughMobileBtn(v) end
+    })
+end
+
 
 local Crosshair = {
     Enabled       = false,
