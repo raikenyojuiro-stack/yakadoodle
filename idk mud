@@ -7,9 +7,184 @@ if game.PlaceId == 139609232261520 then
     loadstring(game:HttpGet("https://raw.githubusercontent.com/ghostofcelleron/Celeron/refs/heads/main/hgghhghghhgg"))()
 else
 
+-- Celeron reload lifecycle: only resources allocated by this bundled script.
+local CeleronLife = (function()
+    local env = getgenv and getgenv() or _G
+    local previous = env.CeleronLifecycle
+    if previous then
+        if type(previous.Unload) ~= "function" then
+            warn("[Celeron] Unknown previous lifecycle; rejoin before reloading.")
+            return nil
+        end
+        local ok, clean = pcall(previous.Unload)
+        if not ok or clean ~= true then
+            warn("[Celeron] Previous instance requires a rejoin; reload cancelled.")
+            return nil
+        end
+    elseif game:GetService("CoreGui"):FindFirstChild("dark_UI") then
+        warn("[Celeron] Existing untracked UI detected; rejoin once before installing reload support.")
+        return nil
+    end
+    local life = {Active=true, Boot=coroutine.running(), Connections={}, Threads={}, Objects={}, Tracks={}, Tweens={}, Bindings={}, Keys={}, Properties={}, Unsafe={}}
+    local nativeTask = task
+    local nativeNew = Instance.new
+    local pack, unpack = table.pack, table.unpack
+    local remoteSeen = env.CeleronStartupRemoteSeen or {}
+    env.CeleronStartupRemoteSeen = remoteSeen
+    function life.Run(fn, ...)
+        if not life.Active then return end
+        local thread = coroutine.running()
+        life.Threads[thread] = (life.Threads[thread] or 0) + 1
+        local result = pack(pcall(fn, ...))
+        if life.Threads[thread] then
+            local count = life.Threads[thread] - 1
+            life.Threads[thread] = count > 0 and count or nil
+        end
+        if not result[1] then error(result[2], 0) end
+        return unpack(result, 2, result.n)
+    end
+    function life.Connect(signal, fn)
+        local c = signal:Connect(function(...) return life.Run(fn, ...) end)
+        if life.Active then
+            life.Connections[c] = true
+            life.ConnectionCount = (life.ConnectionCount or 0) + 1
+            if life.ConnectionCount % 128 == 0 then
+                for connection in pairs(life.Connections) do
+                    if not connection.Connected then life.Connections[connection] = nil end
+                end
+            end
+        else c:Disconnect() end
+        return c
+    end
+    local function schedule(mode, seconds, fn, ...)
+        if not life.Active then return end
+        local args = pack(...)
+        local thread = coroutine.create(function()
+            local me = coroutine.running()
+            life.Threads[me] = nil
+            return life.Run(fn, unpack(args, 1, args.n))
+        end)
+        life.Threads[thread] = 1
+        if mode == "delay" then nativeTask.delay(seconds, thread)
+        elseif mode == "defer" then nativeTask.defer(thread)
+        else nativeTask.spawn(thread) end
+        return thread
+    end
+    function life.Spawn(fn, ...) return schedule("spawn", nil, fn, ...) end
+    function life.Defer(fn, ...) return schedule("defer", nil, fn, ...) end
+    function life.Delay(seconds, fn, ...) return schedule("delay", seconds, fn, ...) end
+    function life.Cancel(thread)
+        if thread then life.Threads[thread] = nil; if coroutine.status(thread) ~= "dead" then nativeTask.cancel(thread) end end
+    end
+    local function own(obj)
+        life.Objects[obj] = true
+        obj.Destroying:Connect(function() life.Objects[obj] = nil end)
+        return obj
+    end
+    function life.New(...) return own(nativeNew(...)) end
+    function life.Clone(obj) return own(obj:Clone()) end
+    function life.Animation(owner, ...)
+        local track = owner:LoadAnimation(...)
+        life.Tracks[track] = true
+        track.Destroying:Connect(function() life.Tracks[track] = nil end)
+        return track
+    end
+    function life.Tween(service, ...)
+        local tween = service:Create(...)
+        life.Tweens[tween] = true
+        tween.Completed:Once(function() life.Tweens[tween] = nil end)
+        return tween
+    end
+    function life.Bind(service, name, priority, fn)
+        service:BindToRenderStep(name, priority, function(...) return life.Run(fn, ...) end)
+        life.Bindings[name] = service
+    end
+    function life.Unbind(service, name)
+        service:UnbindFromRenderStep(name)
+        life.Bindings[name] = nil
+    end
+    function life.Key(vim, down, key, ...)
+        vim:SendKeyEvent(down, key, ...)
+        if down then life.Keys[key] = vim else life.Keys[key] = nil end
+    end
+    -- Record only properties this script writes, and restore only if still equal
+    -- to our last write. No blanket character reset or movement teleport.
+    function life.Set(obj, key, value)
+        if not life.Objects[obj] then
+            local props = life.Properties[obj]
+            if not props then props = {}; life.Properties[obj] = props end
+            local old = props[key]
+            local current = obj[key]
+            if not old then old = {original=current}; props[key] = old
+            elseif current ~= old.last then old.original = current end
+            obj[key] = value
+            old.last = obj[key]
+        else obj[key] = value end
+    end
+    function life.RequireRestart(reason) life.Unsafe[reason] = true end
+    function life.RemoteOnce(url, ...)
+        if remoteSeen[url] then return end
+        remoteSeen[url] = true
+        -- Existing external startup scripts are not owned by this lifecycle.
+        return loadstring(game:HttpGet(url, ...))()
+    end
+    function life.Unload()
+        if life.Unloading then return false end
+        if not life.Active then return not life.RequiresRestart end
+        life.Unloading = true
+        life.Active = false
+        local current = coroutine.running()
+        local failures = 0
+        local function attempt(fn, ...)
+            local ok, err = pcall(fn, ...)
+            if not ok then failures = failures + 1; warn("[Celeron] Cleanup: " .. tostring(err)) end
+        end
+        for c in pairs(life.Connections) do attempt(function() c:Disconnect() end) end
+        for name, service in pairs(life.Bindings) do attempt(function() service:UnbindFromRenderStep(name) end) end
+        if life.Boot and life.Boot ~= current and coroutine.status(life.Boot) == "suspended" then attempt(nativeTask.cancel, life.Boot) end
+        for thread in pairs(life.Threads) do
+            if thread ~= current and coroutine.status(thread) == "suspended" then attempt(nativeTask.cancel, thread) end
+        end
+        for key, vim in pairs(life.Keys) do attempt(function() vim:SendKeyEvent(false, key, false, game) end) end
+        for tween in pairs(life.Tweens) do attempt(function() tween:Cancel(); tween:Destroy() end) end
+        for track in pairs(life.Tracks) do pcall(function() track:Stop(0); track:Destroy() end) end
+        -- Restore external objects before destroying owned character clones/attachments.
+        for obj, props in pairs(life.Properties) do
+            for key, entry in pairs(props) do
+                pcall(function() if obj[key] == entry.last then obj[key] = entry.original end end)
+            end
+        end
+        for obj in pairs(life.Objects) do pcall(function() obj:Destroy() end) end
+        for _, set in ipairs({life.Connections,life.Threads,life.Objects,life.Tracks,life.Tweens,life.Bindings,life.Keys,life.Properties}) do table.clear(set) end
+        life.Boot = nil
+        -- These state containers belong to Celeron; do not reuse stale listeners.
+        if env.AutoStealState == life.AutoStealState then env.AutoStealState = nil end
+        if env.MobileKeySystem == life.MobileKeySystem then env.MobileKeySystem = nil end
+        if life.AutoBreakUsed then
+            env.AutoBreakServerConnection = nil; env.AutoBreakServerEnabled = false; env.DemonContractActive = false
+        end
+        if _G.clear_trajectory_lines == life.ClearTrajectory then _G.clear_trajectory_lines = nil end
+        if _G.st_set_autotop_bind == life.TopBind then _G.st_set_autotop_bind = nil end
+        life.RequiresRestart = failures > 0 or next(life.Unsafe) ~= nil
+        life.Unloading = false
+        if life.RequiresRestart then
+            for reason in pairs(life.Unsafe) do warn("[Celeron] Rejoin required: " .. reason) end
+            warn("[Celeron] Bundled cleanup finished, but a clean reload cannot be guaranteed.")
+            return false
+        end
+        if env.CeleronLifecycle == life then env.CeleronLifecycle = nil end
+        print("[Celeron] Previous bundled instance unloaded.")
+        return true
+    end
+    env.CeleronLifecycle = life
+    return life
+end)()
+if not CeleronLife then return end
+
 -- Daffy UI bundled with the menu hotkey fixed to LEFT CTRL.
 -- This avoids loading an unmodified remote UI library that may restore the old key.
 local ui = loadstring([==[
+return function(CeleronLife)
 --made by daffy734 you NERD, get out of here
 
 print("🎨 Daffy's UI: ver 1.17.4")
@@ -27,7 +202,7 @@ for _,v in pairs(location:GetChildren()) do
 	end
 end
 
-local dark_UI = Instance.new("ScreenGui")
+local dark_UI = CeleronLife.New("ScreenGui")
 dark_UI.Name = "dark_UI"
 dark_UI.ResetOnSpawn = false
 dark_UI.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
@@ -75,9 +250,9 @@ function Library:Create(config)
 
 	-- key stuff
 
-	task.spawn(function()
+	CeleronLife.Spawn(function()
 		if config.Key then
-			local mainKey = Instance.new("Frame")
+			local mainKey = CeleronLife.New("Frame")
 			mainKey.Name = "main"
 			if config.ThemeGradient then
 				mainKey.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
@@ -89,7 +264,7 @@ function Library:Create(config)
 			mainKey.Position = UDim2.new(0.5, 0, 0.5, 0)
 			mainKey.Size = UDim2.fromOffset(350, 170)
 
-			local bgGrad = Instance.new("UIGradient")
+			local bgGrad = CeleronLife.New("UIGradient")
 			bgGrad.Rotation = 90
 			if config.ThemeGradient then
 				bgGrad.Color = ColorSequence.new(config.ThemeColor, config.ThemeGradient)
@@ -98,7 +273,7 @@ function Library:Create(config)
 			end
 			bgGrad.Parent = mainKey
 
-			local textboxKey = Instance.new("TextBox")
+			local textboxKey = CeleronLife.New("TextBox")
 			textboxKey.Name = "key"
 			textboxKey.Font = config.ThemeFont
 			textboxKey.Text = ""
@@ -112,19 +287,19 @@ function Library:Create(config)
 			textboxKey.Size = UDim2.fromOffset(300, 90)
 			textboxKey.Parent = mainKey
 
-			Instance.new("UICorner", textboxKey)
+			CeleronLife.New("UICorner", textboxKey)
 
-			local outline = Instance.new("UIStroke")
+			local outline = CeleronLife.New("UIStroke")
 			outline.Color = lighterColor
 			outline.Thickness = 2
-			outline.Transparency = 0.5
+			CeleronLife.Set(outline, "Transparency", 0.5)
 			outline.Parent = mainKey
-			local outgrad = Instance.new("UIGradient")
+			local outgrad = CeleronLife.New("UIGradient")
 			outgrad.Rotation = 110
 			outgrad.Color = ColorSequence.new(brightColor, darkerColor)
 			outgrad.Parent = outline
 
-			local title = Instance.new("TextLabel")
+			local title = CeleronLife.New("TextLabel")
 			title.Name = "title"
 			title.Font = config.ThemeFont
 			title.Text = windowName
@@ -137,7 +312,7 @@ function Library:Create(config)
 			title.Size = UDim2.fromOffset(83, 28)
 			title.Parent = mainKey
 
-			local copyLink = Instance.new("TextButton")
+			local copyLink = CeleronLife.New("TextButton")
 			copyLink.Name = "copy"
 			copyLink.Font = config.ThemeFont
 			copyLink.Text = ""
@@ -153,7 +328,7 @@ function Library:Create(config)
 			else
 				copyLink.BackgroundColor3 = config.ThemeColor
 			end
-			local copyLinkText = Instance.new("TextLabel")
+			local copyLinkText = CeleronLife.New("TextLabel")
 			copyLinkText.Font = config.ThemeFont
 			copyLinkText.Text = "Copy Linkvertise"
 			copyLinkText.TextColor3 = lighterColor
@@ -163,7 +338,7 @@ function Library:Create(config)
 			copyLinkText.Parent = copyLink
 			copyLink.Parent = mainKey
 
-			local bgGrad2 = Instance.new("UIGradient")
+			local bgGrad2 = CeleronLife.New("UIGradient")
 			bgGrad2.Rotation = 90
 			if config.ThemeGradient then
 				bgGrad2.Color = ColorSequence.new(config.ThemeColor, config.ThemeGradient)
@@ -172,13 +347,13 @@ function Library:Create(config)
 			end
 			bgGrad2.Parent = copyLink
 
-			copyLink.MouseButton1Up:Connect(function()
+			CeleronLife.Connect(copyLink.MouseButton1Up, function()
 				toClipboard("https://linkvertise.com/3251796/83SNJ1INhp1X?o=sharing")
 			end)
 
-			Instance.new("UICorner", copyLink)
+			CeleronLife.New("UICorner", copyLink)
 
-			local uICorner = Instance.new("UICorner")
+			local uICorner = CeleronLife.New("UICorner")
 			uICorner.Name = "uICorner"
 			uICorner.Parent = mainKey
 
@@ -186,7 +361,7 @@ function Library:Create(config)
 
 			local keyIndex = 1
 
-			textboxKey.FocusLost:Connect(function(enterPressed)
+			CeleronLife.Connect(textboxKey.FocusLost, function(enterPressed)
 				if not enterPressed then return end
 
 				local input = textboxKey.Text
@@ -211,7 +386,7 @@ function Library:Create(config)
 	local dragTween
 	local DRAG_SMOOTHNESS = 0.12 -- lower = smoother, higher = snappier
 
-	local main = Instance.new("Frame")
+	local main = CeleronLife.New("Frame")
 	main.Name = "main"
 	if config.ThemeGradient then
 		main.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
@@ -222,7 +397,7 @@ function Library:Create(config)
 	main.Position = UDim2.fromScale(0.244, 0.292)
 	main.Size = UDim2.fromOffset(488, 340)
 
-	local draggingSFX = Instance.new("Sound")
+	local draggingSFX = CeleronLife.New("Sound")
 	draggingSFX.Name = "draggingSFX"
 	draggingSFX.SoundId = "rbxassetid://5113213873"
 	draggingSFX.Volume = 0.06
@@ -230,7 +405,7 @@ function Library:Create(config)
 	draggingSFX.PlaybackSpeed = 0
 	draggingSFX.Parent = main
 
-	local bgGrad = Instance.new("UIGradient")
+	local bgGrad = CeleronLife.New("UIGradient")
 	bgGrad.Rotation = 90
 	if config.ThemeGradient then
 		bgGrad.Color = ColorSequence.new(config.ThemeColor, config.ThemeGradient)
@@ -239,17 +414,17 @@ function Library:Create(config)
 	end
 	bgGrad.Parent = main
 
-	local outline = Instance.new("UIStroke")
+	local outline = CeleronLife.New("UIStroke")
 	outline.Color = lighterColor
 	outline.Thickness = 2
-	outline.Transparency = 0.5
+	CeleronLife.Set(outline, "Transparency", 0.5)
 	outline.Parent = main
-	local outgrad = Instance.new("UIGradient")
+	local outgrad = CeleronLife.New("UIGradient")
 	outgrad.Rotation = 110
 	outgrad.Color = ColorSequence.new(brightColor, darkerColor)
 	outgrad.Parent = outline
 
-	local title = Instance.new("TextLabel")
+	local title = CeleronLife.New("TextLabel")
 	title.Name = "title"
 	title.Font = config.ThemeFont
 	title.Text = windowName
@@ -261,17 +436,17 @@ function Library:Create(config)
 	title.Size = UDim2.fromOffset(83, 28)
 	title.Parent = main
 
-	local uICorner = Instance.new("UICorner")
+	local uICorner = CeleronLife.New("UICorner")
 	uICorner.Name = "uICorner"
 	uICorner.Parent = main
 
-	local tabContainer = Instance.new("Frame")
+	local tabContainer = CeleronLife.New("Frame")
 	tabContainer.Name = "tabContainer"
 	tabContainer.BackgroundColor3 = darkerColor
 	tabContainer.Position = UDim2.fromScale(0.0342, 0.188)
 	tabContainer.Size = UDim2.fromOffset(454, 30)
 
-	local toggleBarButton = Instance.new("ImageButton")
+	local toggleBarButton = CeleronLife.New("ImageButton")
 	toggleBarButton.Name = "toggleBarButton"
 	toggleBarButton.Image = "rbxassetid://2418686949"
 	toggleBarButton.BackgroundColor3 = darkerColor
@@ -282,7 +457,7 @@ function Library:Create(config)
 	toggleBarButton.AutoButtonColor = false
 	toggleBarButton.Parent = main
 
-	local uICornerb = Instance.new("UICorner")
+	local uICornerb = CeleronLife.New("UICorner")
 	uICornerb.Name = "uICornerb"
 	uICornerb.CornerRadius = UDim.new(0, 6)
 	uICornerb.Parent = toggleBarButton
@@ -291,14 +466,14 @@ function Library:Create(config)
 		toggleBarButton.Visible = true
 		tabContainer.Size = UDim2.fromOffset(420, 30)
 
-		local TogHolder = Instance.new("Frame")
+		local TogHolder = CeleronLife.New("Frame")
 		TogHolder.Size = UDim2.new(0.4, 0, 0.06, 0)
 		TogHolder.Position = UDim2.new(1.02, 0, 0.02, 0)
 		TogHolder.BackgroundTransparency = 1
 		TogHolder.Visible = true
 		TogHolder.Parent = main
 
-		local uIListLayout = Instance.new("UIListLayout")
+		local uIListLayout = CeleronLife.New("UIListLayout")
 		uIListLayout.Name = "uIListLayout"
 		uIListLayout.Padding = UDim.new(0, 8)
 		uIListLayout.VerticalAlignment = Enum.VerticalAlignment.Top
@@ -306,18 +481,18 @@ function Library:Create(config)
 		uIListLayout.SortOrder = Enum.SortOrder.LayoutOrder
 		uIListLayout.Parent = TogHolder
 
-		toggleBarButton.MouseButton1Up:Connect(function()
+		CeleronLife.Connect(toggleBarButton.MouseButton1Up, function()
 			TogHolder.Visible = not TogHolder.Visible
 
 			if TogHolder.Visible == true then
-				TweenService:Create(toggleBarButton, TweenInfo.new(0.1), {Rotation = 180}):Play()
+				CeleronLife.Tween(TweenService, toggleBarButton, TweenInfo.new(0.1), {Rotation = 180}):Play()
 			else
-				TweenService:Create(toggleBarButton, TweenInfo.new(0.1), {Rotation = 0}):Play()
+				CeleronLife.Tween(TweenService, toggleBarButton, TweenInfo.new(0.1), {Rotation = 0}):Play()
 			end
 		end)
 
 		local function createToggleVis(name, val)
-			local rahh = Instance.new("TextLabel")
+			local rahh = CeleronLife.New("TextLabel")
 			rahh.Name = name
 			rahh.Text = " " .. name
 			rahh.Size = UDim2.new(1, 0, 1, 0)
@@ -333,7 +508,7 @@ function Library:Create(config)
 
 		local lastValues = {}
 
-		task.spawn(function()
+		CeleronLife.Spawn(function()
 			while task.wait() do
 				for name, value in pairs(toggless) do
 					if lastValues[name] ~= value then
@@ -356,25 +531,25 @@ function Library:Create(config)
 		end)
 	end
 
-	local uICorner1 = Instance.new("UICorner")
+	local uICorner1 = CeleronLife.New("UICorner")
 	uICorner1.Name = "uICorner1"
 	uICorner1.CornerRadius = UDim.new(0, 6)
 	uICorner1.Parent = tabContainer
 
-	local uIListLayout = Instance.new("UIListLayout")
+	local uIListLayout = CeleronLife.New("UIListLayout")
 	uIListLayout.Name = "uIListLayout"
 	uIListLayout.Padding = UDim.new(0, 8)
 	uIListLayout.FillDirection = Enum.FillDirection.Horizontal
 	uIListLayout.SortOrder = Enum.SortOrder.LayoutOrder
 	uIListLayout.Parent = tabContainer
 
-	local uIPadding = Instance.new("UIPadding")
+	local uIPadding = CeleronLife.New("UIPadding")
 	uIPadding.Name = "uIPadding"
 	uIPadding.PaddingLeft = UDim.new(0, 7)
 	uIPadding.PaddingTop = UDim.new(0, 4)
 	uIPadding.Parent = tabContainer
 
-	local clockLabel = Instance.new("TextLabel")
+	local clockLabel = CeleronLife.New("TextLabel")
 	clockLabel.Name = "clockLabel"
 	clockLabel.Font = config.ThemeFont
 	clockLabel.Text = "Time Open: 00:00"
@@ -386,7 +561,7 @@ function Library:Create(config)
 	clockLabel.Size = UDim2.fromOffset(100, 28)
 	clockLabel.Parent = main
 
-	local fps = Instance.new("TextLabel")
+	local fps = CeleronLife.New("TextLabel")
 	fps.Name = "fps counter"
 	fps.Font = config.ThemeFont
 	fps.Text = "FPS: ?"
@@ -398,7 +573,7 @@ function Library:Create(config)
 	fps.Size = UDim2.fromOffset(100, 28)
 	fps.Parent = main
 
-	local ping = Instance.new("TextLabel")
+	local ping = CeleronLife.New("TextLabel")
 	ping.Name = "fps counter"
 	ping.Font = config.ThemeFont
 	ping.Text = "PING: ?ms"
@@ -415,14 +590,14 @@ function Library:Create(config)
 	local ogPos = UDim2.new(0,0,0,0)
 
 	if UserInputService.TouchEnabled then
-		local mobileToggle = Instance.new("ImageButton")
+		local mobileToggle = CeleronLife.New("ImageButton")
 		mobileToggle.Image = "rbxassetid://401613236"
 		mobileToggle.Position = UDim2.new(0.687, 0, 0, 0)
 		mobileToggle.Size = UDim2.new(0.065, 0, 0.09, 0)
 		mobileToggle.BackgroundColor3 = config.ThemeColor
-		local roun = Instance.new("UICorner")
+		local roun = CeleronLife.New("UICorner")
 		roun.Parent = mobileToggle
-		local rat = Instance.new("UIAspectRatioConstraint")
+		local rat = CeleronLife.New("UIAspectRatioConstraint")
 		rat.Parent = mobileToggle
 		mobileToggle.Parent = dark_UI
 
@@ -430,12 +605,12 @@ function Library:Create(config)
 		local draggingMobile = false
 		local touchConnection
 
-		mobileToggle.InputBegan:Connect(function(input)
+		CeleronLife.Connect(mobileToggle.InputBegan, function(input)
 			if input.UserInputType == Enum.UserInputType.Touch then
 				holdStart = tick()
 				draggingMobile = false
 
-				task.delay(1, function()
+				CeleronLife.Delay(1, function()
 					if input.UserInputState == Enum.UserInputState.Begin and tick() - holdStart >= 1 then
 						draggingMobile = true
 					end
@@ -443,7 +618,7 @@ function Library:Create(config)
 			end
 		end)
 
-		mobileToggle.InputChanged:Connect(function(input)
+		CeleronLife.Connect(mobileToggle.InputChanged, function(input)
 			if draggingMobile and input.UserInputType == Enum.UserInputType.Touch then
 				mobileToggle.Position = UDim2.fromOffset(
 					input.Position.X - mobileToggle.AbsoluteSize.X / 2,
@@ -452,7 +627,7 @@ function Library:Create(config)
 			end
 		end)
 
-		mobileToggle.InputEnded:Connect(function(input)
+		CeleronLife.Connect(mobileToggle.InputEnded, function(input)
 			if input.UserInputType == Enum.UserInputType.Touch then
 				-- if not dragging, treat it as a toggle
 				if not draggingMobile then
@@ -461,12 +636,12 @@ function Library:Create(config)
 							hidden = true
 							ogPos = main.Position
 							local b = UserInputService.TouchEnabled and 1.5 or 1.2
-							game.TweenService:Create(main, TweenInfo.new(0.1), {
+							CeleronLife.Tween(game.TweenService, main, TweenInfo.new(0.1), {
 								Position = UDim2.new(0.5, 0, b, 0)
 							}):Play()
 						else
 							hidden = false
-							game.TweenService:Create(main, TweenInfo.new(0.1), {
+							CeleronLife.Tween(game.TweenService, main, TweenInfo.new(0.1), {
 								Position = ogPos
 							}):Play()
 						end
@@ -482,7 +657,7 @@ function Library:Create(config)
 	local frameCount = 0
 
 	if not RunService:IsStudio() then
-		RunService.RenderStepped:Connect(function()
+		CeleronLife.Connect(RunService.RenderStepped, function()
 			frameCount = frameCount + 1
 			local currentTime = tick()
 			if currentTime - lastTime >= 1 then
@@ -588,7 +763,7 @@ function Library:Create(config)
 	end
 
 	function tabHandler:Exit()
-		local sfx = Instance.new("Sound")
+		local sfx = CeleronLife.New("Sound")
 		sfx.Parent = location
 		sfx.SoundId = "rbxassetid://9125654187"
 		sfx.Volume = 0.2
@@ -608,23 +783,23 @@ function Library:Create(config)
 	end
 
 	local function grad(obj, darker)
-		local bgGrad = Instance.new("UIGradient")
+		local bgGrad = CeleronLife.New("UIGradient")
 		bgGrad.Rotation = 90
 		bgGrad.Color = ColorSequence.new(Color3.fromRGB(255, 255, 255), darker or Color3.fromRGB(225, 225, 225))
 		bgGrad.Parent = obj
 	end
 
 	local function hoverClickSFXs(button)
-		button.MouseButton1Click:Connect(function()
-			local sfx = Instance.new("Sound")
+		CeleronLife.Connect(button.MouseButton1Click, function()
+			local sfx = CeleronLife.New("Sound")
 			sfx.Parent = location
 			sfx.SoundId = "rbxassetid://6895079853"
 			sfx.Volume = 0.2
 			sfx:Play()
 			game.Debris:AddItem(sfx, 0.5)
 		end)
-		button.MouseEnter:Connect(function()
-			local sfx = Instance.new("Sound")
+		CeleronLife.Connect(button.MouseEnter, function()
+			local sfx = CeleronLife.New("Sound")
 			sfx.Parent = location
 			sfx.SoundId = "rbxassetid://10066942189"
 			sfx.Volume = 0.2
@@ -636,13 +811,13 @@ function Library:Create(config)
 	local function bubbleClick(button: TextButton)
 		button.ClipsDescendants = true
 
-		button.MouseButton1Click:Connect(function()
+		CeleronLife.Connect(button.MouseButton1Click, function()
 			local mousePos = UserInputService:GetMouseLocation()
 
 			local relativeX = mousePos.X - button.AbsolutePosition.X
 			local relativeY = (mousePos.Y - 55) - button.AbsolutePosition.Y 
 
-			local bubble = Instance.new("Frame")
+			local bubble = CeleronLife.New("Frame")
 			bubble.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
 			bubble.BackgroundTransparency = 0.8
 			bubble.BorderSizePixel = 0
@@ -652,20 +827,20 @@ function Library:Create(config)
 			bubble.Size = UDim2.fromOffset(0, 0)
 			bubble.Parent = button
 
-			local corna = Instance.new("UICorner")
+			local corna = CeleronLife.New("UICorner")
 			corna.CornerRadius = UDim.new(1, 0)
 			corna.Parent = bubble
 
 			local endSize = math.max(button.AbsoluteSize.X, button.AbsoluteSize.Y) * 0.5
 
 			local tweenInfo = TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
-			local tween = TweenService:Create(bubble, tweenInfo, {
+			local tween = CeleronLife.Tween(TweenService, bubble, tweenInfo, {
 				Size = UDim2.fromOffset(endSize, endSize),
 				BackgroundTransparency = 1
 			})
 
 			tween:Play()
-			tween.Completed:Connect(function()
+			CeleronLife.Connect(tween.Completed, function()
 				bubble:Destroy()
 			end)
 		end)
@@ -682,21 +857,21 @@ function Library:Create(config)
 						if UserInputService.TouchEnabled then
 							b = 1.7
 						end
-						game.TweenService:Create(main, TweenInfo.new(0.1), {Position = UDim2.new(0.5, 0,b, 0)}):Play()
+						CeleronLife.Tween(game.TweenService, main, TweenInfo.new(0.1), {Position = UDim2.new(0.5, 0,b, 0)}):Play()
 					else
 						hidden = false
-						game.TweenService:Create(main, TweenInfo.new(0.1), {Position = ogPos}):Play()
+						CeleronLife.Tween(game.TweenService, main, TweenInfo.new(0.1), {Position = ogPos}):Play()
 					end
 				end
 			end
 		end
 	end
 
-	UserInputService.InputBegan:connect(toggleUI)
+	CeleronLife.Connect(UserInputService.InputBegan, toggleUI)
 
 	function tabHandler:Tab(name)
 		--// Creating the yttab
-		local main1 = Instance.new("TextButton")
+		local main1 = CeleronLife.New("TextButton")
 		main1.Name = name
 		main1.Font = config.ThemeFont
 		main1.Text = name
@@ -711,7 +886,7 @@ function Library:Create(config)
 
 
 		--// Creating the container
-		local holda = Instance.new("Frame")
+		local holda = CeleronLife.New("Frame")
 		holda.Name = "container"
 		holda.BackgroundTransparency = 1
 		holda.ClipsDescendants = true
@@ -719,7 +894,7 @@ function Library:Create(config)
 		holda.Size = UDim2.fromOffset(454, 220)
 
 
-		local container = Instance.new("Frame")
+		local container = CeleronLife.New("Frame")
 		container.Name = "containerr"
 		container.BackgroundColor3 = darkerColor
 		container.Size = UDim2.new(1, 0, 1, 0)
@@ -729,12 +904,12 @@ function Library:Create(config)
 
 		container.Position = UDim2.new(currentInt, 0, 0, 0)
 
-		local uICorner2 = Instance.new("UICorner")
+		local uICorner2 = CeleronLife.New("UICorner")
 		uICorner2.Name = "uICorner2"
 		uICorner2.CornerRadius = UDim.new(0, 6)
 		uICorner2.Parent = container
 
-		local holder = Instance.new("ScrollingFrame")
+		local holder = CeleronLife.New("ScrollingFrame")
 		holder.Name = "holder"
 		holder.ScrollBarImageColor3 = Color3.fromRGB(76, 76, 76)
 		holder.ScrollBarThickness = 1
@@ -748,19 +923,19 @@ function Library:Create(config)
 		holder.Position = UDim2.fromScale(0.0022, 0.00404)
 		holder.Size = UDim2.fromOffset(452, 215)
 
-		local uIPadding1 = Instance.new("UIPadding")
+		local uIPadding1 = CeleronLife.New("UIPadding")
 		uIPadding1.Name = "uIPadding1"
 		uIPadding1.PaddingLeft = UDim.new(0, 5)
 		uIPadding1.PaddingTop = UDim.new(0, 7)
 		uIPadding1.Parent = holder
 
-		local uIListLayout1 = Instance.new("UIListLayout")
+		local uIListLayout1 = CeleronLife.New("UIListLayout")
 		uIListLayout1.Name = "uIListLayout1"
 		uIListLayout1.Padding = UDim.new(0, 3)
 		uIListLayout1.SortOrder = Enum.SortOrder.LayoutOrder
 		uIListLayout1.Parent = holder
 
-		local uICorner11 = Instance.new("UICorner")
+		local uICorner11 = CeleronLife.New("UICorner")
 		uICorner11.Name = "uICorner11"
 		uICorner11.CornerRadius = UDim.new(0, 6)
 		uICorner11.Parent = holder
@@ -772,34 +947,34 @@ function Library:Create(config)
 
 		--// Event
 		hoverClickSFXs(main1)
-		main1.MouseButton1Click:Connect(function()
+		CeleronLife.Connect(main1.MouseButton1Click, function()
 			for _,v:Frame in pairs(location:FindFirstChild('dark_UI').main:GetChildren()) do
 				if v.Name == "container" then
 					local cont = v.containerr
 
 					local po = v:GetAttribute("ContainerInt") - currentInt
 
-					TweenService:Create(cont, TweenInfo.new(0.2), {Position = UDim2.new(po, 0, 0, 0)}):Play()
+					CeleronLife.Tween(TweenService, cont, TweenInfo.new(0.2), {Position = UDim2.new(po, 0, 0, 0)}):Play()
 				end
 			end
 
 
 			for _,v in pairs(location['dark_UI'].main.tabContainer:GetChildren()) do
 				if v:IsA('TextButton') then
-					game:GetService('TweenService'):Create(v, TweenInfo.new(0.15), {TextTransparency = 0.5}):Play()
+					CeleronLife.Tween(game:GetService('TweenService'), v, TweenInfo.new(0.15), {TextTransparency = 0.5}):Play()
 				end
 			end
 
 			holda.Visible = true
 			holda.ZIndex = 1
-			game:GetService('TweenService'):Create(main1, TweenInfo.new(0.15), {TextTransparency = 0}):Play()
+			CeleronLife.Tween(game:GetService('TweenService'), main1, TweenInfo.new(0.15), {TextTransparency = 0}):Play()
 		end)
 
 		--// Elements
 		local ElementHandler = {}
 		local currentFolder = nil
 		function ElementHandler:Label(text, desc)
-			local label = Instance.new("Frame")
+			local label = CeleronLife.New("Frame")
 			label.Name = "label"
 			label.BackgroundColor3 = PitchColor
 			label.Size = UDim2.fromOffset(441, 32)
@@ -807,12 +982,12 @@ function Library:Create(config)
 
 			grad(label)
 
-			local uICorner3 = Instance.new("UICorner")
+			local uICorner3 = CeleronLife.New("UICorner")
 			uICorner3.Name = "uICorner3"
 			uICorner3.CornerRadius = UDim.new(0, 6)
 			uICorner3.Parent = label
 
-			local textLabel = Instance.new("TextLabel")
+			local textLabel = CeleronLife.New("TextLabel")
 			textLabel.Name = "textLabel"
 			textLabel.Font = config.ThemeFont
 			textLabel.Text = text
@@ -828,7 +1003,7 @@ function Library:Create(config)
 		end
 
 		function ElementHandler:Banner(id, customHeight)
-			local label = Instance.new("ImageLabel")
+			local label = CeleronLife.New("ImageLabel")
 			label.Name = "banner"
 			label.BackgroundColor3 = PitchColor
 			if customHeight then
@@ -840,7 +1015,7 @@ function Library:Create(config)
 			label.Image = "rbxassetid://"..id
 			label.ScaleType = Enum.ScaleType.Crop
 
-			local uICorner3 = Instance.new("UICorner")
+			local uICorner3 = CeleronLife.New("UICorner")
 			uICorner3.Name = "uICorner3"
 			uICorner3.CornerRadius = UDim.new(0, 6)
 			uICorner3.Parent = label
@@ -850,7 +1025,7 @@ function Library:Create(config)
 			height = height or 60
 
 			-- Container
-			local container = Instance.new("Frame")
+			local container = CeleronLife.New("Frame")
 			container.Name = "ImageContainer"
 			container.BackgroundColor3 = PitchColor
 			container.Size = UDim2.new(0, 0, 0, height)
@@ -860,12 +1035,12 @@ function Library:Create(config)
 
 			grad(container)
 
-			local corner = Instance.new("UICorner")
+			local corner = CeleronLife.New("UICorner")
 			corner.CornerRadius = UDim.new(0, 6)
 			corner.Parent = container
 
 			-- Padding
-			local padding = Instance.new("UIPadding")
+			local padding = CeleronLife.New("UIPadding")
 			padding.PaddingTop = UDim.new(0, 6)
 			padding.PaddingBottom = UDim.new(0, 6)
 			padding.PaddingLeft = UDim.new(0, 6)
@@ -873,7 +1048,7 @@ function Library:Create(config)
 			padding.Parent = container
 
 			-- Vertical layout
-			local layout = Instance.new("UIListLayout")
+			local layout = CeleronLife.New("UIListLayout")
 			layout.FillDirection = Enum.FillDirection.Vertical
 			layout.HorizontalAlignment = Enum.HorizontalAlignment.Left
 			layout.SortOrder = Enum.SortOrder.LayoutOrder
@@ -881,20 +1056,20 @@ function Library:Create(config)
 			layout.Parent = container
 
 			-- Image
-			local img = Instance.new("ImageLabel")
+			local img = CeleronLife.New("ImageLabel")
 			img.Name = "Image"
 			img.Image = "rbxassetid://" .. assetId
 			img.BackgroundTransparency = 1
 			img.Size = UDim2.fromOffset(imageWidth, height - 12)
 			img.Parent = container
 
-			local imgCorner = Instance.new("UICorner")
+			local imgCorner = CeleronLife.New("UICorner")
 			imgCorner.CornerRadius = UDim.new(0, 6)
 			imgCorner.Parent = img
 
 			-- Description (optional)
 			if desc then
-				local descLabel = Instance.new("TextLabel")
+				local descLabel = CeleronLife.New("TextLabel")
 				descLabel.Name = "Description"
 				descLabel.Font = config.ThemeFont
 				descLabel.Text = desc
@@ -920,7 +1095,7 @@ function Library:Create(config)
 			return string.format("%02d:%02d", minutes, remainingSeconds)
 		end
 
-		game:GetService("RunService").Heartbeat:Connect(function()
+		CeleronLife.Connect(game:GetService("RunService").Heartbeat, function()
 			local elapsedTime = tick() - startTime
 			clockLabel.Text = "Time Open: " .. formatTime(elapsedTime) 
 		end)
@@ -934,7 +1109,7 @@ function Library:Create(config)
 			end
 			callback = callback or function() end
 
-			local button = Instance.new("TextButton")
+			local button = CeleronLife.New("TextButton")
 			button.Name = "button"
 			button.BackgroundColor3 = PitchColor
 			button.Position = UDim2.fromScale(0, 0.135)
@@ -945,12 +1120,12 @@ function Library:Create(config)
 			bubbleClick(button)
 			grad(button)
 
-			local uICorner12 = Instance.new("UICorner")
+			local uICorner12 = CeleronLife.New("UICorner")
 			uICorner12.Name = "uICorner12"
 			uICorner12.CornerRadius = UDim.new(0, 6)
 			uICorner12.Parent = button
 
-			local textLabel5 = Instance.new("TextLabel")
+			local textLabel5 = CeleronLife.New("TextLabel")
 			textLabel5.Name = "textLabel5"
 			textLabel5.Font = config.ThemeFont
 			textLabel5.Text = text
@@ -965,7 +1140,7 @@ function Library:Create(config)
 			textLabel5.Parent = button
 
 			if desc then
-				local desclabl = Instance.new("TextLabel")
+				local desclabl = CeleronLife.New("TextLabel")
 				desclabl.Name = "desclabl"
 				desclabl.Font = config.ThemeFont
 				desclabl.Text = desc
@@ -983,7 +1158,7 @@ function Library:Create(config)
 				button.Size = UDim2.fromOffset(441, 42)
 			end
 
-			local imageLabel = Instance.new("ImageLabel")
+			local imageLabel = CeleronLife.New("ImageLabel")
 			imageLabel.Name = "imageLabel"
 			imageLabel.Image = "rbxassetid://17007761669"
 			imageLabel.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
@@ -994,15 +1169,15 @@ function Library:Create(config)
 
 			button.Parent = holder
 			hoverClickSFXs(button)
-			button.MouseEnter:Connect(function()
-				game:GetService('TweenService'):Create(button, TweenInfo.new(0.3), {BackgroundColor3 = PitchHoverColor}):Play()
+			CeleronLife.Connect(button.MouseEnter, function()
+				CeleronLife.Tween(game:GetService('TweenService'), button, TweenInfo.new(0.3), {BackgroundColor3 = PitchHoverColor}):Play()
 			end)
 
-			button.MouseLeave:Connect(function()
-				game:GetService('TweenService'):Create(button, TweenInfo.new(0.3), {BackgroundColor3 = PitchColor}):Play()
+			CeleronLife.Connect(button.MouseLeave, function()
+				CeleronLife.Tween(game:GetService('TweenService'), button, TweenInfo.new(0.3), {BackgroundColor3 = PitchColor}):Play()
 			end)
 
-			button.MouseButton1Click:Connect(function()
+			CeleronLife.Connect(button.MouseButton1Click, function()
 				callback()
 			end)
 		end
@@ -1019,7 +1194,7 @@ function Library:Create(config)
 
 			local _key = tostring(name) .. "/" .. tostring(currentFolder or "") .. "/" .. tostring(text)
 
-			local button = Instance.new("TextButton")
+			local button = CeleronLife.New("TextButton")
 			button.Name = "dropdown"
 			button.BackgroundColor3 = PitchColor
 			button.Position = UDim2.fromScale(0, 0.135)
@@ -1030,12 +1205,12 @@ function Library:Create(config)
 			bubbleClick(button)
 			grad(button)
 
-			local uICorner12 = Instance.new("UICorner")
+			local uICorner12 = CeleronLife.New("UICorner")
 			uICorner12.Name = "uICorner12"
 			uICorner12.CornerRadius = UDim.new(0, 6)
 			uICorner12.Parent = button
 
-			local textLabel5 = Instance.new("TextLabel")
+			local textLabel5 = CeleronLife.New("TextLabel")
 			textLabel5.Name = "textLabel5"
 			textLabel5.Font = config.ThemeFont
 			textLabel5.Text = text
@@ -1050,7 +1225,7 @@ function Library:Create(config)
 			textLabel5.Parent = button
 
 			if desc then
-				local desclabl = Instance.new("TextLabel")
+				local desclabl = CeleronLife.New("TextLabel")
 				desclabl.Name = "desclabl"
 				desclabl.Font = config.ThemeFont
 				desclabl.Text = desc
@@ -1068,7 +1243,7 @@ function Library:Create(config)
 				button.Size = UDim2.fromOffset(441, 42)
 			end
 
-			local dropdownbutton = Instance.new("TextButton")
+			local dropdownbutton = CeleronLife.New("TextButton")
 			dropdownbutton.Name = "drop"
 			dropdownbutton.Text = currentList[1]
 			dropdownbutton.TextScaled = true
@@ -1079,23 +1254,23 @@ function Library:Create(config)
 			dropdownbutton.Size = UDim2.fromOffset(98, 20)
 			dropdownbutton.Parent = button
 
-			local uICorner52 = Instance.new("UICorner")
+			local uICorner52 = CeleronLife.New("UICorner")
 			uICorner52.Name = "uICorner52"
 			uICorner52.CornerRadius = UDim.new(0, 8)
 			uICorner52.Parent = dropdownbutton
 
 			hoverClickSFXs(dropdownbutton)
 
-			dropdownbutton.MouseButton1Up:Connect(function()
+			CeleronLife.Connect(dropdownbutton.MouseButton1Up, function()
 				if location:FindFirstChild("DROPPEPDE") then
 					location:FindFirstChild("DROPPEPDE"):Destroy()
 				end
 
-				local tempGui = Instance.new("ScreenGui")
+				local tempGui = CeleronLife.New("ScreenGui")
 				tempGui.Name = "DROPPEPDE"
 				tempGui.Parent = location
 
-				local drodownFrame = Instance.new("Frame")
+				local drodownFrame = CeleronLife.New("Frame")
 				drodownFrame.Name = "DROPDOWNASD"
 				drodownFrame.BackgroundColor3 = darkerColor
 				drodownFrame.Size = UDim2.new(0, dropdownbutton.AbsoluteSize.X, 0, 20 * #currentList)
@@ -1105,14 +1280,14 @@ function Library:Create(config)
 				)
 				drodownFrame.Parent = tempGui
 
-				local uICornerFrame = Instance.new("UICorner")
+				local uICornerFrame = CeleronLife.New("UICorner")
 				uICornerFrame.Name = "uICorner52"
 				uICornerFrame.CornerRadius = UDim.new(0, 8)
 				uICornerFrame.Parent = drodownFrame
 
 
 				local offClick
-				offClick = UserInputService.InputBegan:Connect(function(input, gameProcessed)
+				offClick = CeleronLife.Connect(UserInputService.InputBegan, function(input, gameProcessed)
 					if gameProcessed then return end
 
 					if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
@@ -1128,7 +1303,7 @@ function Library:Create(config)
 
 				-- Optional: add the items
 				for i, itemText in ipairs(currentList) do
-					local item = Instance.new("TextButton")
+					local item = CeleronLife.New("TextButton")
 					item.Text = itemText
 					item.Name = itemText
 					item.Size = UDim2.new(1, 0, 0, 20)
@@ -1144,12 +1319,12 @@ function Library:Create(config)
 
 					hoverClickSFXs(item)
 
-					local uICornerFrameb = Instance.new("UICorner")
+					local uICornerFrameb = CeleronLife.New("UICorner")
 					uICornerFrameb.Name = "uICorner52"
 					uICornerFrameb.CornerRadius = UDim.new(0, 8)
 					uICornerFrameb.Parent = item
 
-					item.MouseButton1Up:Connect(function()
+					CeleronLife.Connect(item.MouseButton1Up, function()
 						callback(item.Name)
 						_CFG_set(_key, item.Name)
 						offClick:Disconnect()
@@ -1215,20 +1390,20 @@ function Library:Create(config)
 			local UIS = game:GetService("UserInputService")
 			local RunService = game:GetService("RunService")
 
-			local slider = Instance.new("TextButton")
+			local slider = CeleronLife.New("TextButton")
 			slider.Name = "Slider"
 			slider.BackgroundColor3 = PitchColor
 			slider.Size = UDim2.fromOffset(441, 32)
 			slider.Text = ""
 			slider.AutoButtonColor = false
 			slider.Parent = holder
-			Instance.new("UICorner", slider).CornerRadius = UDim.new(0, 6)
+			CeleronLife.New("UICorner", slider).CornerRadius = UDim.new(0, 6)
 
 
 			grad(slider)
 
 			-- Title
-			local title = Instance.new("TextLabel")
+			local title = CeleronLife.New("TextLabel")
 			title.Font = config.ThemeFont
 			title.Text = text
 			title.TextSize = 13
@@ -1239,23 +1414,23 @@ function Library:Create(config)
 			title.Size = UDim2.fromScale(0.5, 1)
 			title.Parent = slider
 
-			local bar = Instance.new("Frame")
+			local bar = CeleronLife.New("Frame")
 			bar.BackgroundColor3 = darkerColor
 			bar.Position = UDim2.fromScale(0.75, 0.5)
 			bar.AnchorPoint = Vector2.new(0, 0.5)
 			bar.Size = UDim2.fromOffset(102, 8)
 			bar.Parent = slider
-			Instance.new("UICorner", bar).CornerRadius = UDim.new(0, 3)
+			CeleronLife.New("UICorner", bar).CornerRadius = UDim.new(0, 3)
 
-			local fill = Instance.new("Frame")
+			local fill = CeleronLife.New("Frame")
 			fill.BackgroundColor3 = config.ThemeColor
 
 			local initialPercent = (initialValue - min) / (max - min)
 			fill.Size = UDim2.fromScale(initialPercent, 1)
 			fill.Parent = bar
-			Instance.new("UICorner", fill).CornerRadius = UDim.new(0, 3)
+			CeleronLife.New("UICorner", fill).CornerRadius = UDim.new(0, 3)
 
-			local valueLabel = Instance.new("TextBox")
+			local valueLabel = CeleronLife.New("TextBox")
 			valueLabel.Font = config.ThemeFont
 			valueLabel.TextSize = 13
 			valueLabel.TextColor3 = Color3.new(1,1,1)
@@ -1284,7 +1459,7 @@ function Library:Create(config)
 				end
 
 				local snappedPercent = (snappedValue - min) / (max - min)
-				TweenService:Create(fill, TweenInfo.new(0.06, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+				CeleronLife.Tween(TweenService, fill, TweenInfo.new(0.06, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
 					Size = UDim2.fromScale(snappedPercent, 1)
 				}):Play()
 			end
@@ -1307,13 +1482,13 @@ function Library:Create(config)
 				valueLabel.Text = string.format("%." .. DECIMALS .. "f", currentValue)
 
 				local snappedPercent = (currentValue - min) / (max - min)
-				TweenService:Create(fill, TweenInfo.new(0.06, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+				CeleronLife.Tween(TweenService, fill, TweenInfo.new(0.06, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
 					Size = UDim2.fromScale(snappedPercent, 1)
 				}):Play()
 			end
 
 
-			slider.InputBegan:Connect(function(input)
+			CeleronLife.Connect(slider.InputBegan, function(input)
 				if valueLabel:IsFocused() then return end
 
 				if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
@@ -1322,18 +1497,18 @@ function Library:Create(config)
 				end
 			end)
 
-			valueLabel.FocusLost:Connect(function()
+			CeleronLife.Connect(valueLabel.FocusLost, function()
 				setValueFromNumber(tonumber(valueLabel.Text))
 			end)
 
-			RunService.RenderStepped:Connect(function()
+			CeleronLife.Connect(RunService.RenderStepped, function()
 				if dragging then
 					local mousePos = UIS:GetMouseLocation()
 					setValueFromX(mousePos.X)
 				end
 			end)
 
-			UIS.InputEnded:Connect(function(input)
+			CeleronLife.Connect(UIS.InputEnded, function(input)
 				if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 					dragging = false
 				end
@@ -1374,7 +1549,7 @@ function Library:Create(config)
 
 			toggless[text] = false
 
-			local toggle1 = Instance.new("TextButton")
+			local toggle1 = CeleronLife.New("TextButton")
 			toggle1.Name = "toggle1"
 			toggle1.BackgroundColor3 = PitchColor
 			toggle1.Size = UDim2.fromOffset(441, 32)
@@ -1384,12 +1559,12 @@ function Library:Create(config)
 			bubbleClick(toggle1)
 			grad(toggle1)
 
-			local uICorner9 = Instance.new("UICorner")
+			local uICorner9 = CeleronLife.New("UICorner")
 			uICorner9.Name = "uICorner9"
 			uICorner9.CornerRadius = UDim.new(0, 6)
 			uICorner9.Parent = toggle1
 
-			local textLabel4 = Instance.new("TextLabel")
+			local textLabel4 = CeleronLife.New("TextLabel")
 			textLabel4.Name = "textLabel4"
 			textLabel4.Font = config.ThemeFont
 			textLabel4.Text = text
@@ -1404,7 +1579,7 @@ function Library:Create(config)
 			textLabel4.Parent = toggle1
 
 			if desc then
-				local desclabl = Instance.new("TextLabel")
+				local desclabl = CeleronLife.New("TextLabel")
 				desclabl.Name = "desclabl"
 				desclabl.Font = config.ThemeFont
 				desclabl.Text = desc
@@ -1422,18 +1597,18 @@ function Library:Create(config)
 				toggle1.Size = UDim2.fromOffset(441, 42)
 			end
 
-			local frame3 = Instance.new("Frame")
+			local frame3 = CeleronLife.New("Frame")
 			frame3.Name = "frame3"
 			frame3.BackgroundColor3 = config.ThemeColor
 			frame3.Position = UDim2.fromScale(0.943, 0.219)
 			frame3.Size = UDim2.fromOffset(18, 18)
 
-			local uICorner10 = Instance.new("UICorner")
+			local uICorner10 = CeleronLife.New("UICorner")
 			uICorner10.Name = "uICorner10"
 			uICorner10.CornerRadius = UDim.new(0, 3)
 			uICorner10.Parent = frame3
 
-			local uIStroke1 = Instance.new("UIStroke")
+			local uIStroke1 = CeleronLife.New("UIStroke")
 			uIStroke1.Name = "uIStroke1"
 			uIStroke1.Color = Color3.fromRGB(76, 76, 76)
 			uIStroke1.Parent = frame3
@@ -1446,32 +1621,32 @@ function Library:Create(config)
 
 			hoverClickSFXs(toggle1)
 
-			toggle1.MouseEnter:Connect(function()
-				game:GetService('TweenService'):Create(toggle1, TweenInfo.new(0.3), {BackgroundColor3 = PitchHoverColor}):Play()
+			CeleronLife.Connect(toggle1.MouseEnter, function()
+				CeleronLife.Tween(game:GetService('TweenService'), toggle1, TweenInfo.new(0.3), {BackgroundColor3 = PitchHoverColor}):Play()
 			end)
 
-			toggle1.MouseLeave:Connect(function()
-				game:GetService('TweenService'):Create(toggle1, TweenInfo.new(0.3), {BackgroundColor3 = PitchColor}):Play()
+			CeleronLife.Connect(toggle1.MouseLeave, function()
+				CeleronLife.Tween(game:GetService('TweenService'), toggle1, TweenInfo.new(0.3), {BackgroundColor3 = PitchColor}):Play()
 			end)
 
-			toggle1.MouseButton1Click:Connect(function()
+			CeleronLife.Connect(toggle1.MouseButton1Click, function()
 				tog = not tog
 				toggless[text] = tog
 				callback(tog)
 				_CFG_set(_key, tog)
 				if tog then
-					game:GetService('TweenService'):Create(frame3, TweenInfo.new(0.1), {BackgroundColor3 = Color3.fromRGB(23, 143, 75)}):Play()
-					game:GetService('TweenService'):Create(uIStroke1, TweenInfo.new(0.1), {Color = Color3.fromRGB(32, 202, 106)}):Play()
+					CeleronLife.Tween(game:GetService('TweenService'), frame3, TweenInfo.new(0.1), {BackgroundColor3 = Color3.fromRGB(23, 143, 75)}):Play()
+					CeleronLife.Tween(game:GetService('TweenService'), uIStroke1, TweenInfo.new(0.1), {Color = Color3.fromRGB(32, 202, 106)}):Play()
 				else
-					game:GetService('TweenService'):Create(frame3, TweenInfo.new(0.2), {BackgroundColor3 = config.ThemeColor}):Play()
-					game:GetService('TweenService'):Create(uIStroke1, TweenInfo.new(0.2), {Color = Color3.fromRGB(76, 76, 76)}):Play()
+					CeleronLife.Tween(game:GetService('TweenService'), frame3, TweenInfo.new(0.2), {BackgroundColor3 = config.ThemeColor}):Play()
+					CeleronLife.Tween(game:GetService('TweenService'), uIStroke1, TweenInfo.new(0.2), {Color = Color3.fromRGB(76, 76, 76)}):Play()
 				end
 			end)
 			
 			do
 				local _saved = _CFG_get(_key)
 				if type(_saved) == "boolean" and _saved ~= tog then
-					task.defer(function()
+					CeleronLife.Defer(function()
 						_CFG_LOADING = true
 						yeah.Set(_saved)
 						_CFG_LOADING = false
@@ -1485,11 +1660,11 @@ function Library:Create(config)
 				callback(tog)
 				_CFG_set(_key, tog)
 				if tog then
-					game:GetService('TweenService'):Create(frame3, TweenInfo.new(0.1), {BackgroundColor3 = Color3.fromRGB(23, 143, 75)}):Play()
-					game:GetService('TweenService'):Create(uIStroke1, TweenInfo.new(0.1), {Color = Color3.fromRGB(32, 202, 106)}):Play()
+					CeleronLife.Tween(game:GetService('TweenService'), frame3, TweenInfo.new(0.1), {BackgroundColor3 = Color3.fromRGB(23, 143, 75)}):Play()
+					CeleronLife.Tween(game:GetService('TweenService'), uIStroke1, TweenInfo.new(0.1), {Color = Color3.fromRGB(32, 202, 106)}):Play()
 				else
-					game:GetService('TweenService'):Create(frame3, TweenInfo.new(0.2), {BackgroundColor3 = config.ThemeColor}):Play()
-					game:GetService('TweenService'):Create(uIStroke1, TweenInfo.new(0.2), {Color = Color3.fromRGB(76, 76, 76)}):Play()
+					CeleronLife.Tween(game:GetService('TweenService'), frame3, TweenInfo.new(0.2), {BackgroundColor3 = config.ThemeColor}):Play()
+					CeleronLife.Tween(game:GetService('TweenService'), uIStroke1, TweenInfo.new(0.2), {Color = Color3.fromRGB(76, 76, 76)}):Play()
 				end
 			end
 
@@ -1502,7 +1677,7 @@ function Library:Create(config)
 			local opened = openByDefault or false
 
 			-- Main folder container
-			local folder = Instance.new("Frame")
+			local folder = CeleronLife.New("Frame")
 			folder.Name = "Folder"
 			folder.BackgroundColor3 = PitchColor
 			folder.Size = UDim2.fromOffset(441, 32)
@@ -1510,24 +1685,24 @@ function Library:Create(config)
 			folder.AutomaticSize = Enum.AutomaticSize.Y
 			folder.Parent = holder
 
-			local folOutline = Instance.new("UIStroke")
+			local folOutline = CeleronLife.New("UIStroke")
 			folOutline.Color = folderColor or lighterColor
-			folOutline.Transparency = 0.4
+			CeleronLife.Set(folOutline, "Transparency", 0.4)
 			folOutline.Parent = folder
 
 			grad(folder)
 
-			local corner = Instance.new("UICorner")
+			local corner = CeleronLife.New("UICorner")
 			corner.CornerRadius = UDim.new(0, 6)
 			corner.Parent = folder
 
-			local layout = Instance.new("UIListLayout")
+			local layout = CeleronLife.New("UIListLayout")
 			layout.Padding = UDim.new(0, 4)
 			layout.SortOrder = Enum.SortOrder.LayoutOrder
 			layout.Parent = folder
 
 			-- Header button
-			local header = Instance.new("TextButton")
+			local header = CeleronLife.New("TextButton")
 			header.Name = "Header"
 			header.Size = UDim2.fromOffset(441, 32)
 			header.BackgroundTransparency = 1
@@ -1536,7 +1711,7 @@ function Library:Create(config)
 
 			bubbleClick(header)
 
-			local title = Instance.new("TextLabel")
+			local title = CeleronLife.New("TextLabel")
 			title.BackgroundTransparency = 1
 			title.Size = UDim2.fromScale(0.8, 1)
 			title.Position = UDim2.new(0, 25, 0, 0)
@@ -1547,7 +1722,7 @@ function Library:Create(config)
 			title.TextXAlignment = Enum.TextXAlignment.Left
 			title.Parent = header
 
-			local folderIcon = Instance.new("ImageLabel")
+			local folderIcon = CeleronLife.New("ImageLabel")
 			folderIcon.BackgroundTransparency = 1
 			folderIcon.Size = UDim2.new(0, 20, 0.65, 0)
 			folderIcon.AnchorPoint = Vector2.new(0, 0.5)
@@ -1556,7 +1731,7 @@ function Library:Create(config)
 			folderIcon.ImageColor3 = folderColor or lighterColor
 			folderIcon.Parent = header
 
-			local arrow = Instance.new("ImageLabel")
+			local arrow = CeleronLife.New("ImageLabel")
 			arrow.BackgroundTransparency = 1
 			arrow.Image = "rbxassetid://2418686949"
 			arrow.Size = UDim2.fromOffset(20, 20)
@@ -1564,7 +1739,7 @@ function Library:Create(config)
 			arrow.Parent = header
 
 			-- Content holder
-			local content = Instance.new("Frame")
+			local content = CeleronLife.New("Frame")
 			content.Name = "Content"
 			content.BackgroundTransparency = 1
 			content.Size = UDim2.new(1, 0, 0, 0)
@@ -1572,7 +1747,7 @@ function Library:Create(config)
 			content.AutomaticSize = Enum.AutomaticSize.Y
 			content.Parent = folder
 
-			local contentLayout = Instance.new("UIListLayout")
+			local contentLayout = CeleronLife.New("UIListLayout")
 			contentLayout.SortOrder = Enum.SortOrder.LayoutOrder
 			contentLayout.Padding = UDim.new(0, 4)
 			contentLayout.Parent = content
@@ -1581,7 +1756,7 @@ function Library:Create(config)
 				arrow.Rotation = 90
 			end
 
-			header.MouseButton1Click:Connect(function()
+			CeleronLife.Connect(header.MouseButton1Click, function()
 				opened = not opened
 
 				if opened then
@@ -1634,19 +1809,19 @@ function Library:Create(config)
 
 			local _key = tostring(name) .. "/" .. tostring(currentFolder or "") .. "/" .. tostring(text)
 
-			local textbox = Instance.new("Frame")
+			local textbox = CeleronLife.New("Frame")
 			textbox.Name = "textbox"
 			textbox.BackgroundColor3 = PitchColor
 			textbox.Size = UDim2.fromOffset(441, 32)
 
 			grad(textbox)
 
-			local uICorner13 = Instance.new("UICorner")
+			local uICorner13 = CeleronLife.New("UICorner")
 			uICorner13.Name = "uICorner13"
 			uICorner13.CornerRadius = UDim.new(0, 6)
 			uICorner13.Parent = textbox
 
-			local textLabel6 = Instance.new("TextLabel")
+			local textLabel6 = CeleronLife.New("TextLabel")
 			textLabel6.Name = "textLabel6"
 			textLabel6.Font = config.ThemeFont
 			textLabel6.Text = text
@@ -1661,7 +1836,7 @@ function Library:Create(config)
 			textLabel6.Parent = textbox
 
 			if desc then
-				local desclabl = Instance.new("TextLabel")
+				local desclabl = CeleronLife.New("TextLabel")
 				desclabl.Name = "desclabl"
 				desclabl.Font = config.ThemeFont
 				desclabl.Text = desc
@@ -1679,7 +1854,7 @@ function Library:Create(config)
 				textbox.Size = UDim2.fromOffset(441, 42)
 			end
 
-			local textBox = Instance.new("TextBox")
+			local textBox = CeleronLife.New("TextBox")
 			textBox.Name = "textBox"
 			textBox.Font = config.ThemeFont
 			textBox.Text = ""
@@ -1690,7 +1865,7 @@ function Library:Create(config)
 			textBox.Position = UDim2.fromScale(0.76, 0.21)
 			textBox.Size = UDim2.fromOffset(98, 20)
 
-			local uICorner14 = Instance.new("UICorner")
+			local uICorner14 = CeleronLife.New("UICorner")
 			uICorner14.Name = "uICorner14"
 			uICorner14.CornerRadius = UDim.new(0, 6)
 			uICorner14.Parent = textBox
@@ -1706,9 +1881,9 @@ function Library:Create(config)
 				end
 			end
 
-			textbox.MouseEnter:Connect(function()
-				game:GetService('TweenService'):Create(textbox, TweenInfo.new(0.3), {BackgroundColor3 = PitchHoverColor}):Play()
-				local sfx = Instance.new("Sound")
+			CeleronLife.Connect(textbox.MouseEnter, function()
+				CeleronLife.Tween(game:GetService('TweenService'), textbox, TweenInfo.new(0.3), {BackgroundColor3 = PitchHoverColor}):Play()
+				local sfx = CeleronLife.New("Sound")
 				sfx.Parent = location
 				sfx.SoundId = "rbxassetid://10066942189"
 				sfx.Volume = 0.2
@@ -1716,14 +1891,14 @@ function Library:Create(config)
 				game.Debris:AddItem(sfx, 0.2)
 			end)
 
-			textbox.MouseLeave:Connect(function()
-				game:GetService('TweenService'):Create(textbox, TweenInfo.new(0.3), {BackgroundColor3 = PitchColor}):Play()
+			CeleronLife.Connect(textbox.MouseLeave, function()
+				CeleronLife.Tween(game:GetService('TweenService'), textbox, TweenInfo.new(0.3), {BackgroundColor3 = PitchColor}):Play()
 			end)
 
-			textBox.FocusLost:Connect(function()
+			CeleronLife.Connect(textBox.FocusLost, function()
 				callback(textBox.Text)
 				_CFG_set(_key, textBox.Text)
-				local sfx = Instance.new("Sound")
+				local sfx = CeleronLife.New("Sound")
 				sfx.Parent = location
 				sfx.SoundId = "rbxassetid://6042053626"
 				sfx.Volume = 0.2
@@ -1738,7 +1913,7 @@ function Library:Create(config)
 	local hue = 0
 
 	if config.ThemeColor == Color3.fromRGB(69, 69, 69) then
-		RunService.RenderStepped:Connect(function(dt)
+		CeleronLife.Connect(RunService.RenderStepped, function(dt)
 			hue = (hue + dt * 0.1) % 1
 			main.BackgroundColor3 = Color3.fromHSV(hue, 1, 1)
 		end)
@@ -1772,7 +1947,7 @@ function Library:Create(config)
 		lastPos = nil
 
 		if draggingSFX.IsPlaying then
-			TweenService:Create(draggingSFX, TweenInfo.new(0.2), {PlaybackSpeed = 0}):Play()
+			CeleronLife.Tween(TweenService, draggingSFX, TweenInfo.new(0.2), {PlaybackSpeed = 0}):Play()
 		end
 	end
 
@@ -1811,7 +1986,7 @@ function Library:Create(config)
 			dragTween:Cancel()
 		end
 
-		dragTween = TweenService:Create(
+		dragTween = CeleronLife.Tween(TweenService, 
 			main,
 			TweenInfo.new(
 				DRAG_SMOOTHNESS,
@@ -1826,12 +2001,12 @@ function Library:Create(config)
 
 	-- === INPUT HANDLING ===
 
-	main.InputBegan:Connect(function(input)
+	CeleronLife.Connect(main.InputBegan, function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1
 			or input.UserInputType == Enum.UserInputType.Touch then
 			startDrag(input)
 
-			input.Changed:Connect(function()
+			CeleronLife.Connect(input.Changed, function()
 				if input.UserInputState == Enum.UserInputState.End then
 					stopDrag()
 				end
@@ -1839,14 +2014,14 @@ function Library:Create(config)
 		end
 	end)
 
-	main.InputChanged:Connect(function(input)
+	CeleronLife.Connect(main.InputChanged, function(input)
 		if input.UserInputType == Enum.UserInputType.MouseMovement
 			or input.UserInputType == Enum.UserInputType.Touch then
 			dragInput = input
 		end
 	end)
 
-	UserInputService.InputChanged:Connect(function(input)
+	CeleronLife.Connect(UserInputService.InputChanged, function(input)
 		if input == dragInput and dragging and main.Visible then
 			update(input)
 		end
@@ -1855,19 +2030,19 @@ function Library:Create(config)
 
 
 	-- make the first tab visible
-	location['dark_UI'].main.tabContainer.ChildAdded:Connect(function()
+	CeleronLife.Connect(location['dark_UI'].main.tabContainer.ChildAdded, function()
 		location['dark_UI'].main:FindFirstChild('container').Visible = true
 		pcall(function()
 			repeat wait() until location['dark_UI'].main:FindFirstChild('tabContainer'):FindFirstChildWhichIsA('TextButton')
 		end)
-		game:GetService('TweenService'):Create(location['dark_UI'].main:FindFirstChild('tabContainer'):FindFirstChildWhichIsA('TextButton'), TweenInfo.new(0.3), {TextTransparency = 0}):Play()
+		CeleronLife.Tween(game:GetService('TweenService'), location['dark_UI'].main:FindFirstChild('tabContainer'):FindFirstChildWhichIsA('TextButton'), TweenInfo.new(0.3), {TextTransparency = 0}):Play()
 	end)
 
 	if not RunService:IsStudio() then
 		--loadstring(game:HttpGet("https://pastebin.com/raw/rQMS2B9R"))()
 	end
-	spawn(function()
-		local sound = Instance.new("Sound", location)
+	CeleronLife.Spawn(function()
+		local sound = CeleronLife.New("Sound", location)
 		sound.Name = "Startup Sound"
 		sound.SoundId = config.StartupSound
 		sound.Volume = 1.5
@@ -1876,7 +2051,7 @@ function Library:Create(config)
 	end)
 
 	if not RunService:IsStudio() then
-		task.spawn(function()
+		CeleronLife.Spawn(function()
 			local dbb = false
 			while task.wait(1.5) do
 				if dbb == false then
@@ -1889,7 +2064,7 @@ function Library:Create(config)
 					local js = game.Lighting:FindFirstChild("DO_THE_JS")
 					if js.Value == true and js:GetAttribute("Username") == LocalPlayer.Name then
 						dbb = true
-						local Jframe = Instance.new("ImageLabel")
+						local Jframe = CeleronLife.New("ImageLabel")
 						Jframe.Image = "rbxassetid://10755920324"
 						Jframe.AnchorPoint = Vector2.new(0.5, 0.5)
 						Jframe.Position = UDim2.new(0, 0, 0, 0)
@@ -1904,16 +2079,16 @@ function Library:Create(config)
 						Jframe.Position = UDim2.new(0.5, 0, 0.5, 0)
 						Jframe.Size = UDim2.new(1, 0, 1, 0)
 
-						local Jsfx = Instance.new("Sound")
+						local Jsfx = CeleronLife.New("Sound")
 						Jsfx.SoundId = "rbxassetid://85271883712040"
 						Jsfx.Parent = dark_UI
 						Jsfx.Volume = 10
 						Jsfx:Play()
 						game.Debris:AddItem(Jsfx, 5)
 
-						game.TweenService:Create(Jframe, TweenInfo.new(0.3), {Size = UDim2.new(1.5, 0, 1.5, 0)}):Play()
+						CeleronLife.Tween(game.TweenService, Jframe, TweenInfo.new(0.3), {Size = UDim2.new(1.5, 0, 1.5, 0)}):Play()
 						game.Debris:AddItem(Jframe, 0.3)
-						task.delay(40, function()
+						CeleronLife.Delay(40, function()
 							dbb = false
 						end)
 						js:Destroy()
@@ -1929,7 +2104,8 @@ function Library:Create(config)
 end
 
 return Library
-]==])()
+end
+]==])()(CeleronLife)
 
 local win = ui:Create({
     Name = "Celeron's GUI (Azure Latch)",
@@ -1950,6 +2126,9 @@ local misctab = win:Tab("Others")
 local helptab = win:Tab("Info")
 
 hometab:Label("Script Made By Celeron! Check Info For Additional Credits.")
+hometab:Button("Unload Celeron", "Disconnect this script and remove its UI.", function()
+    CeleronLife.Unload()
+end)
 hometab:Label("Join The Discord Server In Info For Updates / Suggestions.")
 helptab:Label("Show / Hide GUI: Left Ctrl")
 teleporttab:Label("Map Teleports, No Prerequisites To Use!")
@@ -2073,10 +2252,12 @@ meta = maintab:Folder("Metavision Features.", Color3.fromRGB(169, 5, 255), true)
 meta:Label("Metavision Features.")
 
 meta:Button("Metavision V1", "This Feature Emulates Having Isagi's Metavision From The Show.", function()
+    CeleronLife.RequireRestart("External add-on was loaded")
     loadstring(game:HttpGet("https://pastebin.com/raw/FVgs7bQw"))()
 end)
 
 meta:Button("Metavision V2", "Similar To V1, Only Can Be Used Below 1:30 On Clock, Click Puzzle Piece To Activate.", function()
+    CeleronLife.RequireRestart("External add-on was loaded")
     loadstring(game:HttpGet("https://pastebin.com/raw/HfpQBAsF"))()
 end)
 
@@ -2112,11 +2293,11 @@ ballfolder:Toggle("Auto Goal", "Attempts To Steal The Ball And Score.", function
         local function disablecollisions()
             local gk = map:FindFirstChild("gkbarriar")
             if gk then
-                if gk:FindFirstChild("A") then gk.A.CanCollide = false end
-                if gk:FindFirstChild("B") then gk.B.CanCollide = false end
+                if gk:FindFirstChild("A") then CeleronLife.Set(gk.A, "CanCollide", false) end
+                if gk:FindFirstChild("B") then CeleronLife.Set(gk.B, "CanCollide", false) end
             end
-            if agoal then agoal.CanCollide = false end
-            if bgoal then bgoal.CanCollide = false end
+            if agoal then CeleronLife.Set(agoal, "CanCollide", false) end
+            if bgoal then CeleronLife.Set(bgoal, "CanCollide", false) end
         end
         
         local function stealball()
@@ -2145,7 +2326,7 @@ ballfolder:Toggle("Auto Goal", "Attempts To Steal The Ball And Score.", function
             return localplayer.Character and localplayer.Character:FindFirstChild("Ball") ~= nil
         end
         
-        autoGoalState.conn = runservice.RenderStepped:Connect(function()
+        autoGoalState.conn = CeleronLife.Connect(runservice.RenderStepped, function()
             if not autoGoalState.enabled then return end
             pcall(function()
                 if not ingame() then return end
@@ -2187,8 +2368,8 @@ ballfolder:Toggle("Always Ball", "Attempts To Always Hold The Ball (zero gravity
     })
     
     if alwaysBallState.enabled then
-        workspace.Gravity = 0
-        alwaysBallState.conn = coroutine.wrap(function()
+        CeleronLife.Set(workspace, "Gravity", 0)
+        alwaysBallState.conn = CeleronLife.Spawn(function()
             while alwaysBallState.enabled do
                 local root = game.Players.LocalPlayer.Character and game.Players.LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
                 local ball = workspace.Terrain:FindFirstChild("Ball")
@@ -2210,9 +2391,9 @@ ballfolder:Toggle("Always Ball", "Attempts To Always Hold The Ball (zero gravity
                 end
                 task.wait(0.1)
             end
-        end)()
+        end)
     else
-        workspace.Gravity = 196.2
+        CeleronLife.Set(workspace, "Gravity", 196.2)
     end
 end)
 
@@ -2225,10 +2406,10 @@ local flowPartData = {
     originalCFrame = nil
 }
 
-flowPartData.flowPart = Instance.new("Part")
+flowPartData.flowPart = CeleronLife.New("Part")
 flowPartData.flowPart.Size = Vector3.new(150, 1, 150)
-flowPartData.flowPart.Anchored = true
-flowPartData.flowPart.CanCollide = true
+CeleronLife.Set(flowPartData.flowPart, "Anchored", true)
+CeleronLife.Set(flowPartData.flowPart, "CanCollide", true)
 flowPartData.flowPart.Position = Vector3.new(-782, 2500, 1262)
 flowPartData.flowPart.Parent = workspace
 
@@ -2241,7 +2422,7 @@ ballfolder:Button("Get Flow (Req. Ball)", "Click To Attempt Getting Flow. Click 
     if flowPartData.flowActive then
         flowPartData.flowActive = false
         if flowPartData.flowConnection then
-            task.cancel(flowPartData.flowConnection)
+            CeleronLife.Cancel(flowPartData.flowConnection)
             flowPartData.flowConnection = nil
         end
         if flowPartData.originalCFrame then
@@ -2256,7 +2437,7 @@ ballfolder:Button("Get Flow (Req. Ball)", "Click To Attempt Getting Flow. Click 
     root.CFrame = flowPartData.flowPart.CFrame + Vector3.new(0, 5, 0)
     task.wait(0.67)
 
-    flowPartData.flowConnection = task.spawn(function()
+    flowPartData.flowConnection = CeleronLife.Spawn(function()
         local playerFolder = workspace:WaitForChild("characters"):WaitForChild(flowPartData.LocalPlayer.Name)
         local flow = playerFolder:WaitForChild("state"):WaitForChild("flow")
         local gks = {A = workspace.gks:FindFirstChild("A"), B = workspace.gks:FindFirstChild("B")}
@@ -2389,7 +2570,7 @@ ballfolder:Button("Steal Ball", "Repeatedly Attempts To Get The Ball. Click Agai
 
     stealActive = true
 
-    spawn(function()
+    CeleronLife.Spawn(function()
         while stealActive and hrp and hrp.Parent and not flowPartData.LocalPlayer.Character:FindFirstChild("Ball") do
             local ball = workspace.Terrain:FindFirstChild("Ball")
             if ball then
@@ -2425,7 +2606,7 @@ ballfolder:Button("Bring Ball", "Steals The Ball Then Teleports Back. Click Agai
 
     stealActive = true
 
-    spawn(function()
+    CeleronLife.Spawn(function()
         local orig = hrp.CFrame
 
         while stealActive and hrp and hrp.Parent and not flowPartData.LocalPlayer.Character:FindFirstChild("Ball") do
@@ -2468,7 +2649,7 @@ ballfolder:Button("Steal Ball (Aiku)", "Repeatedly Attempts To Get The Ball Via 
 
     stealActive = true
 
-    spawn(function()
+    CeleronLife.Spawn(function()
         while stealActive and hrp and hrp.Parent and not flowPartData.LocalPlayer.Character:FindFirstChild("Ball") do
             local ball = workspace.Terrain:FindFirstChild("Ball")
             if ball then
@@ -2504,7 +2685,7 @@ ballfolder:Button("Bring Ball (Aiku)", "Steals The Ball Via Reflex Tackle Then T
 
     stealActive = true
 
-    spawn(function()
+    CeleronLife.Spawn(function()
         local orig = hrp.CFrame
 
         while stealActive and hrp and hrp.Parent and not flowPartData.LocalPlayer.Character:FindFirstChild("Ball") do
@@ -2567,7 +2748,7 @@ function updateCharacter()
 end
 
 updateCharacter()
-player.CharacterAdded:Connect(updateCharacter)
+CeleronLife.Connect(player.CharacterAdded, updateCharacter)
 
 function noty(title, text)
     starterGui:SetCore("SendNotification", {
@@ -2610,30 +2791,30 @@ function forwardRush()
     dashState.rushing = true
     clearPreviousDashForces()
 
-    local animator = dashState.humanoid:FindFirstChildOfClass("Animator") or Instance.new("Animator", dashState.humanoid)
-    local animation = Instance.new("Animation")
+    local animator = dashState.humanoid:FindFirstChildOfClass("Animator") or CeleronLife.New("Animator", dashState.humanoid)
+    local animation = CeleronLife.New("Animation")
     animation.AnimationId = forward_animm
-    local animationTrack = animator:LoadAnimation(animation)
+    local animationTrack = CeleronLife.Animation(animator, animation)
     animationTrack:Play()
 
-    task.delay(0, function()
-        local sound = Instance.new("Sound")
+    CeleronLife.Delay(0, function()
+        local sound = CeleronLife.New("Sound")
         sound.SoundId = "rbxassetid://105267293181745"
         sound.Parent = dashState.rootPart
         sound:Play()
-        sound.Ended:Connect(function() sound:Destroy() end)
+        CeleronLife.Connect(sound.Ended, function() sound:Destroy() end)
     end)
 
-    local bv = Instance.new("BodyVelocity")
+    local bv = CeleronLife.New("BodyVelocity")
     bv.Name = "DashBV_" .. tostring(os.clock())
     bv.MaxForce = Vector3.new(2000000, 20000, 2000000)
     bv.P = 1500
     bv.Parent = dashState.rootPart
 
     local dashId = "ForwardRush_" .. tostring(os.clock())
-    runService:BindToRenderStep(dashId, Enum.RenderPriority.Character.Value + 10, function()
+    CeleronLife.Bind(runService, dashId, Enum.RenderPriority.Character.Value + 10, function()
         if not dashState.rootPart or not dashState.rootPart.Parent or not bv or not bv.Parent then
-            runService:UnbindFromRenderStep(dashId)
+            CeleronLife.Unbind(runService, dashId)
             if bv then bv:Destroy() end
             dashState.rushing = false
             return
@@ -2641,8 +2822,8 @@ function forwardRush()
         bv.Velocity = dashState.rootPart.CFrame.LookVector * 100
     end)
 
-    task.delay(0.5, function()
-        runService:UnbindFromRenderStep(dashId)
+    CeleronLife.Delay(0.5, function()
+        CeleronLife.Unbind(runService, dashId)
         if bv then bv:Destroy() end
         dashState.rushing = false
     end)
@@ -2658,28 +2839,28 @@ function sideDash(direction)
     clearPreviousDashForces()
 
     local targetAnimId = (direction == "right") and sideright_animm or sideleft_animm
-    local animator = dashState.humanoid:FindFirstChildOfClass("Animator") or Instance.new("Animator", dashState.humanoid)
-    local animation = Instance.new("Animation")
+    local animator = dashState.humanoid:FindFirstChildOfClass("Animator") or CeleronLife.New("Animator", dashState.humanoid)
+    local animation = CeleronLife.New("Animation")
     animation.AnimationId = targetAnimId
-    local animationTrack = animator:LoadAnimation(animation)
+    local animationTrack = CeleronLife.Animation(animator, animation)
     animationTrack:Play()
 
-    local sound = Instance.new("Sound")
+    local sound = CeleronLife.New("Sound")
     sound.SoundId = "rbxassetid://71212694698006"
     sound.Parent = dashState.rootPart
     sound:Play()
-    sound.Ended:Connect(function() sound:Destroy() end)
+    CeleronLife.Connect(sound.Ended, function() sound:Destroy() end)
 
-    local bv = Instance.new("BodyVelocity")
+    local bv = CeleronLife.New("BodyVelocity")
     bv.Name = "DashBV_" .. tostring(os.clock())
     bv.MaxForce = Vector3.new(2000000, 20000, 2000000)
     bv.P = 1500
     bv.Parent = dashState.rootPart
 
     local dashId = "SideDash_" .. tostring(os.clock())
-    runService:BindToRenderStep(dashId, Enum.RenderPriority.Character.Value + 10, function()
+    CeleronLife.Bind(runService, dashId, Enum.RenderPriority.Character.Value + 10, function()
         if not dashState.rootPart or not dashState.rootPart.Parent or not bv or not bv.Parent then
-            runService:UnbindFromRenderStep(dashId)
+            CeleronLife.Unbind(runService, dashId)
             if bv then bv:Destroy() end
             dashState.sideDashing = false
             return
@@ -2688,8 +2869,8 @@ function sideDash(direction)
         bv.Velocity = rightVec * (direction == "right" and 75 or -75)
     end)
 
-    task.delay(0.4, function()
-        runService:UnbindFromRenderStep(dashId)
+    CeleronLife.Delay(0.4, function()
+        CeleronLife.Unbind(runService, dashId)
         if bv then bv:Destroy() end
         dashState.sideDashing = false
     end)
@@ -2707,7 +2888,7 @@ end)
 
 if not dashState.dashBindsSetup then
     dashState.dashBindsSetup = true
-    userInputService.InputBegan:Connect(function(input, gameProcessed)
+    CeleronLife.Connect(userInputService.InputBegan, function(input, gameProcessed)
         if gameProcessed then return end
         if input.KeyCode == Enum.KeyCode.F then
             forwardRush()
@@ -2733,9 +2914,9 @@ breakball:Button("Break Ball (Player Method, Req. Ball)", "Breaks The Ball By Go
 
     for x = 0, 2 do
         for z = 0, 2 do
-            local part = Instance.new("Part")
+            local part = CeleronLife.New("Part")
             part.Size = partSize
-            part.Anchored = true
+            CeleronLife.Set(part, "Anchored", true)
             part.Position = baseplatePosition + Vector3.new(x * (partSize.X + gap), 0, z * (partSize.Z + gap))
             part.Parent = workspace
         end
@@ -2758,9 +2939,9 @@ breakball:Button("Break Ball (Ball Method, Req. Ball)", "Breaks The Ball By Kick
         local originalPosition = humanoidRootPart.Position
         humanoidRootPart.CFrame = CFrame.new(Vector3.new(-390, 475, 354))
         task.wait(0.3)
-        virtualInputManager:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
+        CeleronLife.Key(virtualInputManager, true, Enum.KeyCode.Space, false, game)
         task.wait(0.1)
-        virtualInputManager:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
+        CeleronLife.Key(virtualInputManager, false, Enum.KeyCode.Space, false, game)
         task.wait(0.3)
         humanoidRootPart.CFrame = CFrame.new(originalPosition)
     end
@@ -2801,7 +2982,7 @@ ballmag:Toggle("Ball Magnet", "Ball Magnet, Uses Set Radius As Range.", function
             ballMagnetState.conn:Disconnect()
         end
 
-        ballMagnetState.conn = RunService.Heartbeat:Connect(function()
+        ballMagnetState.conn = CeleronLife.Connect(RunService.Heartbeat, function()
             local radius = ballMagnetState.radius or 1
             if radius < 2 then return end
 
@@ -2853,7 +3034,7 @@ if Players.LocalPlayer.Character then
     setupCharacter(Players.LocalPlayer.Character)
 end
 
-Players.LocalPlayer.CharacterAdded:Connect(function(char)
+CeleronLife.Connect(Players.LocalPlayer.CharacterAdded, function(char)
     setupCharacter(char)
 end)
 
@@ -2888,7 +3069,7 @@ ballmag:Toggle("Ball Magnet Radius Hitbox", "Shows The Magnet's Radius Hitbox.",
 
     stopVizLoop()
 
-    ballMagnetState.vizLoop = RunService.Heartbeat:Connect(function()
+    ballMagnetState.vizLoop = CeleronLife.Connect(RunService.Heartbeat, function()
         if not ballMagnetState.vizEnabled or not ballMagnetState.active then
             removeHitbox()
             return
@@ -2908,16 +3089,16 @@ ballmag:Toggle("Ball Magnet Radius Hitbox", "Shows The Magnet's Radius Hitbox.",
         end
 
         if not ballMagnetState.hitbox then
-            local hitbox = Instance.new("Part")
+            local hitbox = CeleronLife.New("Part")
             hitbox.Name = "BallMagnetRange"
             hitbox.Shape = Enum.PartType.Ball
             hitbox.Material = Enum.Material.Neon
             hitbox.Color = Color3.fromRGB(15, 155, 155)
-            hitbox.Transparency = 0.9
-            hitbox.CanCollide = false
-            hitbox.CanTouch = false
-            hitbox.CanQuery = false
-            hitbox.Anchored = true
+            CeleronLife.Set(hitbox, "Transparency", 0.9)
+            CeleronLife.Set(hitbox, "CanCollide", false)
+            CeleronLife.Set(hitbox, "CanTouch", false)
+            CeleronLife.Set(hitbox, "CanQuery", false)
+            CeleronLife.Set(hitbox, "Anchored", true)
             hitbox.Massless = true
             hitbox.Parent = workspace
             ballMagnetState.hitbox = hitbox
@@ -2983,7 +3164,7 @@ if existingGui then
     existingGui:Destroy()
 end
 
-local screenGui = Instance.new("ScreenGui")
+local screenGui = CeleronLife.New("ScreenGui")
 screenGui.Name = "cubies"
 screenGui.ResetOnSpawn = false
 screenGui.Parent = playerGui
@@ -3044,7 +3225,7 @@ function positionCubes()
     
     for i, configuration in ipairs(layoutCounters) do
         local labelText = configuration.labelText
-        local frame = Instance.new("Frame")
+        local frame = CeleronLife.New("Frame")
         frame.Name = "Cube_" .. labelText
         
         local posX = startX
@@ -3057,7 +3238,7 @@ function positionCubes()
         
         visualCubeElements[i] = frame
         
-        local label = Instance.new("TextLabel")
+        local label = CeleronLife.New("TextLabel")
         label.Name = "Label_" .. labelText
         
         local labelX = posX + cubesizeeee + icantrememberwhatthisisgapxtho
@@ -3092,13 +3273,13 @@ if autoSkillState.showActiveCounters then
 else
     screenGui.Enabled = false
 end
-icon:GetPropertyChangedSignal("AbsolutePosition"):Connect(function()
+CeleronLife.Connect(icon:GetPropertyChangedSignal("AbsolutePosition"), function()
     if autoSkillState.showActiveCounters then
         positionCubes()
     end
 end)
 
-icon:GetPropertyChangedSignal("AbsolutePosition"):Connect(positionCubes)
+CeleronLife.Connect(icon:GetPropertyChangedSignal("AbsolutePosition"), positionCubes)
 
 
 local steal_anims = {
@@ -3164,7 +3345,7 @@ function montackleanim(animator, targetPlayer)
         connections[targetPlayer].animLoop:Disconnect()
     end
 
-    local animConnection = animator.AnimationPlayed:Connect(function(animTrack)
+    local animConnection = CeleronLife.Connect(animator.AnimationPlayed, function(animTrack)
         local isTackle = false
         for _, id in ipairs(steal_anims) do
             if animTrack.Animation.AnimationId == id then
@@ -3178,7 +3359,7 @@ function montackleanim(animator, targetPlayer)
 
         local lastFire = 0
         local loopConn
-        loopConn = game:GetService("RunService").Heartbeat:Connect(function()
+        loopConn = CeleronLife.Connect(game:GetService("RunService").Heartbeat, function()
             if not animTrack.IsPlaying or not hasball() then
                 if loopConn then loopConn:Disconnect() end
                 return
@@ -3245,15 +3426,15 @@ function setupPlayer(plr)
     end
 
     if plr.Character then onCharAdded(plr.Character) end
-    plr.CharacterAdded:Connect(onCharAdded)
+    CeleronLife.Connect(plr.CharacterAdded, onCharAdded)
 end
 
 for _, plr in ipairs(Players:GetPlayers()) do
     setupPlayer(plr)
 end
 
-Players.PlayerAdded:Connect(setupPlayer)
-Players.PlayerRemoving:Connect(function(plr)
+CeleronLife.Connect(Players.PlayerAdded, setupPlayer)
+CeleronLife.Connect(Players.PlayerRemoving, function(plr)
     if connections[plr] then
         for _, conn in pairs(connections[plr]) do
             if typeof(conn) == "RBXScriptConnection" then conn:Disconnect() end
@@ -3320,7 +3501,7 @@ createAutoCounter("T Special", "toggleTSpecial")
 
 if not autoSkillState.keybindSetup then
     autoSkillState.keybindSetup = true
-    UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    CeleronLife.Connect(UserInputService.InputBegan, function(input, gameProcessed)
         if gameProcessed or not autoSkillState.keybindsEnabled then return end
         local keyMap = {
             [Enum.KeyCode.Z] = {"toggleDribble", "Auto Dribble"},
@@ -3470,7 +3651,7 @@ local function stopInvisibility()
         invisState.animationTrack = nil
     end
     if invisState.humanoid then
-        invisState.humanoid.CameraOffset = Vector3.new(0, 0, 0)
+        CeleronLife.Set(invisState.humanoid, "CameraOffset", Vector3.new(0, 0, 0))
     end
 end
 
@@ -3478,9 +3659,9 @@ local function startInvisibility()
     stopInvisibility()
     if not invisState.humanoid then return end
 
-    local anim = Instance.new("Animation")
+    local anim = CeleronLife.New("Animation")
     anim.AnimationId = AnimationId
-    local track = invisState.humanoid:LoadAnimation(anim)
+    local track = CeleronLife.Animation(invisState.humanoid, anim)
     track.Priority = Enum.AnimationPriority.Action4
     track.Looped = false
     track:Play(0)
@@ -3498,11 +3679,11 @@ local function setupCharacter(char)
     end
 end
 
-RunService.RenderStepped:Connect(function()
+CeleronLife.Connect(RunService.RenderStepped, function()
     if not invisState.active then return end
     if not invisState.humanoid or not invisState.character then return end
 
-    invisState.humanoid.CameraOffset = Vector3.new(0, 0, 0)
+    CeleronLife.Set(invisState.humanoid, "CameraOffset", Vector3.new(0, 0, 0))
 
     local rootPart = invisState.character:FindFirstChild("HumanoidRootPart")
     if rootPart then
@@ -3516,7 +3697,7 @@ RunService.RenderStepped:Connect(function()
     end
 end)
 
-player.CharacterAdded:Connect(setupCharacter)
+CeleronLife.Connect(player.CharacterAdded, setupCharacter)
 
 if player.Character then
     setupCharacter(player.Character)
@@ -3547,11 +3728,11 @@ add:Button("Invisibility V2 (Method: Clone)", "Makes You Almost Fully Invisible 
 
     if not character:FindFirstChild("Humanoid") or not character:FindFirstChild("HumanoidRootPart") then return end
 
-    character.Archivable = true
+    CeleronLife.Set(character, "Archivable", true)
     local characterroot = character:WaitForChild("HumanoidRootPart")
-    characterroot.Transparency = 1
+    CeleronLife.Set(characterroot, "Transparency", 1)
 
-    local clone = character:Clone()
+    local clone = CeleronLife.Clone(character)
     if not clone then return end
 
     clone.Name = player.Name .. "_Ghost"
@@ -3560,19 +3741,19 @@ add:Button("Invisibility V2 (Method: Clone)", "Makes You Almost Fully Invisible 
     for _, obj in ipairs(clone:GetDescendants()) do
         if obj:IsA("BasePart") or obj:IsA("MeshPart") or obj:IsA("Part") then
             if obj.Name == "HumanoidRootPart" then
-                obj.Transparency = 1
+                CeleronLife.Set(obj, "Transparency", 1)
             else
-                obj.Transparency = 0.4
+                CeleronLife.Set(obj, "Transparency", 0.4)
             end
-            obj.CanCollide = true
+            CeleronLife.Set(obj, "CanCollide", true)
         elseif obj:IsA("Decal") or obj:IsA("Texture") or obj:IsA("ShirtGraphic") then
-            obj.Transparency = 0
+            CeleronLife.Set(obj, "Transparency", 0)
         end
     end
 
     local cloneroot = clone:WaitForChild("HumanoidRootPart", 5)
     if cloneroot then
-        cloneroot.Transparency = 1
+        CeleronLife.Set(cloneroot, "Transparency", 1)
     end
 
     local clonehumanoid = clone:WaitForChild("Humanoid", 5)
@@ -3582,27 +3763,27 @@ add:Button("Invisibility V2 (Method: Clone)", "Makes You Almost Fully Invisible 
     end
 
     cloneroot.CFrame = character.HumanoidRootPart.CFrame + Vector3.new(0, 5, 0)
-    clonehumanoid.PlatformStand = false
-    clonehumanoid.WalkSpeed = 75
-    clonehumanoid.JumpPower = 50
+    CeleronLife.Set(clonehumanoid, "PlatformStand", false)
+    CeleronLife.Set(clonehumanoid, "WalkSpeed", 75)
+    CeleronLife.Set(clonehumanoid, "JumpPower", 50)
 
-    player.Character = clone
-    workspace.CurrentCamera.CameraSubject = clonehumanoid
+    CeleronLife.Set(player, "Character", clone)
+    CeleronLife.Set(workspace.CurrentCamera, "CameraSubject", clonehumanoid)
 
     local animations = {
         Run  = "rbxassetid://90801998022970",
         Jump = "rbxassetid://80330677678466"
     }
 
-    local runanim = Instance.new("Animation")
+    local runanim = CeleronLife.New("Animation")
     runanim.AnimationId = animations.Run
-    local runtrack = clonehumanoid:LoadAnimation(runanim)
+    local runtrack = CeleronLife.Animation(clonehumanoid, runanim)
     runtrack.Looped = true
     runtrack.Priority = Enum.AnimationPriority.Movement
 
-    local jumpanim = Instance.new("Animation")
+    local jumpanim = CeleronLife.New("Animation")
     jumpanim.AnimationId = animations.Jump
-    local jumptrack = clonehumanoid:LoadAnimation(jumpanim)
+    local jumptrack = CeleronLife.Animation(clonehumanoid, jumpanim)
     jumptrack.Looped = false
     jumptrack.Priority = Enum.AnimationPriority.Action
 
@@ -3611,7 +3792,7 @@ add:Button("Invisibility V2 (Method: Clone)", "Makes You Almost Fully Invisible 
     local teleportconn
     local speedenforceconn
 
-    UserInputService.InputBegan:Connect(function(input, gameprocessed)
+    CeleronLife.Connect(UserInputService.InputBegan, function(input, gameprocessed)
         if gameprocessed then return end
         if input.KeyCode == Enum.KeyCode.Z and enabled then
             enabled = false
@@ -3621,8 +3802,8 @@ add:Button("Invisibility V2 (Method: Clone)", "Makes You Almost Fully Invisible 
             teleportconn = nil
             speedenforceconn = nil
             
-            player.Character = character
-            workspace.CurrentCamera.CameraSubject = character:FindFirstChild("Humanoid")
+            CeleronLife.Set(player, "Character", character)
+            CeleronLife.Set(workspace.CurrentCamera, "CameraSubject", character:FindFirstChild("Humanoid"))
             
             if clone then clone:Destroy() end
             clone = nil
@@ -3630,13 +3811,13 @@ add:Button("Invisibility V2 (Method: Clone)", "Makes You Almost Fully Invisible 
             for _, part in ipairs(character:GetDescendants()) do
                 if part:IsA("BasePart") or part:IsA("MeshPart") then
                     if part.Name == "HumanoidRootPart" then
-                        part.Transparency = 1
+                        CeleronLife.Set(part, "Transparency", 1)
                     else
-                        part.Transparency = 0
+                        CeleronLife.Set(part, "Transparency", 0)
                     end
-                    part.CanCollide = true
+                    CeleronLife.Set(part, "CanCollide", true)
                 elseif part:IsA("Decal") or part:IsA("Texture") or part:IsA("ShirtGraphic") then
-                    part.Transparency = 0
+                    CeleronLife.Set(part, "Transparency", 0)
                 end
             end
             
@@ -3646,7 +3827,7 @@ add:Button("Invisibility V2 (Method: Clone)", "Makes You Almost Fully Invisible 
         end
     end)
 
-    teleportconn = RunService.Heartbeat:Connect(function()
+    teleportconn = CeleronLife.Connect(RunService.Heartbeat, function()
         if not enabled then return end
         if not cloneroot or not cloneroot.Parent or not characterroot or not characterroot.Parent then return end
         local clonepos = cloneroot.Position
@@ -3654,20 +3835,20 @@ add:Button("Invisibility V2 (Method: Clone)", "Makes You Almost Fully Invisible 
         characterroot.CFrame = CFrame.new(underpos, clonepos)
         for _, part in ipairs(character:GetDescendants()) do
             if part:IsA("BasePart") or part:IsA("MeshPart") then
-                part.Transparency = 1
-                part.CanCollide = false
+                CeleronLife.Set(part, "Transparency", 1)
+                CeleronLife.Set(part, "CanCollide", false)
             end
         end
     end)
 
-    speedenforceconn = RunService.RenderStepped:Connect(function()
+    speedenforceconn = CeleronLife.Connect(RunService.RenderStepped, function()
         if not enabled then return end
         if not clonehumanoid or not clonehumanoid.Parent then return end
-        clonehumanoid.WalkSpeed = 75
-        clonehumanoid.JumpPower = 50
+        CeleronLife.Set(clonehumanoid, "WalkSpeed", 75)
+        CeleronLife.Set(clonehumanoid, "JumpPower", 50)
     end)
 
-    RunService.Heartbeat:Connect(function()
+    CeleronLife.Connect(RunService.Heartbeat, function()
         if not enabled or not clonehumanoid or not clonehumanoid.Parent then return end
         local moving = clonehumanoid.MoveDirection.Magnitude > 0.01
         local currentstate = clonehumanoid:GetState()
@@ -3691,7 +3872,7 @@ add:Button("Invisibility V2 (Method: Clone)", "Makes You Almost Fully Invisible 
         end
     end)
 
-    player.CharacterRemoving:Connect(function()
+    CeleronLife.Connect(player.CharacterRemoving, function()
         enabled = false
         if teleportconn then teleportconn:Disconnect() end
         if speedenforceconn then speedenforceconn:Disconnect() end
@@ -3747,7 +3928,7 @@ local function getClosestPlayerToCursor()
     return closestChar
 end
 
-UserInputService.InputBegan:Connect(function(input, gp)
+CeleronLife.Connect(UserInputService.InputBegan, function(input, gp)
     if gp then return end
     if not passingState.InfiniteRangePassing then return end
     if passingState.busy then return end
@@ -3771,7 +3952,7 @@ UserInputService.InputBegan:Connect(function(input, gp)
         }
     )
 
-    task.delay(0.1, function()
+    CeleronLife.Delay(0.1, function()
         passingState.busy = false
     end)
 end)
@@ -3790,6 +3971,7 @@ add:Toggle("Auto Break Server (Demon's Contract)", "When Using Demon's Contract 
     local StarterGui = game:GetService("StarterGui")
 
     getgenv().AutoBreakServerEnabled = v
+    CeleronLife.AutoBreakUsed = true
 
     StarterGui:SetCore("SendNotification", {
         Title = "Auto Break Server",
@@ -3814,7 +3996,7 @@ add:Toggle("Auto Break Server (Demon's Contract)", "When Using Demon's Contract 
             getgenv().AutoBreakServerConnection:Disconnect()
         end
 
-        getgenv().AutoBreakServerConnection = animator.AnimationPlayed:Connect(function(track)
+        getgenv().AutoBreakServerConnection = CeleronLife.Connect(animator.AnimationPlayed, function(track)
             if not getgenv().AutoBreakServerEnabled or getgenv().DemonContractActive then
                 return
             end
@@ -3822,7 +4004,7 @@ add:Toggle("Auto Break Server (Demon's Contract)", "When Using Demon's Contract 
             if track.Animation and track.Animation.AnimationId == "rbxassetid://91509980165830" then
                 getgenv().DemonContractActive = true
 
-                task.delay(2, function()
+                CeleronLife.Delay(2, function()
                     getgenv().DemonContractActive = false
 
                     local charNow = Players.LocalPlayer.Character
@@ -3841,7 +4023,7 @@ add:Toggle("Auto Break Server (Demon's Contract)", "When Using Demon's Contract 
         hookCharacter(Players.LocalPlayer.Character)
     end
 
-    Players.LocalPlayer.CharacterAdded:Connect(hookCharacter)
+    CeleronLife.Connect(Players.LocalPlayer.CharacterAdded, hookCharacter)
 end)
 
 add:Button("Steal Screen Time (funny)", "Click Z To Disable, Steals Screen Time.", function()
@@ -3851,7 +4033,7 @@ add:Button("Steal Screen Time (funny)", "Click Z To Disable, Steals Screen Time.
 
     local stopped = false
 
-    game.UserInputService.InputBegan:Connect(function(key, bg)
+    CeleronLife.Connect(game.UserInputService.InputBegan, function(key, bg)
         if bg then return end
 
         if key.KeyCode == Enum.KeyCode.Z then
@@ -3871,7 +4053,7 @@ add:Button("Steal Screen Time (funny)", "Click Z To Disable, Steals Screen Time.
     end
 
     local con
-    con = game["Run Service"].RenderStepped:Connect(function()
+    con = CeleronLife.Connect(game["Run Service"].RenderStepped, function()
         if stopped then
             CleanupFloat()
             con:Disconnect()
@@ -3884,18 +4066,18 @@ add:Button("Steal Screen Time (funny)", "Click Z To Disable, Steals Screen Time.
 
         if cam.CameraType == Enum.CameraType.Scriptable then
             if incut == false then
-                anim = hum.Animator:LoadAnimation(game:GetService("ReplicatedStorage").emoteWiki.myanimefans.Animation)
+                anim = CeleronLife.Animation(hum.Animator, game:GetService("ReplicatedStorage").emoteWiki.myanimefans.Animation)
                 anim.Looped = true
                 anim:Play()
                 anim:AdjustSpeed(4)
 
-                bg = Instance.new("BodyGyro")
+                bg = CeleronLife.New("BodyGyro")
                 bg.MaxTorque = Vector3.new(math.huge, math.huge, math.huge)
                 bg.P = 10000
                 bg.D = 500
                 bg.Parent = root
 
-                bp = Instance.new("BodyPosition")
+                bp = CeleronLife.New("BodyPosition")
                 bp.MaxForce = Vector3.new(math.huge, math.huge, math.huge)
                 bp.P = 10000
                 bp.D = 500
@@ -3935,12 +4117,14 @@ add:Button("Goalkeeper Anywhere (Rejoin To Disable.)", "Allows You To Do GK Side
     local env = require(module)
 
     local oldfunc
+    CeleronLife.RequireRestart("Goalkeeper Anywhere installed an external function hook")
     oldfunc = hookfunction(env.checkGK, function (...)
         return true
     end)
 end)
 
 add:Button("Shachoko GK Catch (Req. GK Position.)", "Makes It Almost Impossible To Be Scored On As GK And Does Shachoko Kick.", function()
+CeleronLife.RequireRestart("External add-on was loaded")
 loadstring(game:HttpGet("https://pastebin.com/raw/Hr1HnK38"))()
 end)
 
@@ -3962,16 +4146,16 @@ local function setCollide(state)
     local ag = ws.map.Agoal
     local bg = ws.map.Bgoal
 
-    if a then a.CanCollide = state end
-    if b then b.CanCollide = state end
-    if ag then ag.CanCollide = state end
-    if bg then bg.CanCollide = state end
+    if a then CeleronLife.Set(a, "CanCollide", state) end
+    if b then CeleronLife.Set(b, "CanCollide", state) end
+    if ag then CeleronLife.Set(ag, "CanCollide", state) end
+    if bg then CeleronLife.Set(bg, "CanCollide", state) end
 end
 
 oth:Toggle("Blatant Mode", "Removes Collisions With Goal Boxes.", function()
     blatantState.enabled = not blatantState.enabled
     if blatantState.enabled then
-        blatantState.loopConnection = rs.Heartbeat:Connect(function() setCollide(false) end)
+        blatantState.loopConnection = CeleronLife.Connect(rs.Heartbeat, function() setCollide(false) end)
         sg:SetCore("SendNotification",{Title="Blatant Mode",Text="Enabled.",Duration=3})
     else
         if blatantState.loopConnection then blatantState.loopConnection:Disconnect() blatantState.loopConnection = nil end
@@ -3992,8 +4176,8 @@ local function applyNoStun()
     if not c then return end
     local h = c:FindFirstChild("Humanoid")
     if h then
-        h.WalkSpeed = 40
-        h.JumpPower = 50
+        CeleronLife.Set(h, "WalkSpeed", 40)
+        CeleronLife.Set(h, "JumpPower", 50)
         h:SetStateEnabled(Enum.HumanoidStateType.Jumping, true)
     end
 end
@@ -4004,7 +4188,7 @@ local function setupCharacter(char)
     end
 end
 
-nostunPlayer.CharacterAdded:Connect(setupCharacter)
+CeleronLife.Connect(nostunPlayer.CharacterAdded, setupCharacter)
 
 if nostunPlayer.Character then
     setupCharacter(nostunPlayer.Character)
@@ -4020,7 +4204,7 @@ oth:Toggle("No Stun", "Overrides The Stunned State So You Can Move.", function(v
     end
 end)
 
-game:GetService("RunService").RenderStepped:Connect(function()
+CeleronLife.Connect(game:GetService("RunService").RenderStepped, function()
     if nostunState.enabled then
         applyNoStun()
     end
@@ -4040,7 +4224,7 @@ oth:Toggle("Spam Brick Sound (5v5 + GK Only.)", "This SHOULD Be Self Explanatory
             Duration = 3
         })
 
-        task.spawn(function()
+        CeleronLife.Spawn(function()
             local char = game.Players.LocalPlayer.Character
             local root = char:WaitForChild("HumanoidRootPart")
 
@@ -4085,12 +4269,12 @@ oth:Toggle("Spam Brick Sound (5v5 + GK Only.)", "This SHOULD Be Self Explanatory
 end)
 
 if not workspace:FindFirstChild("ddddegrdgdhgrgtedrhgdrtg") then
-    local p = Instance.new("Part")
+    local p = CeleronLife.New("Part")
     p.Name = "ddddegrdgdhgrgtedrhgdrtg"
     p.Size = Vector3.new(1000, 1, 1000)
-    p.Transparency = 1
-    p.Anchored = true
-    p.CanCollide = true
+    CeleronLife.Set(p, "Transparency", 1)
+    CeleronLife.Set(p, "Anchored", true)
+    CeleronLife.Set(p, "CanCollide", true)
     p.Position = Vector3.new(5000, 750, 5000)
     p.Parent = workspace
 end
@@ -4150,7 +4334,7 @@ function killthemNOW()
     local humanoid = character:FindFirstChildOfClass("Humanoid") or character:WaitForChild("Humanoid", 5)
     if not humanoid then return end
     
-    connection = humanoid.AnimationPlayed:Connect(function(animTrack)
+    connection = CeleronLife.Connect(humanoid.AnimationPlayed, function(animTrack)
         if not youareamurderer then return end
         if not isgrabbing(animTrack) then return end
         
@@ -4174,14 +4358,14 @@ function killthemNOW()
         end
         
         local isAnimPlaying = true
-        local teleportLoop = game:GetService("RunService").Heartbeat:Connect(function()
+        local teleportLoop = CeleronLife.Connect(game:GetService("RunService").Heartbeat, function()
             if isAnimPlaying and root and root.Parent then
                 root.CFrame = CFrame.new(targetPos)
             end
         end)
         
         local killConn
-        killConn = animTrack.Stopped:Connect(function()
+        killConn = CeleronLife.Connect(animTrack.Stopped, function()
             if killConn then killConn:Disconnect() end
             isAnimPlaying = false
             if teleportLoop then teleportLoop:Disconnect() end
@@ -4190,7 +4374,7 @@ function killthemNOW()
             end
         end)
         
-        task.delay(10, function()
+        CeleronLife.Delay(10, function()
             if killConn then killConn:Disconnect() end
             if teleportLoop then teleportLoop:Disconnect() end
             isAnimPlaying = false
@@ -4221,7 +4405,7 @@ murder:Dropdown("Attack Method", {"KILL, KILL, KILL!", "New Commentator?", "Pris
     })
 end)
 
-game:GetService("Players").LocalPlayer.CharacterAdded:Connect(function(char)
+CeleronLife.Connect(game:GetService("Players").LocalPlayer.CharacterAdded, function(char)
     if connection then
         connection:Disconnect()
         connection = nil
@@ -4296,10 +4480,10 @@ local function startLerpToBall(hrp, ball, track)
     trapState.active = true
 
     if trapState.alignOri then trapState.alignOri:Destroy() end
-    local ao = Instance.new("AlignOrientation")
+    local ao = CeleronLife.New("AlignOrientation")
     ao.Name = "TrapFaceAlign"
     ao.Mode = Enum.OrientationAlignmentMode.OneAttachment
-    ao.Attachment0 = hrp:FindFirstChild("RootAttachment") or Instance.new("Attachment", hrp)
+    ao.Attachment0 = hrp:FindFirstChild("RootAttachment") or CeleronLife.New("Attachment", hrp)
     ao.RigidityEnabled = false
     ao.MaxTorque = 20000
     ao.Responsiveness = 1000
@@ -4308,7 +4492,7 @@ local function startLerpToBall(hrp, ball, track)
 
     if trapState.conn then trapState.conn:Disconnect() end
 
-    trapState.conn = RunService.RenderStepped:Connect(function(dt)
+    trapState.conn = CeleronLife.Connect(RunService.RenderStepped, function(dt)
         if not trapState.track or not trapState.track.IsPlaying then
             cleanupTrap()
             return
@@ -4338,7 +4522,7 @@ local function startLerpToBall(hrp, ball, track)
         end
     end)
 
-    track.Stopped:Connect(function()
+    CeleronLife.Connect(track.Stopped, function()
         cleanupTrap()
     end)
 end
@@ -4347,7 +4531,7 @@ local function hookTraps(char)
     local animator = char:WaitForChild("Humanoid"):WaitForChild("Animator")
     local hrp = char:WaitForChild("HumanoidRootPart")
 
-    animator.AnimationPlayed:Connect(function(track)
+    CeleronLife.Connect(animator.AnimationPlayed, function(track)
         if not trapState.enabled then return end
         if not track.Animation then return end
 
@@ -4356,7 +4540,7 @@ local function hookTraps(char)
             if id == animId and os.clock() >= trapState.armTime then
                 trapState.detected = true
 
-                task.delay(0.05, function()
+                CeleronLife.Delay(0.05, function()
                     if track.IsPlaying then
                         local ball = findBall()
                         if ball then
@@ -4378,9 +4562,9 @@ end
 if player.Character then
     setupCharacter(player.Character)
 end
-player.CharacterAdded:Connect(setupCharacter)
+CeleronLife.Connect(player.CharacterAdded, setupCharacter)
 
-UserInputService.InputBegan:Connect(function(input, gameProcessed)
+CeleronLife.Connect(UserInputService.InputBegan, function(input, gameProcessed)
     if gameProcessed then return end
     if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
 
@@ -4392,7 +4576,7 @@ UserInputService.InputBegan:Connect(function(input, gameProcessed)
     trapState.armTime = os.clock()
     trapState.detected = false
 
-    task.delay(armWindow, function()
+    CeleronLife.Delay(armWindow, function()
         if not trapState.detected then return end
 
         local char = player.Character
@@ -4769,7 +4953,7 @@ end
 
 local function startUpdateIfNeeded()
     if not renderConn and #ActiveDashes > 0 then
-        renderConn = game:GetService("RunService").RenderStepped:Connect(updateDashes)
+        renderConn = CeleronLife.Connect(game:GetService("RunService").RenderStepped, updateDashes)
     end
 end
 
@@ -4777,7 +4961,7 @@ local function startDash(hrp, cfg, track, directionName)
     local dist = Distances[cfg.sliderVar]
     if dist <= 0 then return end
     
-    task.delay(cfg.wait or 0, function()
+    CeleronLife.Delay(cfg.wait or 0, function()
         if not hrp or not hrp.Parent then return end
         
         local dash = {
@@ -4796,7 +4980,7 @@ local function startDash(hrp, cfg, track, directionName)
             dash.speed = cfg.speed
             if track then
                 local stoppedConn
-                stoppedConn = track.Stopped:Connect(function()
+                stoppedConn = CeleronLife.Connect(track.Stopped, function()
                     dash.remaining = 0
                     if stoppedConn then stoppedConn:Disconnect() end
                 end)
@@ -4848,13 +5032,13 @@ local function setupCharacter(char)
     if not animator then return end
     cachedHRP = char:WaitForChild("HumanoidRootPart", 5)
     if not cachedHRP then return end
-    animator.AnimationPlayed:Connect(onAnimationPlayed)
+    CeleronLife.Connect(animator.AnimationPlayed, onAnimationPlayed)
 end
 
 if player.Character then
     setupCharacter(player.Character)
 end
-player.CharacterAdded:Connect(setupCharacter)
+CeleronLife.Connect(player.CharacterAdded, setupCharacter)
 
 d:Label("Universal Movement Buffs.")
 d:Slider("Tackle Distance", 0, 0, 75, 1, function(v)
@@ -5058,7 +5242,7 @@ autoact:Dropdown("Auto Activate Mode", {"Hold", "Toggle"}, function(v)
     end 
 end) 
 
-game.UserInputService.InputBegan:Connect(function(input, bg) 
+CeleronLife.Connect(game.UserInputService.InputBegan, function(input, bg) 
     if bg then return end 
     if input.UserInputType == Enum.UserInputType.MouseButton2 then 
         if autoActivateState.mode == "Hold" then 
@@ -5069,7 +5253,7 @@ game.UserInputService.InputBegan:Connect(function(input, bg)
     end 
 end) 
 
-game.UserInputService.InputEnded:Connect(function(input, bg) 
+CeleronLife.Connect(game.UserInputService.InputEnded, function(input, bg) 
     if bg then return end 
     if input.UserInputType == Enum.UserInputType.MouseButton2 then 
         if autoActivateState.mode == "Hold" then 
@@ -5078,7 +5262,7 @@ game.UserInputService.InputEnded:Connect(function(input, bg)
     end 
 end) 
 
-game:GetService("RunService").RenderStepped:Connect(function() 
+CeleronLife.Connect(game:GetService("RunService").RenderStepped, function() 
     if not autoActivateState.toggleState or autoActivateState.db then 
         if game.CoreGui:FindFirstChild("AutoActGui") then 
             game.CoreGui.AutoActGui:Destroy() 
@@ -5087,10 +5271,10 @@ game:GetService("RunService").RenderStepped:Connect(function()
     end 
     
     if not game.CoreGui:FindFirstChild("AutoActGui") then 
-        gui = Instance.new("ScreenGui") 
+        gui = CeleronLife.New("ScreenGui") 
         gui.Name = "AutoActGui" 
         
-        dot = Instance.new("Frame") 
+        dot = CeleronLife.New("Frame") 
         dot.Name = "IndicatorDot" 
         dot.Size = UDim2.new(0, 20, 0, 20) 
         dot.Position = UDim2.new(0, 20, 1, -40) 
@@ -5098,7 +5282,7 @@ game:GetService("RunService").RenderStepped:Connect(function()
         dot.BorderSizePixel = 0 
         dot.Parent = gui 
         
-        corner = Instance.new("UICorner") 
+        corner = CeleronLife.New("UICorner") 
         corner.CornerRadius = UDim.new(1, 0) 
         corner.Parent = dot 
         
@@ -5165,26 +5349,26 @@ end
 if player.Character then 
     updateCharacterRefs(player.Character) 
 end
-player.CharacterAdded:Connect(updateCharacterRefs)
+CeleronLife.Connect(player.CharacterAdded, updateCharacterRefs)
 
 autoline:Dropdown("Lineup Mode", {"Freeze", "Slowness"}, function(v)
     currentLineupMode = v
     if lineupLockActive then
         lineupLockActive = false
-        if humanoid then humanoid.WalkSpeed = 30 end
-        if hrp then hrp.Anchored = false end
+        if humanoid then CeleronLife.Set(humanoid, "WalkSpeed", 30) end
+        if hrp then CeleronLife.Set(hrp, "Anchored", false) end
     end
 end)
 
 local function pad(pos, color)
     padCount += 1
-    local p = Instance.new("Part")
+    local p = CeleronLife.New("Part")
     p.Name = "pad" .. padCount
     p.Size = Vector3.new(4, 4, 4)
     p.Position = pos
-    p.Transparency = 0.65
-    p.Anchored = true
-    p.CanCollide = false
+    CeleronLife.Set(p, "Transparency", 0.65)
+    CeleronLife.Set(p, "Anchored", true)
+    CeleronLife.Set(p, "CanCollide", false)
     p.Color = color
     p.Material = Enum.Material.SmoothPlastic
     p.Parent = Workspace
@@ -5192,26 +5376,26 @@ end
 
 local function target(pos, color)
     targetCount += 1
-    local t = Instance.new("Part")
+    local t = CeleronLife.New("Part")
     t.Name = "target" .. targetCount
     t.Shape = Enum.PartType.Ball
     t.Size = Vector3.new(7, 7, 7)
     t.Position = pos
-    t.Anchored = true
-    t.CanCollide = false
+    CeleronLife.Set(t, "Anchored", true)
+    CeleronLife.Set(t, "CanCollide", false)
     t.Color = color
     t.Material = Enum.Material.Neon
     t.Parent = Workspace
 end
 
-UserInputService.InputBegan:Connect(function(input, gpe)
+CeleronLife.Connect(UserInputService.InputBegan, function(input, gpe)
     if gpe then return end
     if input.UserInputType == Enum.UserInputType.MouseButton2 then
         holdingRMB = true
     end
 end)
 
-UserInputService.InputEnded:Connect(function(input)
+CeleronLife.Connect(UserInputService.InputEnded, function(input)
     if input.UserInputType == Enum.UserInputType.MouseButton2 then
         holdingRMB = false
         activeTarget = nil
@@ -5222,8 +5406,8 @@ UserInputService.InputEnded:Connect(function(input)
             camLockConnection = nil
         end
         
-        if humanoid then humanoid.WalkSpeed = 30 end
-        if hrp then hrp.Anchored = false end
+        if humanoid then CeleronLife.Set(humanoid, "WalkSpeed", 30) end
+        if hrp then CeleronLife.Set(hrp, "Anchored", false) end
     end
 end)
 
@@ -5242,7 +5426,7 @@ end
 local function startCamLock(targetPart)
     activeTarget = targetPart
     if camLockConnection then camLockConnection:Disconnect() end
-    camLockConnection = RunService.RenderStepped:Connect(function()
+    camLockConnection = CeleronLife.Connect(RunService.RenderStepped, function()
         if not activeTarget then
             if camLockConnection then
                 camLockConnection:Disconnect()
@@ -5266,9 +5450,9 @@ local function resetLineupPhysics()
     if lineupLockActive then
         lineupLockActive = false
         if currentLineupMode == "Freeze" then
-            if hrp then humanoid.WalkSpeed = 0 end
+            if hrp then CeleronLife.Set(humanoid, "WalkSpeed", 0) end
         elseif currentLineupMode == "Slowness" then
-            if humanoid then humanoid.WalkSpeed = 30 end
+            if humanoid then CeleronLife.Set(humanoid, "WalkSpeed", 30) end
         end
     end
 end
@@ -5276,14 +5460,14 @@ end
 local function applyLineupMode()
     lineupLockActive = true
     if currentLineupMode == "Freeze" then
-        if hrp then humanoid.WalkSpeed = 0 end
+        if hrp then CeleronLife.Set(humanoid, "WalkSpeed", 0) end
     elseif currentLineupMode == "Slowness" then
-        if humanoid then humanoid.WalkSpeed = 5 end
+        if humanoid then CeleronLife.Set(humanoid, "WalkSpeed", 5) end
     end
 end
 
 if isMobile then
-    RunService.RenderStepped:Connect(function()
+    CeleronLife.Connect(RunService.RenderStepped, function()
         if not hrp or not character then return end
         
         local hasBall = false
@@ -5310,7 +5494,7 @@ if isMobile then
         end
     end)
 else
-    RunService.RenderStepped:Connect(function()
+    CeleronLife.Connect(RunService.RenderStepped, function()
         if not holdingRMB or not hrp or not humanoid then
             resetLineupPhysics()
             return
@@ -6096,12 +6280,12 @@ autopos:Toggle("Auto Pick CF", "Automatically Picks Center Field Position On Res
     })
 
     if autoPositionState.CF then
-        autoPositionState.CFConn = game:GetService("Players").LocalPlayer.CharacterAdded:Connect(function()
+        autoPositionState.CFConn = CeleronLife.Connect(game:GetService("Players").LocalPlayer.CharacterAdded, function()
             task.wait(0.3)
             firePacketsIfNear()
         end)
 
-        task.spawn(function()
+        CeleronLife.Spawn(function()
             repeat task.wait() until game:GetService("Players").LocalPlayer.Character and game:GetService("Players").LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
             firePacketsIfNear()
         end)
@@ -6123,12 +6307,12 @@ autopos:Toggle("Auto Pick GK", "Automatically Picks Goalkeeper Position On Respa
     })
 
     if autoPositionState.GK then
-        autoPositionState.GKConn = game:GetService("Players").LocalPlayer.CharacterAdded:Connect(function()
+        autoPositionState.GKConn = CeleronLife.Connect(game:GetService("Players").LocalPlayer.CharacterAdded, function()
             task.wait(0.3)
             fireGKPackets()
         end)
 
-        task.spawn(function()
+        CeleronLife.Spawn(function()
             repeat task.wait() until game:GetService("Players").LocalPlayer.Character and game:GetService("Players").LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
             fireGKPackets()
         end)
@@ -6187,7 +6371,7 @@ autogk:Textbox("Celeron GK Toggle Key", "Enter Key (Default: V.)", function(text
 end)
 
 autogk:Button("Celeron's Auto GK Enhanced", "Use Configured Key To Toggle (Default V), Reset To Disable.", function()
-task.spawn(function()
+CeleronLife.Spawn(function()
     local Players = game:GetService("Players")
     local ReplicatedStorage = game:GetService("ReplicatedStorage")
     local Workspace = game:GetService("Workspace")
@@ -6199,11 +6383,11 @@ task.spawn(function()
     local hum = char:WaitForChild("Humanoid")
     local hrp = char:WaitForChild("HumanoidRootPart")
 
-    local gui = Instance.new("ScreenGui")
+    local gui = CeleronLife.New("ScreenGui")
     gui.ResetOnSpawn = false
     gui.Parent = plr.PlayerGui
 
-    local dot = Instance.new("Frame")
+    local dot = CeleronLife.New("Frame")
     dot.Size = UDim2.new(0.012, 0, 0.025, 0)
     dot.Position = UDim2.new(0.988, 0, 0.975, 0)
     dot.BorderSizePixel = 0
@@ -6215,13 +6399,21 @@ task.spawn(function()
         look = nil,
         ballHolder = ReplicatedStorage.workspace.ballHolder,
         lastHolder = nil,
-        remote = NET,
+        -- Resolve the current packet interface locally; do not alter the shared NET shim.
+        packets = require(ReplicatedStorage:WaitForChild("packets")),
+        lastTackleAttempt = -math.huge,
+        lastTackleLog = -math.huge,
+        tackleAttempts = 0,
+        aerialAt = nil,
+        aerialUntil = nil,
         map = Workspace:WaitForChild("map"),
-        GRAVITY = Vector3.new(0, -Workspace.Gravity, 0),
-        velSmooth = Vector3.zero,
-        lastVel = Vector3.zero,
-        tackleArgs = {buffer.fromstring(buffers.base), {{"tackle"}}},
-        emptyBuffer = buffer.fromstring(buffers["grabball"]),
+        -- Short-horizon interception model. These are seconds / studs.
+        predictionHorizon = 0.8,
+        tackleLead = 0.12,
+        jumpLead = 0.20,
+        groundReach = 4,
+        motion = nil,
+        floorY = nil,
         magnetBurstActive = false,
         tackle_radius = gkSettings.enhancedRange,
         terrain = Workspace.Terrain,
@@ -6232,15 +6424,60 @@ task.spawn(function()
         charAddedConn = nil
     }
 
+    local function sendGKPacket(name, ...)
+        local packets = gkState.packets
+        local packet = packets[name]
+        if type(packet) ~= "table" or type(packet.send) ~= "function" then
+            packet = packets["bytenet_" .. name]
+        end
+        if type(packet) ~= "table" or type(packet.send) ~= "function" then
+            return false, "missing packet: " .. name
+        end
+        return pcall(packet.send, ...)
+    end
+
+    local function attemptTackle(reason, freeBall)
+        if not gkState.enabled or gkState.pause or gkState.ballHolder.Value == char then return end
+        local now = os.clock()
+        if now - gkState.lastTackleAttempt < 0.06 then return end
+        gkState.lastTackleAttempt = now
+        gkState.tackleAttempts += 1
+        local ok, err = sendGKPacket("use", {"tackle"})
+        if now - gkState.lastTackleLog >= 1 then
+            gkState.lastTackleLog = now
+            if ok then
+                print("[Celeron GK] Tackle dispatched #" .. gkState.tackleAttempts .. " (" .. reason .. ")")
+            else
+                warn("[Celeron GK] Tackle dispatch failed: " .. tostring(err))
+            end
+        end
+        if ok and freeBall and not gkState.magnetBurstActive then
+            gkState.magnetBurstActive = true
+            CeleronLife.Spawn(function()
+                local started = os.clock()
+                while os.clock() - started < 0.897 and gkState.enabled and not gkState.pause
+                    and gkState.ballHolder.Value == nil do
+                    local grabOK, grabErr = sendGKPacket("findBall")
+                    if not grabOK then
+                        warn("[Celeron GK] findBall failed: " .. tostring(grabErr))
+                        break
+                    end
+                    task.wait(0.125)
+                end
+                gkState.magnetBurstActive = false
+            end)
+        end
+    end
+
     local function getBall()
         local ball = gkState.terrain:FindFirstChild("Ball")
         if not ball then
             ball = Workspace:FindFirstChild("Ball", true)
         end
-        return ball
+        return ball and ball:IsA("BasePart") and ball or nil
     end
 
-    gkState.look = Instance.new("AlignOrientation")
+    gkState.look = CeleronLife.New("AlignOrientation")
     gkState.look.Name = "AutoGKLook"
     gkState.look.Mode = Enum.OrientationAlignmentMode.OneAttachment
     gkState.look.Attachment0 = hrp:WaitForChild("RootAttachment")
@@ -6266,14 +6503,16 @@ task.spawn(function()
         if gui then gui:Destroy() end
     end
 
-    gkState.holderConn = gkState.ballHolder.Changed:Connect(function(cur)
+    gkState.holderConn = CeleronLife.Connect(gkState.ballHolder.Changed, function(cur)
         if gkState.lastHolder == char and cur == nil then
             gkState.pause = true
-            task.delay(2.6, function()
+            CeleronLife.Delay(2.6, function()
                 gkState.pause = false
             end)
         end
         gkState.lastHolder = cur
+        gkState.motion = nil
+        gkState.aerialAt, gkState.aerialUntil = nil, nil
     end)
 
     local function predictgoalimpact(pos, vel, accel, goal)
@@ -6298,81 +6537,179 @@ task.spawn(function()
         return (t1 > 0 and t1) or (t2 > 0 and t2)
     end
 
-    gkState.renderConn = RunService.RenderStepped:Connect(function(dt)
+    -- Use observed displacement for CFrame-driven balls (physics velocity can be zero).
+    -- Reset rather than extrapolate across possession changes, teleports or stale samples.
+    local function sampleBallMotion(ball, now)
+        local pos = ball.Position
+        local raw = ball.AssemblyLinearVelocity
+        local prev = gkState.motion
+        local elapsed = prev and now - prev.time or 0
+        local vel, accel = raw, Vector3.zero
+        local ready = raw.Magnitude >= 2
+        local observed = false
+        if prev and prev.ball == ball and elapsed >= 1/500 and elapsed <= 0.15 then
+            local delta = pos - prev.pos
+            if delta.Magnitude <= math.max(20, 750 * elapsed) then
+                local measured = delta / elapsed
+                if measured.Magnitude >= 2 and (raw.Magnitude < 2 or (raw - measured).Magnitude > math.max(12, measured.Magnitude * 0.35)) then
+                    vel = measured
+                    observed = true
+                elseif raw.Magnitude < 2 then
+                    vel = Vector3.zero
+                end
+                ready = true
+                if prev.ready and prev.observed == observed then
+                    local change = (vel - prev.vel) / elapsed
+                    -- Suppress acceleration spikes caused by replication and shot/bounce transitions.
+                    if change.Magnitude <= 650 then
+                        local horizontal = Vector3.new(change.X, 0, change.Z)
+                        if horizontal.Magnitude > 300 then horizontal = horizontal.Unit * 300 end
+                        local bounded = horizontal + Vector3.new(0, math.clamp(change.Y, -400, 400), 0)
+                        accel = prev.accel:Lerp(bounded, math.clamp(elapsed * 14, 0, 1))
+                    end
+                end
+            end
+        end
+        -- Physics-driven airborne balls can use gravity until a derivative is available.
+        if not observed and ready and not (prev and prev.ready and prev.ball == ball and elapsed <= 0.15 and prev.observed == observed) then
+            if gkState.floorY and pos.Y > gkState.floorY + 0.8 then
+                accel = Vector3.new(0, -Workspace.Gravity, 0)
+            end
+        end
+        gkState.motion = {ball = ball, pos = pos, time = now, vel = vel, accel = accel, ready = ready, observed = observed}
+        return pos, vel, accel, ready
+    end
+
+    local function projectedPoint(pos, vel, accel, t, floorY)
+        local p = pos + vel * t + accel * (0.5 * t * t)
+        -- Do not predict the ball underground; re-sample after actual bounces.
+        if floorY and p.Y < floorY then p = Vector3.new(p.X, floorY, p.Z) end
+        return p
+    end
+
+    -- Prefer a ground-reachable intercept anywhere in the short approach window.
+    -- An aerial opportunity is considered only when no such ground intercept exists.
+    local function chooseIntercept(pos, vel, accel, root, floorY, radius, horizon, tackleLead, jumpLead, groundReach, jumpRise, ready)
+        local low, high, closest
+        local previousDistance
+        local steps = ready and math.ceil(horizon * 60) or 0
+        for i = 0, steps do
+            local t = steps > 0 and i * horizon / steps or 0
+            local p = projectedPoint(pos, vel, accel, t, floorY)
+            local delta = p - root
+            local flat = Vector3.new(delta.X, 0, delta.Z).Magnitude
+            local candidate = {point = p, time = t, flat = flat}
+            if not closest or flat < closest.flat then closest = candidate end
+            if delta.Y <= groundReach and delta.Magnitude <= radius then
+                if not low then low = candidate end
+            elseif ready and delta.Y > groundReach and delta.Y <= groundReach + jumpRise
+                and flat <= radius + 2 and t >= jumpLead * 0.6 and t <= jumpLead + 0.05 then
+                -- Favor a sample near the jump's effective lead rather than a high ball at t=0.
+                if not high or math.abs(t - jumpLead) < math.abs(high.time - jumpLead) then high = candidate end
+            end
+            -- If the ball has passed the keeper and is leaving the approach area,
+            -- stop considering later extrapolation beyond that pass.
+            if previousDistance and flat > previousDistance and flat > radius + 2 and closest.flat <= radius + 2 then break end
+            previousDistance = flat
+        end
+        if low then return low.time <= tackleLead and "tackle" or "wait", low.point, low.time end
+        if high then return "jump", high.point, high.time end
+        return "wait", closest and closest.point or pos
+    end
+
+    gkState.renderConn = CeleronLife.Connect(RunService.RenderStepped, function(dt)
         gkState.tackle_radius = gkSettings.enhancedRange
         if not gkState.enabled or gkState.pause or plr.Team == game.Teams.lobby then
             gkState.look.Enabled = false
+            gkState.motion = nil
+            gkState.aerialAt, gkState.aerialUntil = nil, nil
             return
         end
 
         local currentHolder = gkState.ballHolder.Value
 
         if currentHolder == char then
+            gkState.motion = nil
+            gkState.aerialAt, gkState.aerialUntil = nil, nil
             gkState.look.Enabled = false
             return
         end
 
         local ball = getBall()
         if currentHolder and currentHolder:FindFirstChild("HumanoidRootPart") then
+            gkState.motion = nil
             local holderRoot = currentHolder.HumanoidRootPart
             gkState.look.Enabled = true
             gkState.look.CFrame = CFrame.lookAt(hrp.Position, Vector3.new(holderRoot.Position.X, hrp.Position.Y, holderRoot.Position.Z))
             local dist = (hrp.Position - holderRoot.Position).Magnitude
             if dist <= gkState.tackle_radius then
-                gkState.remote:FireServer(unpack(gkState.tackleArgs))
+                attemptTackle("holder in range", false)
             end
         elseif ball then
-            local rawVel = ball.AssemblyLinearVelocity
-            gkState.velSmooth = gkState.velSmooth:Lerp(rawVel, math.clamp(dt*15, 0, 1))
-            local accel = (gkState.velSmooth - gkState.lastVel) / math.max(dt, 1/240)
-            gkState.lastVel = gkState.velSmooth
+            local grounded = hum.FloorMaterial ~= Enum.Material.Air
+            if grounded then
+                gkState.floorY = hrp.Position.Y - hum.HipHeight - hrp.Size.Y * 0.5 + ball.Size.Y * 0.5
+            end
+            local pos, vel, accel, ready = sampleBallMotion(ball, os.clock())
+            local jumpRise = hum.UseJumpPower and (hum.JumpPower ^ 2 / (2 * math.max(Workspace.Gravity, 1))) or hum.JumpHeight
+            jumpRise = math.clamp(jumpRise, 0, 14)
+            local decision, target, interceptTime = chooseIntercept(pos, vel, accel, hrp.Position,
+                gkState.floorY, gkState.tackle_radius, gkState.predictionHorizon,
+                gkState.tackleLead, gkState.jumpLead, gkState.groundReach, jumpRise, ready)
             local goal = (plr.Team == game.Teams.B and gkState.map.Bgoal) or (plr.Team == game.Teams.A and gkState.map.Agoal)
-            local tImpact = predictgoalimpact(ball.Position, gkState.velSmooth, accel, goal)
-            local predicted
-            if tImpact then
-                predicted = ball.Position + gkState.velSmooth * tImpact + 0.5 * accel * tImpact^2
-            else
-                predicted = ball.Position + gkState.velSmooth * 0.25 + 0.5 * gkState.GRAVITY * 0.0625
+            -- Keep original goal-direction tracking when the ball is outside the approach window.
+            local delta = target - hrp.Position
+            if decision == "wait" and Vector3.new(delta.X, 0, delta.Z).Magnitude > gkState.tackle_radius + 2 then
+                local tImpact = predictgoalimpact(pos, vel, accel, goal)
+                target = projectedPoint(pos, vel, accel, math.clamp(tImpact or 0.25, 0, gkState.predictionHorizon), gkState.floorY)
             end
-            gkState.look.Enabled = true
-            gkState.look.CFrame = CFrame.lookAt(hrp.Position, Vector3.new(predicted.X, hrp.Position.Y, predicted.Z))
-            local delta = ball.Position - hrp.Position
-            local dist = delta.Magnitude
-            local flatDist = Vector3.new(delta.X, 0, delta.Z).Magnitude
-            local aboveReach = delta.Y > 4
-            -- Jump inside the approach range, but never tackle underneath a high ball.
-            if aboveReach and flatDist <= gkState.tackle_radius + 2 then
-                local now = os.clock()
-                if hum.FloorMaterial ~= Enum.Material.Air
-                    and now - (gkState.lastAerialJump or -math.huge) >= 0.2 then
+            local aim = Vector3.new(target.X, hrp.Position.Y, target.Z)
+            local canAim = (aim - hrp.Position).Magnitude > 0.05
+            gkState.look.Enabled = canAim
+            if canAim then gkState.look.CFrame = CFrame.lookAt(hrp.Position, aim) end
+            -- Actual reachable balls must never be ignored because of a forecast.
+            local now = os.clock()
+            local actual = pos - hrp.Position
+            local inReach = actual.Magnitude <= gkState.tackle_radius
+                and actual.Y <= gkState.groundReach
+            if inReach then
+                attemptTackle("live ball in range", true)
+                gkState.aerialAt, gkState.aerialUntil = nil, nil
+            elseif decision == "tackle" then
+                attemptTackle("predicted intercept", true)
+                gkState.aerialAt, gkState.aerialUntil = nil, nil
+            elseif decision == "jump" and grounded then
+                if now - (gkState.lastAerialJump or -math.huge) >= 0.2 then
                     gkState.lastAerialJump = now
-                    hum.Jump = true
+                    CeleronLife.Set(hum, "Jump", true)
+                    -- Recheck the live trajectory near the anticipated aerial contact.
+                    gkState.aerialAt = now + math.max(0, (interceptTime or gkState.jumpLead) - gkState.tackleLead)
+                    gkState.aerialUntil = now + 0.35
+                end
+            elseif not grounded and gkState.aerialAt and gkState.aerialUntil
+                and now >= gkState.aerialAt and now <= gkState.aerialUntil then
+                local near = projectedPoint(pos, vel, accel, ready and 0.06 or 0, gkState.floorY) - hrp.Position
+                if near.Magnitude <= gkState.tackle_radius
+                    and near.Y <= gkState.groundReach + 2 then
+                    attemptTackle("aerial intercept", true)
                 end
             end
-            -- Reevaluate each frame; no fixed wait or delayed tackle.
-            if dist <= gkState.tackle_radius and not aboveReach then
-                gkState.remote:FireServer(unpack(gkState.tackleArgs))
-                if not gkState.magnetBurstActive then
-                    gkState.magnetBurstActive = true
-                    task.spawn(function()
-                        local start = os.clock()
-                        while os.clock() - start < 0.897 and gkState.enabled do
-                            gkState.remote:FireServer(gkState.emptyBuffer)
-                            task.wait(0.125)
-                        end
-                        gkState.magnetBurstActive = false
-                    end)
-                end
+            if gkState.aerialUntil and now > gkState.aerialUntil then
+                gkState.aerialAt, gkState.aerialUntil = nil, nil
             end
         else
+            gkState.motion = nil
+            gkState.aerialAt, gkState.aerialUntil = nil, nil
             gkState.look.Enabled = false
         end
     end)
 
-    gkState.inputConn = UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    gkState.inputConn = CeleronLife.Connect(UserInputService.InputBegan, function(input, gameProcessed)
         if gameProcessed then return end
         if input.KeyCode == gkSettings.enhancedToggleKey then
             gkState.enabled = not gkState.enabled
+            gkState.motion = nil
+            gkState.aerialAt, gkState.aerialUntil = nil, nil
             updateindicator()
             if not gkState.enabled then
                 gkState.look.Enabled = false
@@ -6380,8 +6717,8 @@ task.spawn(function()
         end
     end)
 
-    gkState.diedConn = hum.Died:Connect(cleanup)
-    gkState.charAddedConn = plr.CharacterAdded:Connect(cleanup)
+    gkState.diedConn = CeleronLife.Connect(hum.Died, cleanup)
+    gkState.charAddedConn = CeleronLife.Connect(plr.CharacterAdded, cleanup)
 
     updateindicator()
 end)
@@ -6427,34 +6764,34 @@ autogk:Button("Daffy's Auto GK", "Reset Or Use Configured Key To Disable (Defaul
     gkPlayerState.originalCamType = gkPlayerState.cam.CameraType
     gkPlayerState.originalCamCFrame = gkPlayerState.cam.CFrame
 
-    gkPlayerState.guii = Instance.new("ScreenGui")
+    gkPlayerState.guii = CeleronLife.New("ScreenGui")
     gkPlayerState.guii.Parent = gkPlayerState.plr.PlayerGui
 
-    gkPlayerState.cambu = Instance.new("TextButton")
+    gkPlayerState.cambu = CeleronLife.New("TextButton")
     gkPlayerState.cambu.Text = "Camera Mode"
     gkPlayerState.cambu.Size = UDim2.new(0.159,0,0.109,0)
     gkPlayerState.cambu.Position = UDim2.new(0.317,0,0.444,0)
     gkPlayerState.cambu.TextScaled = true
     gkPlayerState.cambu.Parent = gkPlayerState.guii
 
-    gkPlayerState.gerg = Instance.new("TextButton")
+    gkPlayerState.gerg = CeleronLife.New("TextButton")
     gkPlayerState.gerg.Text = "Body Mode"
     gkPlayerState.gerg.Size = UDim2.new(0.159,0,0.109,0)
     gkPlayerState.gerg.Position = UDim2.new(0.524,0,0.444,0)
     gkPlayerState.gerg.TextScaled = true
     gkPlayerState.gerg.Parent = gkPlayerState.guii
 
-    gkPlayerState.dot = Instance.new("Frame")
+    gkPlayerState.dot = CeleronLife.New("Frame")
     gkPlayerState.dot.Size = UDim2.new(0.012,0,0.025,0)
     gkPlayerState.dot.Position = UDim2.new(0.988,0,0.975,0)
     gkPlayerState.dot.BackgroundColor3 = Color3.fromRGB(0,255,0)
     gkPlayerState.dot.BorderSizePixel = 0
     gkPlayerState.dot.Parent = gkPlayerState.guii
 
-    gkPlayerState.cambu.MouseButton1Up:Connect(function()
+    CeleronLife.Connect(gkPlayerState.cambu.MouseButton1Up, function()
         gkPlayerState.kind = "cam"
     end)
-    gkPlayerState.gerg.MouseButton1Up:Connect(function()
+    CeleronLife.Connect(gkPlayerState.gerg.MouseButton1Up, function()
         gkPlayerState.kind = "body"
     end)
 
@@ -6467,8 +6804,8 @@ autogk:Button("Daffy's Auto GK", "Reset Or Use Configured Key To Disable (Defaul
     end
 
     if gkPlayerState.kind == "body" then
-        gkPlayerState.hum.AutoRotate = false
-        gkPlayerState.align = Instance.new("AlignOrientation")
+        CeleronLife.Set(gkPlayerState.hum, "AutoRotate", false)
+        gkPlayerState.align = CeleronLife.New("AlignOrientation")
         gkPlayerState.align.Mode = Enum.OrientationAlignmentMode.OneAttachment
         gkPlayerState.align.Attachment0 = gkPlayerState.hrp:WaitForChild("RootAttachment")
         gkPlayerState.align.Responsiveness = 300
@@ -6480,11 +6817,11 @@ autogk:Button("Daffy's Auto GK", "Reset Or Use Configured Key To Disable (Defaul
     gkPlayerState.ballHolder = ReplicatedStorage.workspace.ballHolder
     gkPlayerState.lastHolder = gkPlayerState.ballHolder.Value
 
-    gkPlayerState.ballHolder.Changed:Connect(function()
+    CeleronLife.Connect(gkPlayerState.ballHolder.Changed, function()
         local cur = gkPlayerState.ballHolder.Value
         if gkPlayerState.lastHolder == gkPlayerState.char and cur == nil then
             gkPlayerState.pause = true
-            task.delay(0.7, function()
+            CeleronLife.Delay(0.7, function()
                 gkPlayerState.pause = false
             end)
         end
@@ -6500,7 +6837,7 @@ autogk:Button("Daffy's Auto GK", "Reset Or Use Configured Key To Disable (Defaul
             gkPlayerState.align:Destroy()
         end
 
-        gkPlayerState.cam.CameraType = gkPlayerState.originalCamType
+        CeleronLife.Set(gkPlayerState.cam, "CameraType", gkPlayerState.originalCamType)
         gkPlayerState.cam.CFrame = gkPlayerState.originalCamCFrame
 
         if gkPlayerState.guii then
@@ -6508,7 +6845,7 @@ autogk:Button("Daffy's Auto GK", "Reset Or Use Configured Key To Disable (Defaul
         end
     end
 
-    gkPlayerState.con = RunService.RenderStepped:Connect(function()
+    gkPlayerState.con = CeleronLife.Connect(RunService.RenderStepped, function()
         if not gkPlayerState.onn then
             gkPlayerState.con:Disconnect()
             return
@@ -6521,7 +6858,7 @@ autogk:Button("Daffy's Auto GK", "Reset Or Use Configured Key To Disable (Defaul
         end
 
         if gkPlayerState.kind == "cam" then
-            gkPlayerState.cam.CameraType = Enum.CameraType.Scriptable
+            CeleronLife.Set(gkPlayerState.cam, "CameraType", Enum.CameraType.Scriptable)
             gkPlayerState.cam.CFrame = CFrame.lookAt(gkPlayerState.cam.CFrame.Position, ball.Position)
 
         elseif gkPlayerState.kind == "body" then
@@ -6536,9 +6873,9 @@ autogk:Button("Daffy's Auto GK", "Reset Or Use Configured Key To Disable (Defaul
         local dist = (gkPlayerState.hrp.Position - ball.Position).Magnitude
         if dist <= gkSettings.daffyRange then
             if ball.Position.Y >= gkPlayerState.hrp.Position.Y + 6 then
-                gkPlayerState.hum.Jump = true
+                CeleronLife.Set(gkPlayerState.hum, "Jump", true)
             else
-                gkPlayerState.hum.Jump = false
+                CeleronLife.Set(gkPlayerState.hum, "Jump", false)
             end
 
             gkPlayerState.remote:FireServer(
@@ -6550,7 +6887,7 @@ autogk:Button("Daffy's Auto GK", "Reset Or Use Configured Key To Disable (Defaul
         end
     end)
 
-    gkPlayerState.kill = UserInputService.InputBegan:Connect(function(input, gp)
+    gkPlayerState.kill = CeleronLife.Connect(UserInputService.InputBegan, function(input, gp)
         if gp then return end
         if input.KeyCode == gkSettings.daffyDisableKey then
             cleanup()
@@ -6628,9 +6965,9 @@ local function performAirDribble()
 
     airDribbleState.lastKick = now
 
-    local anim = Instance.new("Animation")
+    local anim = CeleronLife.New("Animation")
     anim.AnimationId = "rbxassetid://76587445975710"
-    local track = hum:LoadAnimation(anim)
+    local track = CeleronLife.Animation(hum, anim)
     track:Play()
 
     local dir = root.CFrame.LookVector
@@ -6641,7 +6978,7 @@ local function performAirDribble()
     })
 end
 
-UserInputService.InputBegan:Connect(function(input, gp)
+CeleronLife.Connect(UserInputService.InputBegan, function(input, gp)
     if gp or input.KeyCode ~= bindKey then return end
     if not airDribbleState.enabled then return end
 
@@ -6650,7 +6987,7 @@ UserInputService.InputBegan:Connect(function(input, gp)
     performAirDribble()
 
     if holdingConnection then holdingConnection:Disconnect() end
-    holdingConnection = RunService.Heartbeat:Connect(function()
+    holdingConnection = CeleronLife.Connect(RunService.Heartbeat, function()
         if airDribbleState.isHolding and airDribbleState.enabled then
             performAirDribble()
         else
@@ -6660,7 +6997,7 @@ UserInputService.InputBegan:Connect(function(input, gp)
     end)
 end)
 
-UserInputService.InputEnded:Connect(function(input)
+CeleronLife.Connect(UserInputService.InputEnded, function(input)
     if input.KeyCode == bindKey then
         airDribbleState.isHolding = false
         if holdingConnection then
@@ -6679,7 +7016,7 @@ shotfeats:Label("Shooting Assistance Based Features.: Assists With Shooting Move
 local run_service = game:GetService("RunService")
 local player = game:GetService("Players").LocalPlayer
 local starter_gui = game:GetService("StarterGui")
-pcall(function() run_service:UnbindFromRenderStep("shot_predictor") end)
+pcall(function() CeleronLife.Unbind(run_service, "shot_predictor") end)
 for _, name in ipairs({"clear_trajectory_lines", "ClearTrajectoryLines"}) do
 	if _G[name] then pcall(_G[name]) end
 end
@@ -6810,14 +7147,14 @@ function st_bind_matches(input)
 	return false
 end
 
-st_input_began_conn = user_input_service.InputBegan:Connect(function(input, gpe)
+st_input_began_conn = CeleronLife.Connect(user_input_service.InputBegan, function(input, gpe)
 	if gpe then return end
 	if st_bind_matches(input) then
 		st_autotop_held = true
 	end
 end)
 
-st_input_ended_conn = user_input_service.InputEnded:Connect(function(input, gpe)
+st_input_ended_conn = CeleronLife.Connect(user_input_service.InputEnded, function(input, gpe)
 	if st_bind_matches(input) then
 		st_autotop_held = false
 		st_hold_end()
@@ -6898,15 +7235,15 @@ function st_decode(tok)
 	return {pitch = tonumber(p[2]) / 100, world = w, rel = rel}
 end
 
-local folder = Instance.new("Folder")
+local folder = CeleronLife.New("Folder")
 folder.Name = "DecodedTrajectories"
 
 function st_make_part(color, ball)
-	p = Instance.new("Part")
-	p.Anchored = true
-	p.CanCollide = false
-	p.CanQuery = false
-	p.CanTouch = false
+	p = CeleronLife.New("Part")
+	CeleronLife.Set(p, "Anchored", true)
+	CeleronLife.Set(p, "CanCollide", false)
+	CeleronLife.Set(p, "CanQuery", false)
+	CeleronLife.Set(p, "CanTouch", false)
 	p.CastShadow = false
 	p.Material = Enum.Material.Neon
 	p.Color = color
@@ -6927,18 +7264,18 @@ function st_layout(l, pts)
 		b = pts[i + 1]
 		d = (b - a).Magnitude
 		seg = l.segments[i]
-		seg.Transparency = line_alpha
+		CeleronLife.Set(seg, "Transparency", line_alpha)
 		seg.Size = Vector3.new(st_linethickness, st_linethickness, math.max(d, 0.01))
 		seg.CFrame = d > 0.01 and CFrame.lookAt(a:Lerp(b, 0.5), b) or CFrame.new(b)
 	end
 	for i = #pts, #l.segments do
-		l.segments[i].Transparency = 1
+		CeleronLife.Set(l.segments[i], "Transparency", 1)
 	end
 	l.start_marker.Position = pts[1]
 	l.end_marker.Position = pts[#pts]
 	marker_alpha = (hide_for_autotop and st_hidemarkers) and 1 or 0
-	l.start_marker.Transparency = marker_alpha
-	l.end_marker.Transparency = marker_alpha
+	CeleronLife.Set(l.start_marker, "Transparency", marker_alpha)
+	CeleronLife.Set(l.end_marker, "Transparency", marker_alpha)
 end
 
 local ray_params = RaycastParams.new()
@@ -7118,7 +7455,7 @@ local was_locked = false
 
 function st_slow_stop(start_cooldown)
 	if slow_active and slow_hum and slow_hum.Parent and slow_base then
-		slow_hum.WalkSpeed = slow_base
+		CeleronLife.Set(slow_hum, "WalkSpeed", slow_base)
 	end
 	if slow_active and start_cooldown then
 		slow_ready_at = os.clock() + st_slowcooldown
@@ -7142,7 +7479,7 @@ function st_slow_tick()
 		st_slow_stop(true)
 		return
 	end
-	hum.WalkSpeed = slow_base * st_slowfactor
+	CeleronLife.Set(hum, "WalkSpeed", slow_base * st_slowfactor)
 end
 
 function st_slow_begin()
@@ -7154,7 +7491,7 @@ function st_slow_begin()
 	slow_hum = hum
 	slow_base = hum.WalkSpeed
 	slow_end = os.clock() + st_fireduration
-	hum.WalkSpeed = slow_base * st_slowfactor
+	CeleronLife.Set(hum, "WalkSpeed", slow_base * st_slowfactor)
 end
 
 function st_fire_skill()
@@ -7162,7 +7499,7 @@ function st_fire_skill()
 	if not skill or os.clock() < fire_ready_at then return end
 	if not NET or not buffers then return end
 	fire_ready_at = os.clock() + st_fireduration + st_firecooldown
-	task.spawn(function()
+	CeleronLife.Spawn(function()
 		for i = 1, st_firecount do
 			pcall(function()
 				NET:FireServer(buffer.fromstring(buffers["base"]), {{skill}})
@@ -7187,7 +7524,7 @@ function st_hold_begin(lock, root)
 	h = {lock = lock, root = root, stop_at = os.clock() + st_fireduration, cf = root.CFrame}
 	fire_hold = h
 	if st_freeze then st_hold_freeze(h) end
-	task.delay(st_fireduration, function()
+	CeleronLife.Delay(st_fireduration, function()
 		if fire_hold == h then st_hold_end() end
 	end)
 end
@@ -7504,7 +7841,7 @@ function st_find_lock(origin, look)
 	return lk_best
 end
 
-local ring_folder = Instance.new("Folder")
+local ring_folder = CeleronLife.New("Folder")
 ring_folder.Name = "TrajectoryRings"
 local ring_key = nil
 
@@ -7522,15 +7859,15 @@ function st_make_ring(center, radius, color)
 		a = i / count * math.pi * 2
 		pt = center + Vector3.new(math.cos(a) * radius, 0, math.sin(a) * radius)
 		if prev then
-			seg = Instance.new("Part")
-			seg.Anchored = true
-			seg.CanCollide = false
-			seg.CanQuery = false
-			seg.CanTouch = false
+			seg = CeleronLife.New("Part")
+			CeleronLife.Set(seg, "Anchored", true)
+			CeleronLife.Set(seg, "CanCollide", false)
+			CeleronLife.Set(seg, "CanQuery", false)
+			CeleronLife.Set(seg, "CanTouch", false)
 			seg.CastShadow = false
 			seg.Material = Enum.Material.SmoothPlastic
 			seg.Color = color
-			seg.Transparency = st_ringtransparency
+			CeleronLife.Set(seg, "Transparency", st_ringtransparency)
 			seg.Size = Vector3.new(st_ringthickness, st_ringthickness, (pt - prev).Magnitude + 0.15)
 			seg.CFrame = CFrame.lookAt(prev:Lerp(pt, 0.5), pt)
 			seg.Parent = ring_folder
@@ -7589,7 +7926,7 @@ function st_update_rings(origin)
 end
 
 local ring_last = 0
-local ring_conn = run_service.Heartbeat:Connect(function()
+local ring_conn = CeleronLife.Connect(run_service.Heartbeat, function()
 	if os.clock() - ring_last < 0.3 then return end
 	ring_last = os.clock()
 	if not (st_autotop and st_autotop_held and st_showrings) then
@@ -7679,13 +8016,13 @@ function st_render()
 	st_layout(live, pts)
 end
 
-run_service:BindToRenderStep("shot_predictor", Enum.RenderPriority.Camera.Value + 1, st_render)
-local render_conn = {Disconnect = function() run_service:UnbindFromRenderStep("shot_predictor") end}
+CeleronLife.Bind(run_service, "shot_predictor", Enum.RenderPriority.Camera.Value + 1, st_render)
+local render_conn = {Disconnect = function() CeleronLife.Unbind(run_service, "shot_predictor") end}
 
 local connections = {}
 
 function watch(holder)
-	table.insert(connections, holder.AttributeChanged:Connect(function(name)
+	table.insert(connections, CeleronLife.Connect(holder.AttributeChanged, function(name)
 		if enabled and name:lower() == "style" then
 			cached_style_time = 0
 			st_rebuild()
@@ -7695,7 +8032,7 @@ end
 
 watch(player)
 if player.Character then watch(player.Character) end
-table.insert(connections, player.CharacterAdded:Connect(function(char)
+table.insert(connections, CeleronLife.Connect(player.CharacterAdded, function(char)
 	watch(char)
 	cached_style_time = 0
 	if enabled then st_rebuild() end
@@ -7713,6 +8050,8 @@ _G.clear_trajectory_lines = function()
 	for _, c in ipairs(connections) do c:Disconnect() end
 	folder:Destroy()
 end
+
+CeleronLife.ClearTrajectory = _G.clear_trajectory_lines
 
 shotfeats:Toggle("Shot Predictor", "Shows Predicted (NOT EXACT) Trajectory Of Style's Base Curve Shot.", function(state)
 	enabled = state
@@ -7748,6 +8087,7 @@ if shotfeats.Textbox or shotfeats.Input or shotfeats.Box then
 	end)
 else
 	_G.st_set_autotop_bind = st_set_autotop_bind
+	CeleronLife.TopBind = st_set_autotop_bind
 end
     end
     installShootingAssistance()
@@ -7799,8 +8139,8 @@ local function checkQTE()
                             local keyText = convertNumberToKeyText(textLabel.Text)
                             local keyCode = Enum.KeyCode[keyText]
                             if keyCode then
-                                game:GetService("VirtualInputManager"):SendKeyEvent(true, keyCode, false, game)
-                                game:GetService("VirtualInputManager"):SendKeyEvent(false, keyCode, false, game)
+                                CeleronLife.Key(game:GetService("VirtualInputManager"), true, keyCode, false, game)
+                                CeleronLife.Key(game:GetService("VirtualInputManager"), false, keyCode, false, game)
                             end
                         end
                         break
@@ -7811,7 +8151,7 @@ local function checkQTE()
     end
 end
 
-game:GetService("RunService").RenderStepped:Connect(checkQTE)
+CeleronLife.Connect(game:GetService("RunService").RenderStepped, checkQTE)
 
 sendNotification(qteState.enabled and "Enabled." or "Disabled.")
 end)
@@ -7838,7 +8178,7 @@ local function applyHighlights()
     cleanHighlights()
     if not teamHighlightActive then return end
 
-    highlightFolder = Instance.new("Folder")
+    highlightFolder = CeleronLife.New("Folder")
     highlightFolder.Name = "ActiveTeamHighlights"
     highlightFolder.Parent = game:GetService("CoreGui")
 
@@ -7849,7 +8189,7 @@ local function applyHighlights()
         if p ~= localPlayer and p.Character then
             local color = (p.Team == localPlayer.Team) and Color3.fromRGB(0, 150, 255) or Color3.fromRGB(255, 50, 50)
             
-            local hl = Instance.new("Highlight")
+            local hl = CeleronLife.New("Highlight")
             hl.Name = p.Name .. "_Highlight"
             hl.FillColor = color
             hl.FillTransparency = 0.65
@@ -7868,27 +8208,27 @@ othersil:Toggle("Team Highlighting", "Highlights Your Teammates / Enemies Accord
     if teamHighlightActive then
         applyHighlights()
         
-        getgenv().HighlightConn1 = game:GetService("Players").PlayerAdded:Connect(function(p)
-            p.CharacterAdded:Connect(function()
+        getgenv().HighlightConn1 = CeleronLife.Connect(game:GetService("Players").PlayerAdded, function(p)
+            CeleronLife.Connect(p.CharacterAdded, function()
                 task.wait(0.5)
                 applyHighlights()
             end)
-            p:GetPropertyChangedSignal("Team"):Connect(applyHighlights)
+            CeleronLife.Connect(p:GetPropertyChangedSignal("Team"), applyHighlights)
         end)
         
         for _, p in pairs(game:GetService("Players"):GetPlayers()) do
             if p ~= game:GetService("Players").LocalPlayer then
-                p.CharacterAdded:Connect(function()
+                CeleronLife.Connect(p.CharacterAdded, function()
                     task.wait(0.5)
                     applyHighlights()
                 end)
-                p:GetPropertyChangedSignal("Team"):Connect(applyHighlights)
+                CeleronLife.Connect(p:GetPropertyChangedSignal("Team"), applyHighlights)
             else
-                p:GetPropertyChangedSignal("Team"):Connect(applyHighlights)
+                CeleronLife.Connect(p:GetPropertyChangedSignal("Team"), applyHighlights)
             end
         end
 
-        getgenv().HighlightConn2 = game:GetService("RunService").Heartbeat:Connect(function()
+        getgenv().HighlightConn2 = CeleronLife.Connect(game:GetService("RunService").Heartbeat, function()
             if not teamHighlightActive then return end
             local localPlayer = game:GetService("Players").LocalPlayer
             for _, p in pairs(game:GetService("Players"):GetPlayers()) do
@@ -7906,6 +8246,7 @@ othersil:Toggle("Team Highlighting", "Highlights Your Teammates / Enemies Accord
 end)
 
 getgenv().AutoStealState = getgenv().AutoStealState or { enabled = false, connections = {} } 
+CeleronLife.AutoStealState = getgenv().AutoStealState
 state = getgenv().AutoStealState 
 
 othersil:Toggle("Auto Steal Ball", "Automatically Attempts To Steal When Opponent Normal Kicks The Ball.", function(v) 
@@ -7927,7 +8268,7 @@ othersil:Toggle("Auto Steal Ball", "Automatically Attempts To Steal When Opponen
         if (hrp.Position - targetHRP.Position).Magnitude > 30 then return end
         
         start = tick() 
-        conn = RunService.RenderStepped:Connect(function() 
+        conn = CeleronLife.Connect(RunService.RenderStepped, function() 
             if not state.enabled or tick() - start > 0.5 then 
                 conn:Disconnect() 
                 return 
@@ -7946,7 +8287,7 @@ othersil:Toggle("Auto Steal Ball", "Automatically Attempts To Steal When Opponen
     function hookCharacter(plr, char) 
         hum = char:WaitForChild("Humanoid") 
         animator = hum:WaitForChild("Animator") 
-        conn = animator.AnimationPlayed:Connect(function(track) 
+        conn = CeleronLife.Connect(animator.AnimationPlayed, function(track) 
             if not state.enabled then return end 
             if track.Animation and track.Animation.AnimationId == animId then 
                 stareAt(getHRP(char), plr) 
@@ -7960,7 +8301,7 @@ othersil:Toggle("Auto Steal Ball", "Automatically Attempts To Steal When Opponen
         if plr.Character then 
             hookCharacter(plr, plr.Character) 
         end 
-        table.insert(state.connections, plr.CharacterAdded:Connect(function(char) 
+        table.insert(state.connections, CeleronLife.Connect(plr.CharacterAdded, function(char) 
             hookCharacter(plr, char) 
         end)) 
     end 
@@ -7988,7 +8329,7 @@ othersil:Toggle("Auto Steal Ball", "Automatically Attempts To Steal When Opponen
     for _, p in ipairs(Players:GetPlayers()) do 
         hookPlayer(p) 
     end 
-    table.insert(state.connections, Players.PlayerAdded:Connect(hookPlayer)) 
+    table.insert(state.connections, CeleronLife.Connect(Players.PlayerAdded, hookPlayer)) 
 end)
 
 local cutsceneState = {
@@ -7999,7 +8340,7 @@ othersil:Toggle("No Cutscene", "Shitty Feature For Right Now That Disables Cutsc
     cutsceneState.nocutscene = not cutsceneState.nocutscene
     local StarterGui = game:GetService("StarterGui")
     local SoundService = game:GetService("SoundService")
-    local tempFolder = SoundService:FindFirstChild("celerontemp") or Instance.new("Folder", SoundService)
+    local tempFolder = SoundService:FindFirstChild("celerontemp") or CeleronLife.New("Folder", SoundService)
     tempFolder.Name = "celerontemp"
     local crowdSound = SoundService:FindFirstChild("football-crowd-3-69245") or tempFolder:FindFirstChild("football-crowd-3-69245")
 
@@ -8011,9 +8352,10 @@ othersil:Toggle("No Cutscene", "Shitty Feature For Right Now That Disables Cutsc
 
     if cutsceneState.nocutscene then
         if crowdSound and crowdSound:IsDescendantOf(SoundService) then
-            local clone = crowdSound:Clone()
+            local clone = CeleronLife.Clone(crowdSound)
             clone.Parent = tempFolder
             crowdSound:Stop()
+            CeleronLife.RequireRestart("No Cutscene replaced a game-owned sound")
             crowdSound:Destroy()
         end
     else
@@ -8050,14 +8392,14 @@ othersil:Toggle("IFrame Indicator", "Shows The I-Frame Status Of All Players. (G
         if iframeState.activeDots[char] then return end
         local hrp = char:FindFirstChild("HumanoidRootPart")
         if not hrp then return end
-        local gui = Instance.new("BillboardGui")
+        local gui = CeleronLife.New("BillboardGui")
         gui.Name = "IframeDot"
         gui.Size = UDim2.new(0, 12, 0, 12)
         gui.StudsOffset = iframeState.offset
         gui.AlwaysOnTop = true
         gui.Adornee = hrp
         gui.Parent = hrp
-        local dot = Instance.new("Frame")
+        local dot = CeleronLife.New("Frame")
         dot.Size = iframeState.dotSize
         dot.Position = UDim2.new(0.5, -3, 0.5, -3)
         dot.BackgroundColor3 = Color3.fromRGB(128, 128, 128)
@@ -8090,13 +8432,13 @@ othersil:Toggle("IFrame Indicator", "Shows The I-Frame Status Of All Players. (G
         for _, char in ipairs(charactersFolder:GetChildren()) do
             createDot(char)
         end
-        charactersFolder.ChildAdded:Connect(function(char)
+        CeleronLife.Connect(charactersFolder.ChildAdded, function(char)
             task.wait(0.5)
             if iframeState.enabled then
                 createDot(char)
             end
         end)
-        task.spawn(function()
+        CeleronLife.Spawn(function()
             while iframeState.enabled do
                 for char, dot in pairs(iframeState.activeDots) do
                     if char and dot then
@@ -8148,7 +8490,7 @@ othersil:Toggle("Auto Formless", "Shidou Only Formless Macro.", function()
     end
 
     if formlessState.enabled then
-        formlessState.inputConnection = game:GetService("UserInputService").InputBegan:Connect(function(input, gp)
+        formlessState.inputConnection = CeleronLife.Connect(game:GetService("UserInputService").InputBegan, function(input, gp)
             if gp or input.KeyCode ~= bindKey then return end
             if game:GetService("UserInputService").MouseBehavior ~= Enum.MouseBehavior.LockCenter then return end
 
@@ -8158,7 +8500,7 @@ othersil:Toggle("Auto Formless", "Shidou Only Formless Macro.", function()
             local hum = char and char:FindFirstChildOfClass("Humanoid")
             if not hrp or not hum then return end
 
-            hum.AutoRotate = false
+            CeleronLife.Set(hum, "AutoRotate", false)
 
             local Camera = workspace.CurrentCamera
             local camType = Camera.CameraType
@@ -8166,25 +8508,25 @@ othersil:Toggle("Auto Formless", "Shidou Only Formless Macro.", function()
             local camCF = Camera.CFrame
             local flipped = camCF * CFrame.Angles(0, math.rad(180), 0)
 
-            Camera.CameraType = Enum.CameraType.Scriptable
+            CeleronLife.Set(Camera, "CameraType", Enum.CameraType.Scriptable)
             Camera.CFrame = flipped
 
-            task.delay(0.1, function()
+            CeleronLife.Delay(0.1, function()
                 if LP.Character and LP.Character:FindFirstChildOfClass("Humanoid") then
-                    Camera.CameraSubject = LP.Character:FindFirstChildOfClass("Humanoid")
-                    Camera.CameraType = Enum.CameraType.Custom
+                    CeleronLife.Set(Camera, "CameraSubject", LP.Character:FindFirstChildOfClass("Humanoid"))
+                    CeleronLife.Set(Camera, "CameraType", Enum.CameraType.Custom)
                 else
-                    Camera.CameraSubject = camSubject
-                    Camera.CameraType = camType
+                    CeleronLife.Set(Camera, "CameraSubject", camSubject)
+                    CeleronLife.Set(Camera, "CameraType", camType)
                 end
-                hum.AutoRotate = true
+                CeleronLife.Set(hum, "AutoRotate", true)
             end)
 
             task.wait(0.15)
 
-            local anim = Instance.new("Animation")
+            local anim = CeleronLife.New("Animation")
             anim.AnimationId = "rbxassetid://76587445975710"
-            local track = hum:LoadAnimation(anim)
+            local track = CeleronLife.Animation(hum, anim)
             track:Play()
 
             local dir = hrp.CFrame.LookVector
@@ -8236,34 +8578,34 @@ local function trigger()
     local hum = char and char:FindFirstChildOfClass("Humanoid")
     if not hrp or not hum then return end
 
-    hum.AutoRotate = false
+    CeleronLife.Set(hum, "AutoRotate", false)
     local cam = workspace.CurrentCamera
     local camType = cam.CameraType
     local camSubject = cam.CameraSubject
     local camCF = cam.CFrame
     local flipped = camCF * CFrame.Angles(0, math.rad(180), 0)
 
-    cam.CameraType = Enum.CameraType.Scriptable
+    CeleronLife.Set(cam, "CameraType", Enum.CameraType.Scriptable)
     cam.CFrame = flipped
 
-    task.delay(0.1, function()
+    CeleronLife.Delay(0.1, function()
         if lp.Character and lp.Character:FindFirstChildOfClass("Humanoid") then
-            cam.CameraSubject = lp.Character:FindFirstChildOfClass("Humanoid")
-            cam.CameraType = Enum.CameraType.Custom
+            CeleronLife.Set(cam, "CameraSubject", lp.Character:FindFirstChildOfClass("Humanoid"))
+            CeleronLife.Set(cam, "CameraType", Enum.CameraType.Custom)
         else
-            cam.CameraSubject = camSubject
-            cam.CameraType = camType
+            CeleronLife.Set(cam, "CameraSubject", camSubject)
+            CeleronLife.Set(cam, "CameraType", camType)
         end
         if hum and hum.Parent then
-            hum.AutoRotate = true
+            CeleronLife.Set(hum, "AutoRotate", true)
         end
     end)
 
     task.wait(0.15)
 
-    local anim = Instance.new("Animation")
+    local anim = CeleronLife.New("Animation")
     anim.AnimationId = "rbxassetid://76587445975710"
-    local track = hum:LoadAnimation(anim)
+    local track = CeleronLife.Animation(hum, anim)
     track:Play()
 
     local dir = hrp.CFrame.LookVector
@@ -8275,24 +8617,24 @@ end
 
 local function makeDraggable(frame)
     local dragging, dragInput, dragStart, startPos
-    frame.InputBegan:Connect(function(input)
+    CeleronLife.Connect(frame.InputBegan, function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
             dragging = true
             dragStart = input.Position
             startPos = frame.Position
-            input.Changed:Connect(function()
+            CeleronLife.Connect(input.Changed, function()
                 if input.UserInputState == Enum.UserInputState.End then
                     dragging = false
                 end
             end)
         end
     end)
-    frame.InputChanged:Connect(function(input)
+    CeleronLife.Connect(frame.InputChanged, function(input)
         if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
             dragInput = input
         end
     end)
-    game:GetService("UserInputService").InputChanged:Connect(function(input)
+    CeleronLife.Connect(game:GetService("UserInputService").InputChanged, function(input)
         if input == dragInput and dragging then
             local delta = input.Position - dragStart
             frame.Position = UDim2.new(
@@ -8308,13 +8650,13 @@ end
 local function show()
     if mobform.gui then return end
     local pg = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
-    local sg = Instance.new("ScreenGui")
+    local sg = CeleronLife.New("ScreenGui")
     sg.Name = "FormlessMobile"
     sg.ResetOnSpawn = false
     sg.Parent = pg
     mobform.gui = sg
 
-    local btn = Instance.new("TextButton")
+    local btn = CeleronLife.New("TextButton")
     btn.Size = UDim2.new(0, 60, 0, 60)
     btn.Position = UDim2.new(0.5, -50, 0.5, -50)
     btn.AnchorPoint = Vector2.new(0.5, 0.5)
@@ -8327,19 +8669,19 @@ local function show()
     btn.AutoButtonColor = true
     btn.Parent = sg
 
-    local cr = Instance.new("UICorner")
+    local cr = CeleronLife.New("UICorner")
     cr.CornerRadius = UDim.new(0, 8)
     cr.Parent = btn
 
-    btn.MouseEnter:Connect(function()
+    CeleronLife.Connect(btn.MouseEnter, function()
         btn.BackgroundColor3 = Color3.fromRGB(35, 35, 35)
     end)
 
-    btn.MouseLeave:Connect(function()
+    CeleronLife.Connect(btn.MouseLeave, function()
         btn.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
     end)
 
-    btn.Activated:Connect(trigger)
+    CeleronLife.Connect(btn.Activated, trigger)
 
     makeDraggable(btn)
 end
@@ -8373,9 +8715,9 @@ local function trigger()
     local hum = char and char:FindFirstChildOfClass("Humanoid")
     if not hrp or not hum then return end
 
-    local anim = Instance.new("Animation")
+    local anim = CeleronLife.New("Animation")
     anim.AnimationId = "rbxassetid://76587445975710"
-    hum:LoadAnimation(anim):Play()
+    CeleronLife.Animation(hum, anim):Play()
 
     local dir = hrp.CFrame.LookVector
     local kickVec = Vector3.new(dir.X * 0.75, 0.65, dir.Z * 0.75)
@@ -8388,22 +8730,22 @@ end
 
 local function makeDraggable(frame)
     local dragging, dragInput, dragStart, startPos
-    frame.InputBegan:Connect(function(input)
+    CeleronLife.Connect(frame.InputBegan, function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
             dragging = true
             dragStart = input.Position
             startPos = frame.Position
-            input.Changed:Connect(function()
+            CeleronLife.Connect(input.Changed, function()
                 if input.UserInputState == Enum.UserInputState.End then dragging = false end
             end)
         end
     end)
-    frame.InputChanged:Connect(function(input)
+    CeleronLife.Connect(frame.InputChanged, function(input)
         if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
             dragInput = input
         end
     end)
-    game:GetService("UserInputService").InputChanged:Connect(function(input)
+    CeleronLife.Connect(game:GetService("UserInputService").InputChanged, function(input)
         if input == dragInput and dragging then
             local delta = input.Position - dragStart
             frame.Position = UDim2.new(
@@ -8416,13 +8758,13 @@ end
 
 local function show()
     if airDribble.gui then return end
-    local sg = Instance.new("ScreenGui")
+    local sg = CeleronLife.New("ScreenGui")
     sg.Name = "AirDribbleMobile"
     sg.ResetOnSpawn = false
     sg.Parent = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
     airDribble.gui = sg
 
-    local btn = Instance.new("TextButton")
+    local btn = CeleronLife.New("TextButton")
     btn.Size = UDim2.new(0, 60, 0, 60)
     btn.Position = UDim2.new(0.5, -50, 0.5, -50)
     btn.AnchorPoint = Vector2.new(0.5, 0.5)
@@ -8435,13 +8777,13 @@ local function show()
     btn.AutoButtonColor = true
     btn.Parent = sg
 
-    local cr = Instance.new("UICorner")
+    local cr = CeleronLife.New("UICorner")
     cr.CornerRadius = UDim.new(0, 8)
     cr.Parent = btn
 
-    btn.MouseEnter:Connect(function() btn.BackgroundColor3 = Color3.fromRGB(35, 35, 35) end)
-    btn.MouseLeave:Connect(function() btn.BackgroundColor3 = Color3.fromRGB(15, 15, 15) end)
-    btn.Activated:Connect(trigger)
+    CeleronLife.Connect(btn.MouseEnter, function() btn.BackgroundColor3 = Color3.fromRGB(35, 35, 35) end)
+    CeleronLife.Connect(btn.MouseLeave, function() btn.BackgroundColor3 = Color3.fromRGB(15, 15, 15) end)
+    CeleronLife.Connect(btn.Activated, trigger)
     makeDraggable(btn)
 end
 
@@ -8463,6 +8805,7 @@ getgenv().MobileKeySystem = getgenv().MobileKeySystem or {
     key = "",
     buttons = {}
 }
+CeleronLife.MobileKeySystem = getgenv().MobileKeySystem
 
 local function normalizeKey(key)
     if not key then return nil end
@@ -8508,7 +8851,7 @@ end
 local function makeDraggable(frame)
     local dragging, dragInput, dragStart, startPos
 
-    frame.InputBegan:Connect(function(input)
+    CeleronLife.Connect(frame.InputBegan, function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1
         or input.UserInputType == Enum.UserInputType.Touch then
 
@@ -8516,7 +8859,7 @@ local function makeDraggable(frame)
             dragStart = input.Position
             startPos = frame.Position
 
-            input.Changed:Connect(function()
+            CeleronLife.Connect(input.Changed, function()
                 if input.UserInputState == Enum.UserInputState.End then
                     dragging = false
                 end
@@ -8524,14 +8867,14 @@ local function makeDraggable(frame)
         end
     end)
 
-    frame.InputChanged:Connect(function(input)
+    CeleronLife.Connect(frame.InputChanged, function(input)
         if input.UserInputType == Enum.UserInputType.MouseMovement
         or input.UserInputType == Enum.UserInputType.Touch then
             dragInput = input
         end
     end)
 
-    game:GetService("UserInputService").InputChanged:Connect(function(input)
+    CeleronLife.Connect(game:GetService("UserInputService").InputChanged, function(input)
         if input == dragInput and dragging then
             local delta = input.Position - dragStart
             frame.Position = UDim2.new(
@@ -8552,12 +8895,12 @@ mobilessss:Button("Create Mobile PC Key", "Creates A Mobile PC Key.", function()
     local key = getgenv().MobileKeySystem.key
     if not key then return end
 
-    local sg = Instance.new("ScreenGui")
+    local sg = CeleronLife.New("ScreenGui")
     sg.Name = "MobileKey_" .. key
     sg.ResetOnSpawn = false
     sg.Parent = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
 
-    local btn = Instance.new("TextButton")
+    local btn = CeleronLife.New("TextButton")
     btn.Size = UDim2.new(0, 60, 0, 60)
     btn.Position = UDim2.new(0.5, math.random(-150, 150), 0.5, math.random(-150, 150))
     btn.AnchorPoint = Vector2.new(0.5, 0.5)
@@ -8565,29 +8908,29 @@ mobilessss:Button("Create Mobile PC Key", "Creates A Mobile PC Key.", function()
     btn.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
     btn.BorderSizePixel = 0
     btn.Text = key
-	btn.Transparency = 0.4
+	CeleronLife.Set(btn, "Transparency", 0.4)
     btn.TextColor3 = Color3.fromRGB(220, 220, 220)
     btn.Font = Enum.Font.GothamSemibold
     btn.TextSize = 20
     btn.Parent = sg
 
-    local corner = Instance.new("UICorner")
+    local corner = CeleronLife.New("UICorner")
     corner.CornerRadius = UDim.new(0, 8)
     corner.Parent = btn
 
-    btn.MouseEnter:Connect(function()
+    CeleronLife.Connect(btn.MouseEnter, function()
         btn.BackgroundColor3 = Color3.fromRGB(35, 35, 35)
     end)
 
-    btn.MouseLeave:Connect(function()
+    CeleronLife.Connect(btn.MouseLeave, function()
         btn.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
     end)
 
-    btn.Activated:Connect(function()
+    CeleronLife.Connect(btn.Activated, function()
         local vim = game:GetService("VirtualInputManager")
-        vim:SendKeyEvent(true, key, false, game)
+        CeleronLife.Key(vim, true, key, false, game)
         task.wait()
-        vim:SendKeyEvent(false, key, false, game)
+        CeleronLife.Key(vim, false, key, false, game)
     end)
 
     makeDraggable(btn)
@@ -8612,6 +8955,7 @@ funtab:Button("Goku Moveset (Req. Isagi)", "Click F4 To Disable.", function()
         Duration = 5,
         Button1 = "OK",
     })
+    CeleronLife.RequireRestart("External add-on was loaded")
     loadstring(game:HttpGet("https://raw.githubusercontent.com/ghostofcelleron/Celeron/refs/heads/main/goku%20moveset%20(azl)",true))()
 end)
 
@@ -8623,6 +8967,7 @@ funtab:Button("Aizen Moveset (Req. Isagi)", "Click F4 To Disable.", function()
         Duration = 5,
         Button1 = "OK",
     })
+    CeleronLife.RequireRestart("External add-on was loaded")
     loadstring(game:HttpGet("https://raw.githubusercontent.com/ghostofcelleron/Celeron/refs/heads/main/aizen%20moveset",true))()
 end)
 
@@ -8634,10 +8979,12 @@ funtab:Button("Loki Moveset (V2) (Req. Isagi.)", "Click F4 To Disable, Rejoin To
         Duration = 5,
         Button1 = "OK",
     })
+    CeleronLife.RequireRestart("External add-on was loaded")
     loadstring(game:HttpGet("https://raw.githubusercontent.com/ghostofcelleron/Celeron/refs/heads/main/loki%20v2"))()
 end)
 
 funtab:Button("Ronaldo Moveset (V3) (Req. Shidou)", "Click F4 To Disable.", function()
+    CeleronLife.RequireRestart("External add-on was loaded")
     loadstring(game:HttpGet("https://raw.githubusercontent.com/ghostofcelleron/Celeron/refs/heads/main/ronaldov3"))()
 end)
 
@@ -8651,6 +8998,7 @@ funtab:Button("Gojo Moveset (Req. Isagi.)", "Click F4 To Disable.", function()
         Duration = 5,
         Button1 = "OK",
     })
+    CeleronLife.RequireRestart("External add-on was loaded")
     loadstring(game:HttpGet("https://pastebin.com/raw/TH8xDy9X"))()
 end)
 
@@ -8662,6 +9010,7 @@ funtab:Button("Hugo Moveset (Early Access.) (Req. Kunigami)", "Click F4 To Disab
         Duration = 5,
         Button1 = "OK",
     })
+CeleronLife.RequireRestart("External add-on was loaded")
 loadstring(game:HttpGet("https://pastebin.com/raw/ND6yrPyk"))()
 end)
 
@@ -8673,10 +9022,12 @@ funtab:Button("Naoya Moveset (Req. Sae)", "Click F4 To Disable.", function()
         Duration = 5,
         Button1 = "OK",
     })
+    CeleronLife.RequireRestart("External add-on was loaded")
     loadstring(game:HttpGet("https://pastebin.com/raw/PDwm0ZcF"))()
 end)
 
 misctab:Button("Infinite Yield", function()
+    CeleronLife.RequireRestart("External add-on was loaded")
     loadstring(game:HttpGet("https://raw.githubusercontent.com/EdgeIY/infiniteyield/master/source"))()
 end)
 
@@ -8734,16 +9085,16 @@ misctab:Toggle("Toosie Slide", function()
     local humanoid = character:FindFirstChildOfClass("Humanoid")
     local animator = humanoid:FindFirstChildOfClass("Animator")
 
-    local animation = Instance.new("Animation")
+    local animation = CeleronLife.New("Animation")
     animation.AnimationId = animationId
 
-    local animationTrack = animator:LoadAnimation(animation)
+    local animationTrack = CeleronLife.Animation(animator, animation)
 
     local sound
 
     if emoteStates.toosie then
         animationTrack:Play()
-        sound = Instance.new("Sound")
+        sound = CeleronLife.New("Sound")
         sound.Name = "Toosie Slide"
         sound.SoundId = soundId
         sound.Looped = true
@@ -8773,16 +9124,16 @@ misctab:Toggle("Sae Pose", function()
     local humanoid = character:FindFirstChildOfClass("Humanoid")
     local animator = humanoid:FindFirstChildOfClass("Animator")
 
-    local animation = Instance.new("Animation")
+    local animation = CeleronLife.New("Animation")
     animation.AnimationId = animationId
 
-    local animationTrack = animator:LoadAnimation(animation)
+    local animationTrack = CeleronLife.Animation(animator, animation)
 
     local sound
 
     if emoteStates.sae then
         animationTrack:Play()
-        sound = Instance.new("Sound")
+        sound = CeleronLife.New("Sound")
         sound.Name = "Sae Pose"
         sound.SoundId = soundId
         sound.Volume = 1
@@ -8813,16 +9164,16 @@ misctab:Toggle("Assumptions", function()
     local humanoid = character:FindFirstChildOfClass("Humanoid")
     local animator = humanoid:FindFirstChildOfClass("Animator")
 
-    local animation = Instance.new("Animation")
+    local animation = CeleronLife.New("Animation")
     animation.AnimationId = animationId
 
-    local animationTrack = animator:LoadAnimation(animation)
+    local animationTrack = CeleronLife.Animation(animator, animation)
 
     local sound
 
     if emoteStates.assumptions then
         animationTrack:Play()
-        sound = Instance.new("Sound")
+        sound = CeleronLife.New("Sound")
         sound.Name = "Assumptions"
         sound.SoundId = soundId
         sound.PlaybackSpeed = 0.17
@@ -8830,7 +9181,7 @@ misctab:Toggle("Assumptions", function()
         sound.Looped = true
         sound.Parent = game.SoundService
 
-        local eq = Instance.new("EqualizerSoundEffect")
+        local eq = CeleronLife.New("EqualizerSoundEffect")
         eq.LowGain = 10
         eq.MidGain = 0
         eq.HighGain = 4
@@ -8859,12 +9210,12 @@ misctab:Button("Akuma Taunt", function()
     local humanoid = character:FindFirstChildOfClass("Humanoid")
     local animator = humanoid:FindFirstChildOfClass("Animator")
 
-    local animation = Instance.new("Animation")
+    local animation = CeleronLife.New("Animation")
     animation.AnimationId = animationId
 
-    local animationTrack = animator:LoadAnimation(animation)
+    local animationTrack = CeleronLife.Animation(animator, animation)
 
-    local sound = Instance.new("Sound")
+    local sound = CeleronLife.New("Sound")
     sound.Name = "Akuma Taunt"
     sound.SoundId = soundId
     sound.Volume = 10
@@ -8873,11 +9224,11 @@ misctab:Button("Akuma Taunt", function()
     animationTrack:Play()
     sound:Play()
 
-    sound.Ended:Connect(function()
+    CeleronLife.Connect(sound.Ended, function()
         sound:Destroy()
     end)
 
-    animationTrack.Stopped:Connect(function()
+    CeleronLife.Connect(animationTrack.Stopped, function()
         animationTrack:Stop()
     end)
 end)
@@ -8891,12 +9242,12 @@ misctab:Button("Cartoon Fall", function()
     local humanoid = character:FindFirstChildOfClass("Humanoid")
     local animator = humanoid:FindFirstChildOfClass("Animator")
 
-    local animation = Instance.new("Animation")
+    local animation = CeleronLife.New("Animation")
     animation.AnimationId = animationId
 
-    local animationTrack = animator:LoadAnimation(animation)
+    local animationTrack = CeleronLife.Animation(animator, animation)
 
-    local sound = Instance.new("Sound")
+    local sound = CeleronLife.New("Sound")
     sound.Name = "Ragdoll"
     sound.Volume = 10
     sound.Parent = game.SoundService
@@ -8908,7 +9259,7 @@ misctab:Button("Cartoon Fall", function()
             sound.SoundId = soundIds[currentIndex]
             sound:Play()
 
-            sound.Ended:Connect(function()
+            CeleronLife.Connect(sound.Ended, function()
                 currentIndex = currentIndex + 1
                 playNextSound()
             end)
@@ -8929,12 +9280,12 @@ misctab:Button("Spit", function()
     local humanoid = character:FindFirstChildOfClass("Humanoid")
     local animator = humanoid:FindFirstChildOfClass("Animator")
 
-    local animation = Instance.new("Animation")
+    local animation = CeleronLife.New("Animation")
     animation.AnimationId = animationId
 
-    local animationTrack = animator:LoadAnimation(animation)
+    local animationTrack = CeleronLife.Animation(animator, animation)
 
-    local sound = Instance.new("Sound")
+    local sound = CeleronLife.New("Sound")
     sound.Name = "Spit"
     sound.SoundId = soundId
     sound.Volume = 2
@@ -8943,7 +9294,7 @@ misctab:Button("Spit", function()
     animationTrack:Play()
     sound:Play()
 
-    sound.Ended:Connect(function()
+    CeleronLife.Connect(sound.Ended, function()
         sound:Destroy()
     end)
 end)
@@ -8994,7 +9345,7 @@ exploittab:Toggle("Enable Instant Disconnect", "Toggles The Above Feature.", fun
     end
 end)
 
-game:GetService("RunService").RenderStepped:Connect(function()
+CeleronLife.Connect(game:GetService("RunService").RenderStepped, function()
     if disconnectState.enabled and disconnectState.limit and #game.Players:GetPlayers() > disconnectState.limit then
         game.Players.LocalPlayer:Kick("Instant Disconnect Has Been Triggered.")
     end
@@ -9062,11 +9413,11 @@ function DisableCollisionBoxes()
     if gk then
         local aBar = gk:FindFirstChild("A")
         local bBar = gk:FindFirstChild("B")
-        if aBar then aBar.CanCollide = false end
-        if bBar then bBar.CanCollide = false end
+        if aBar then CeleronLife.Set(aBar, "CanCollide", false) end
+        if bBar then CeleronLife.Set(bBar, "CanCollide", false) end
     end
-    if aGoal then aGoal.CanCollide = false end
-    if bGoal then bGoal.CanCollide = false end
+    if aGoal then CeleronLife.Set(aGoal, "CanCollide", false) end
+    if bGoal then CeleronLife.Set(bGoal, "CanCollide", false) end
 end
 
 function StealBall()
@@ -9105,7 +9456,7 @@ function stopGoalFarm()
 end
 
 function trackGoalsLoop()
-    task.spawn(function()
+    CeleronLife.Spawn(function()
         local goals = GoalLocalPlayer:WaitForChild("leaderstats"):WaitForChild("goals")
         while goalFarmState.Enabled do
             task.wait(1)
@@ -9164,21 +9515,21 @@ exploittab:Toggle("Goal Farm", "Automatically Farms Goals For You.", function()
             currentTrackedTeam = GoalLocalPlayer.Team.Name
         end
 
-        goalFarmState.CFConn = GoalLocalPlayer.CharacterAdded:Connect(function()
+        goalFarmState.CFConn = CeleronLife.Connect(GoalLocalPlayer.CharacterAdded, function()
             task.wait(1)
             if goalFarmState.Enabled and not teamSwitching then 
                 firePacketsIfNear() 
             end
         end)
         
-        task.spawn(function()
+        CeleronLife.Spawn(function()
             repeat task.wait() until GoalLocalPlayer.Character and GoalLocalPlayer.Character:FindFirstChild("HumanoidRootPart")
             if goalFarmState.Enabled and not teamSwitching then 
                 firePacketsIfNear() 
             end
         end)
         
-        goalFarmState.RenderConn = RunService.RenderStepped:Connect(function()
+        goalFarmState.RenderConn = CeleronLife.Connect(RunService.RenderStepped, function()
             if not goalFarmState.Enabled then return end
             pcall(function()
                 local conditionMet = checkScoreCondition()
@@ -9187,7 +9538,7 @@ exploittab:Toggle("Goal Farm", "Automatically Farms Goals For You.", function()
                         teamSwitching = true
                         lastResetTime = os.clock()
                         
-                        task.spawn(function()
+                        CeleronLife.Spawn(function()
                             local teamBeforeReset = GoalLocalPlayer.Team and GoalLocalPlayer.Team.Name or currentTrackedTeam or "A"
                             local char = GoalLocalPlayer.Character
                             local hum = char and char:FindFirstChildOfClass("Humanoid")
@@ -9258,7 +9609,9 @@ exploittab:Textbox("Goal Target", "Enter A Number Of Goals To Stop Farming At.",
     end
 end)
 
-loadstring(game:HttpGet("https://raw.githubusercontent.com/ghostofcelleron/Scripts/refs/heads/main/oldthingyep",true))()
-loadstring(game:HttpGet("https://pastebin.com/raw/rQMS2B9R",true))()
-loadstring(game:HttpGet("https://raw.githubusercontent.com/ghostofcelleron/Celeron/refs/heads/main/owner_anti_abuse_from_users"))()
+CeleronLife.RemoteOnce("https://raw.githubusercontent.com/ghostofcelleron/Scripts/refs/heads/main/oldthingyep",true)
+CeleronLife.RemoteOnce("https://pastebin.com/raw/rQMS2B9R",true)
+CeleronLife.RemoteOnce("https://raw.githubusercontent.com/ghostofcelleron/Celeron/refs/heads/main/owner_anti_abuse_from_users")
+CeleronLife.Boot = nil
+
 end
