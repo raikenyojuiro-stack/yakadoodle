@@ -6380,7 +6380,7 @@ function AutoLineUps.CreateMarkers()
     end)
 end
 
-function AutoLineUps.GetActivePoint()
+function AutoLineUps.GetActivePoint(shotStyle)
     local char = Player.Character
     if not char then return nil end
     local hum = char:FindFirstChildOfClass("Humanoid")
@@ -6456,6 +6456,14 @@ function AutoLineUps.GetActivePoint()
                 if AutoLineUps.HasEnemyNearby(flowCfg.requireEnemyRadius) then table.insert(configsToCheck, flowCfg) end
             else
                 table.insert(configsToCheck, flowCfg)
+            end
+        end
+    end
+
+    if shotStyle then
+        for i = #configsToCheck, 1, -1 do
+            if AutoLineUps.GetSpinStyle(configsToCheck[i]) ~= shotStyle then
+                table.remove(configsToCheck, i)
             end
         end
     end
@@ -6592,6 +6600,7 @@ function AutoLineUps.ApplyLineupAim()
 end
 
 function AutoLineUps.ToggleBodyAim()
+    if AutoLineUps.Config.shootingMode == "On Shot (Late Snap)" then return end
     if not AutoLineUps.Frozen or AutoLineUps.Spinning then return end
     if AutoLineUps.IsExecuting and (not AutoLineUps.Config.spinBeforeShot
         or (AutoLineUps.WindupSpin and AutoLineUps.WindupSpin.reverse)) then return end
@@ -6642,6 +6651,13 @@ function AutoLineUps.GetSpinProfile(style)
     return math.clamp(windup, 0.08, 2.5), math.clamp(speed, 0.25, 4)
 end
 
+-- One timing calculation for reverse, spin, and manual late-snap modes.
+function AutoLineUps.GetWindupSnapTiming(style)
+    local windup, speed = AutoLineUps.GetSpinProfile(style)
+    local lead = math.min(AutoLineUps.SpinReleaseLead, windup * 0.4)
+    return windup, speed, math.max(0.04, windup - lead)
+end
+
 function AutoLineUps.GetWindupTime(cfg)
     local windup = AutoLineUps.GetSpinProfile(AutoLineUps.GetSpinStyle(cfg))
     return windup
@@ -6687,8 +6703,7 @@ function AutoLineUps.BeginWindupSpin(cfg, startedWithBall)
     if flat.Magnitude < 0.0001 then return end
     local position = pose.Position
     local finalPose = CFrame.lookAt(position, position + flat)
-    local windup, speed = AutoLineUps.GetSpinProfile(AutoLineUps.GetSpinStyle(cfg))
-    local lead = math.min(AutoLineUps.SpinReleaseLead, windup * 0.4)
+    local windup, speed, duration = AutoLineUps.GetWindupSnapTiming(AutoLineUps.GetSpinStyle(cfg))
     AutoLineUps.BodyPose = finalPose
     AutoLineUps.BodyLocked = false
     local spin = {
@@ -6696,7 +6711,7 @@ function AutoLineUps.BeginWindupSpin(cfg, startedWithBall)
         yaw = math.atan2(-flat.X, -flat.Z),
         finalPose = finalPose,
         reverse = reverse,
-        duration = math.max(0.04, windup - lead),
+        duration = duration,
         windup = windup,
         speed = speed,
         -- Sample once per shot, not per frame, for continuous motion.
@@ -6773,7 +6788,7 @@ function AutoLineUps.AimCamera(pt, cfg)
     local direction = pt.lookVector
 
     -- Preserve the existing optional accuracy setting, sampled once per entry.
-    if AutoLineUps.Config.shootingMode ~= "Aim Only" and AutoLineUps.Config.useAccuracy and AutoLineUps.Config.accuracy < 100 then
+    if AutoLineUps.Config.shootingMode == "Automatic Shooting" and AutoLineUps.Config.useAccuracy and AutoLineUps.Config.accuracy < 100 then
         local miss = 100 - AutoLineUps.Config.accuracy
         if math.random(1, 100) <= miss then
             local offset = (miss / 50) * 15
@@ -6822,7 +6837,7 @@ function AutoLineUps.UnlockMouse()
 end
 
 function AutoLineUps.PerformAction(cfg, isCancelled, onFirstDispatch)
-    if AutoLineUps.Config.shootingMode == "Aim Only" then return false end
+    if AutoLineUps.Config.shootingMode ~= "Automatic Shooting" then return false end
     isCancelled = isCancelled or function() return shared.CancelAutoLineUps end
     local dispatched = false
     local function beforeDispatch()
@@ -6962,6 +6977,7 @@ local function StopAssistWalk()
 end
 
 function AutoLineUps.SafeRestore()
+    AutoLineUps.LateShot = nil
     StopAssistWalk()
     AutoLineUps.AimGeneration = (AutoLineUps.AimGeneration or 0) + 1
     RunService:UnbindFromRenderStep("AzlLineupCamera")
@@ -7022,14 +7038,128 @@ function AutoLineUps.IsLooseBallNear(radius)
     return (pos - root.Position).Magnitude <= radius
 end
 
+-- Manual shot-triggered mode. Merely entering a marker never freezes the
+-- player or dispatches a skill. Only fresh, known shot animations arm it.
+-- Reuse the reverse-snap windup estimates and the same release lead.
+function AutoLineUps.LateShotStyle(track)
+    local anim = track.Animation
+    local id = anim and tostring(anim.AnimationId):match("%d+")
+    local style = id and LineUpCreator.SkillAnimations[id]
+    if not style then return nil end
+    if style == "masterykaiser" then style = "kaiser" end
+    if style == "sae" and IsSaeReflex() then style = "sae_reflex" end
+    if id == "98869531447623" and LineUpCreator.IsTspecialerOnCooldown() then
+        style = "barou_curve"
+    elseif id == "114955963969575" and LineUpCreator.IsTspecialerOnCooldown() then
+        style = "kiyora_strong"
+    end
+    return style, id
+end
+
+function AutoLineUps.UpdateLateShot(dt)
+    local char = Player.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local animator = hum and hum:FindFirstChildOfClass("Animator")
+    if not hum or hum.Health <= 0 or not animator then
+        if AutoLineUps.LateShot or AutoLineUps.CurrentPoint then AutoLineUps.SafeRestore() end
+        AutoLineUps.LateSeen = nil
+        return
+    end
+
+    local tracks = animator:GetPlayingAnimationTracks()
+    local previous = AutoLineUps.LateSeen
+    local current = {}
+    for _, track in ipairs(tracks) do
+        if track.IsPlaying then current[track] = true end
+    end
+    AutoLineUps.LateSeen = current
+    if AutoLineUps.LateCharacter ~= char or not previous then
+        AutoLineUps.SafeRestore()
+        AutoLineUps.LateCharacter = char
+        return -- do not arm a shot already underway when enabling the mode
+    end
+
+    local shot = AutoLineUps.LateShot
+    local now = os.clock()
+    if shot then
+        -- Never snap after confirmed possession loss, a cancelled animation,
+        -- respawn, map change or an expired release window.
+        if shot.character ~= char or shot.map ~= LineUpCreator.PitchMap
+            or shot.team ~= AutoLineUps.GetTeam() or shot.playerStyle ~= AutoLineUps.GetStyle()
+            or not HasBall() or not current[shot.track] or now >= shot.deadline then
+            AutoLineUps.SafeRestore()
+            return
+        end
+        if shot.snapped then return end
+    elseif not AutoLineUps.IsExecuting and HasBall() then
+        for _, track in ipairs(tracks) do
+            if current[track] and not previous[track] and track.Speed > 0 then
+                local style, id = AutoLineUps.LateShotStyle(track)
+                -- Cinematic moves with zero recorder delay do not have a
+                -- reliable release anchor. Leave those shots unmodified.
+                local delay = id and LineUpCreator.AnimationDelays[id]
+                if style and delay and delay > 0 then
+                    local windup, _, duration = AutoLineUps.GetWindupSnapTiming(style)
+                    local age = math.max(0, track.TimePosition / track.Speed)
+                    local start = now - age
+                    if age < windup then
+                        shot = {
+                            character = char, map = LineUpCreator.PitchMap,
+                            team = AutoLineUps.GetTeam(), playerStyle = AutoLineUps.GetStyle(),
+                            track = track, style = style, start = start,
+                            snapAt = start + duration, deadline = start + windup + 0.12,
+                            snapped = false,
+                        }
+                        AutoLineUps.LateShot = shot
+                        break
+                    end
+                end
+            end
+        end
+    end
+    if not shot then return end
+
+    -- Keep Reverse Snap's wind-up and release lead. Use a fixed
+    -- additional lead for manual shots, independent of frame rate.
+    local releaseAt = shot.deadline - 0.12
+    if now >= releaseAt then
+        AutoLineUps.SafeRestore()
+        return
+    end
+    -- Standard Sae gets an extra 15 ms over the other styles.
+    local extraLead = shot.style == "sae" and 0.035 or 0.020
+    if now < math.max(shot.start, shot.snapAt - extraLead) then return end
+
+    local style = AutoLineUps.LateShotStyle(shot.track) or shot.style
+    local pt, cfg = AutoLineUps.GetActivePoint(style)
+    if not pt or not cfg or not AutoLineUps.MatchesRequiredTool(cfg) then
+        AutoLineUps.SafeRestore()
+        return
+    end
+    -- The normal aim helper centers within the existing snap radius and
+    -- owns all camera/body cleanup. No action dispatch or artificial input.
+    local ok, aimed = pcall(AutoLineUps.AimCamera, pt, cfg)
+    if not ok or not aimed then AutoLineUps.SafeRestore(); return end
+    AutoLineUps.BodyLocked = true
+    AutoLineUps.ApplyLineupAim()
+    shot.snapped = true
+end
+
 function AutoLineUps.Execute(dt)
     if not LineUpCreator or not LineUpCreator.ActivePitch
         or LineUpCreator.PitchMap ~= Workspace:FindFirstChild("map") then
-        if AutoLineUps.CurrentPoint then AutoLineUps.SafeRestore() end
+        if AutoLineUps.CurrentPoint or AutoLineUps.LateShot then AutoLineUps.SafeRestore() end
+        AutoLineUps.LateSeen = nil
         return
     end
     if not AutoLineUps.IsHoldKeyActive() then
-        if AutoLineUps.CurrentPoint then AutoLineUps.SafeRestore() end
+        if AutoLineUps.CurrentPoint or AutoLineUps.LateShot then AutoLineUps.SafeRestore() end
+        AutoLineUps.LateSeen = nil
+        return
+    end
+
+    if AutoLineUps.Config.shootingMode == "On Shot (Late Snap)" then
+        AutoLineUps.UpdateLateShot(dt)
         return
     end
 
@@ -7162,7 +7292,7 @@ function AutoLineUps.Execute(dt)
     local generation = AutoLineUps.AimGeneration
     local function isCancelled()
         return not AutoLineUps.Enabled or shared.CancelAutoLineUps
-            or AutoLineUps.Config.shootingMode == "Aim Only"
+            or AutoLineUps.Config.shootingMode ~= "Automatic Shooting"
             or not LineUpCreator.ActivePitch or LineUpCreator.PitchMap ~= Workspace:FindFirstChild("map")
             or generation ~= AutoLineUps.AimGeneration
     end
@@ -7319,6 +7449,8 @@ function AutoLineUps.Start()
     if AutoLineUps.AnimConnection then AutoLineUps.AnimConnection:Disconnect() end
     AutoLineUps.SafeRestore()
     AutoLineUps.Enabled = true
+    AutoLineUps.LateSeen = nil
+    AutoLineUps.LateCharacter = nil
     AutoLineUps.ReleasedPoint = nil
     AutoLineUps.NearBallBlocked = false
     AutoLineUps.UpdateFlowState()
@@ -7367,6 +7499,8 @@ AzlLife.RegisterStop(function() AutoLineUps.Stop() end)
 function AutoLineUps.Stop()
     StopAssistWalk()
     AutoLineUps.Enabled = false
+    AutoLineUps.LateSeen = nil
+    AutoLineUps.LateCharacter = nil
     AutoLineUps.CalibrationAttempt = nil
     AutoLineUps.MarkerGeneration = (AutoLineUps.MarkerGeneration or 0) + 1
     AutoLineUps.AnimLoopActive = false
@@ -7420,12 +7554,14 @@ Library:CreateDropdown(AutoLineUpsSection, {
 
 Library:CreateDropdown(AutoLineUpsSection, {
     Name = "Shooting Mode",
-    Options = { "Automatic Shooting", "Aim Only" },
+    Options = { "Automatic Shooting", "Aim Only", "On Shot (Late Snap)" },
     Default = AutoLineUps.Config.shootingMode,
     Callback = function(v)
-        if v ~= "Automatic Shooting" and v ~= "Aim Only" then return end
+        if v ~= "Automatic Shooting" and v ~= "Aim Only" and v ~= "On Shot (Late Snap)" then return end
         if AutoLineUps.Config.shootingMode == v then return end
         AutoLineUps.Config.shootingMode = v
+        AutoLineUps.LateSeen = nil
+        AutoLineUps.LateCharacter = nil
         AutoLineUps.CalibrationAttempt = nil
         AutoLineUps.ReleasedPoint = nil
         shared.CancelAutoLineUps = true
