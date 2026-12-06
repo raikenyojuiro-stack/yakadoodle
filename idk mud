@@ -1,14 +1,21 @@
+-- Celeron startup diagnostics: existing features and reload ownership preserved.
+local CeleronLife
+local startupStage = "executor check"
+print("[Celeron] Starting reload-compatible version")
+local function startCeleron()
 executor = identifyexecutor and string.lower(identifyexecutor()) or ""
 if string.find(executor, "xeno") or string.find(executor, "solara") or Solara or Xeno then
     game.Players.LocalPlayer:Kick("hey this script dont support xeno / solara, upgrade nowww")
 end
 
 if game.PlaceId == 139609232261520 then
+    startupStage = "alternate place remote script"
+    print("[Celeron] Alternate place selected; bundled UI is not used")
     loadstring(game:HttpGet("https://raw.githubusercontent.com/ghostofcelleron/Celeron/refs/heads/main/hgghhghghhgg"))()
 else
 
 -- Celeron reload lifecycle: only resources allocated by this bundled script.
-local CeleronLife = (function()
+CeleronLife = (function()
     local env = getgenv and getgenv() or _G
     local previous = env.CeleronLifecycle
     if previous then
@@ -21,9 +28,16 @@ local CeleronLife = (function()
             warn("[Celeron] Previous instance requires a rejoin; reload cancelled.")
             return nil
         end
-    elseif game:GetService("CoreGui"):FindFirstChild("dark_UI") then
-        warn("[Celeron] Existing untracked UI detected; rejoin once before installing reload support.")
-        return nil
+    else
+        local player = game:GetService("Players").LocalPlayer
+        local playerGui = player and player:FindFirstChildOfClass("PlayerGui")
+        local ok, existing = pcall(function()
+            return game:GetService("CoreGui"):FindFirstChild("dark_UI")
+        end)
+        if (ok and existing) or (playerGui and playerGui:FindFirstChild("dark_UI")) then
+            warn("[Celeron] Existing untracked UI detected; fully restart Roblox before installing reload support.")
+            return nil
+        end
     end
     local life = {Active=true, Boot=coroutine.running(), Connections={}, Threads={}, Objects={}, Tracks={}, Tweens={}, Bindings={}, Keys={}, Properties={}, Unsafe={}}
     local nativeTask = task
@@ -78,7 +92,11 @@ local CeleronLife = (function()
     end
     local function own(obj)
         life.Objects[obj] = true
-        obj.Destroying:Connect(function() life.Objects[obj] = nil end)
+        -- Some environments do not expose Destroying. Keep the object tracked
+        -- until unload in that case rather than aborting GUI creation.
+        pcall(function()
+            obj.Destroying:Connect(function() life.Objects[obj] = nil end)
+        end)
         return obj
     end
     function life.New(...) return own(nativeNew(...)) end
@@ -180,34 +198,43 @@ local CeleronLife = (function()
     return life
 end)()
 if not CeleronLife then return end
+startupStage = "bundled UI compilation"
+print("[Celeron] Lifecycle ready; compiling bundled UI")
 
 -- Daffy UI bundled with the menu hotkey fixed to LEFT CTRL.
 -- This avoids loading an unmodified remote UI library that may restore the old key.
-local ui = loadstring([==[
+local uiChunk, uiError = loadstring([==[
 return function(CeleronLife)
 --made by daffy734 you NERD, get out of here
 
 print("🎨 Daffy's UI: ver 1.17.4")
 
 local location
+local localPlayer = game:GetService("Players").LocalPlayer
 if game:GetService("RunService"):IsStudio() then
-	location = game.Players.LocalPlayer.PlayerGui
+    location = localPlayer:WaitForChild("PlayerGui", 10)
 else
-	location = game.CoreGui
+    local ok, core = pcall(function() return game:GetService("CoreGui") end)
+    if ok then location = core end
 end
-
-for _,v in pairs(location:GetChildren()) do
-	if v.Name == "dark_UI" then
-		v:Destroy()
-	end
-end
+if not location then location = localPlayer:WaitForChild("PlayerGui", 10) end
+assert(location, "No accessible GUI container")
 
 local dark_UI = CeleronLife.New("ScreenGui")
 dark_UI.Name = "dark_UI"
 dark_UI.ResetOnSpawn = false
 dark_UI.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 dark_UI.ScreenInsets = Enum.ScreenInsets.None
-dark_UI.Parent = location
+local parentOK, parentError = pcall(function() dark_UI.Parent = location end)
+if not parentOK then
+    local fallback = localPlayer:WaitForChild("PlayerGui", 10)
+    assert(fallback, "GUI parenting failed: " .. tostring(parentError))
+    assert(not fallback:FindFirstChild("dark_UI"), "Untracked GUI in PlayerGui; restart Roblox")
+    location = fallback
+    dark_UI.Parent = location
+    warn("[Celeron] CoreGui unavailable; using PlayerGui")
+end
+print("[Celeron] GUI container: " .. location.Name)
 
 local Library = {}
 local TweenService = game:GetService("TweenService")
@@ -2105,8 +2132,14 @@ end
 
 return Library
 end
-]==])()(CeleronLife)
-
+]==])
+if not uiChunk then error("Bundled UI compile failed: " .. tostring(uiError), 0) end
+startupStage = "bundled UI initialization"
+local uiFactory = uiChunk()
+assert(type(uiFactory) == "function", "Bundled UI factory missing")
+local ui = uiFactory(CeleronLife)
+assert(type(ui) == "table" and type(ui.Create) == "function", "Bundled UI library missing")
+startupStage = "window creation"
 local win = ui:Create({
     Name = "Celeron's GUI (Azure Latch)",
     ThemeColor = Color3.fromRGB(152, 58, 201),
@@ -2116,6 +2149,7 @@ local win = ui:Create({
 	ToggledSideBar = true
 })
 
+startupStage = "tab creation"
 local hometab = win:Tab("Home")
 local maintab = win:Tab("Blatant")
 local maintab2 = win:Tab("Silent")
@@ -2134,6 +2168,9 @@ helptab:Label("Show / Hide GUI: Left Ctrl")
 teleporttab:Label("Map Teleports, No Prerequisites To Use!")
 misctab:Label("Miscellaneous Features, They Give No Advantages In-Game!")
 exploittab:Label("This Tab Comes With Useful Features.")
+
+print("[Celeron] Window and Home tab created (Left Ctrl toggles visibility)")
+startupStage = "feature initialization"
 
 --- buffers brrrrrr
 local buffers = setmetatable({}, {__index = function(_, k) return k end})
@@ -9609,9 +9646,32 @@ exploittab:Textbox("Goal Target", "Enter A Number Of Goals To Stop Farming At.",
     end
 end)
 
+startupStage = "existing external startup scripts"
+print("[Celeron] Bundled initialization complete")
 CeleronLife.RemoteOnce("https://raw.githubusercontent.com/ghostofcelleron/Scripts/refs/heads/main/oldthingyep",true)
 CeleronLife.RemoteOnce("https://pastebin.com/raw/rQMS2B9R",true)
 CeleronLife.RemoteOnce("https://raw.githubusercontent.com/ghostofcelleron/Celeron/refs/heads/main/owner_anti_abuse_from_users")
 CeleronLife.Boot = nil
+print("[Celeron] Startup complete")
 
+end
+
+end
+local ok, err = xpcall(startCeleron, function(reason)
+    local message = tostring(reason)
+    if debug and type(debug.traceback) == "function" then
+        local traceOK, trace = pcall(debug.traceback, message, 2)
+        if traceOK then return trace end
+    end
+    return message
+end)
+if not ok then
+    warn("[Celeron] STARTUP FAILED at " .. startupStage .. ": " .. tostring(err))
+    -- Clean up only the new partial instance; never the previous untracked one.
+    if CeleronLife and CeleronLife.Active then
+        local cleanOK, clean = pcall(CeleronLife.Unload)
+        if not cleanOK or clean ~= true then
+            warn("[Celeron] Partial cleanup incomplete; restart Roblox before retrying")
+        end
+    end
 end
