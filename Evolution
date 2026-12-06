@@ -7137,8 +7137,8 @@ function AutoLineUps.UpdateLateShot(dt)
         AutoLineUps.SafeRestore()
         return
     end
-    -- Standard Sae gets an extra 15 ms over the other styles.
-    local extraLead = shot.style == "sae" and 0.035 or 0.020
+    -- Standard Sae gets an extra 20 ms over the other styles.
+    local extraLead = shot.style == "sae" and 0.040 or 0.020
     -- No FPS compensation. Apply the per-shot latency estimate only here.
     if now < math.max(shot.start, shot.snapAt - extraLead - (shot.pingLead or 0)) then return end
 
