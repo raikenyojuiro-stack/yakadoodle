@@ -8147,6 +8147,12 @@ function AutoLineUps.GetLateShotPingLead()
     return math.min(rtt * 0.5, 0.050)
 end
 
+function AutoLineUps.GetLateShotFixedLead(style, afterSideDash)
+    if style == "sae" then return 0.040 end
+    if style == "sae_reflex" then return 0.020 end
+    return afterSideDash and 0.040 or 0.030
+end
+
 function AutoLineUps.UpdateLateShot(dt)
     local char = Player.Character
     local hum = char and char:FindFirstChildOfClass("Humanoid")
@@ -8160,18 +8166,27 @@ function AutoLineUps.UpdateLateShot(dt)
     local tracks = animator:GetPlayingAnimationTracks()
     local previous = AutoLineUps.LateSeen
     local current = {}
+    local now = os.clock()
+    local fresh = AutoLineUps.LateCharacter ~= char or not previous
+    if fresh then AutoLineUps.LateLastSideDash = nil end
     for _, track in ipairs(tracks) do
-        if track.IsPlaying then current[track] = true end
+        if track.IsPlaying then
+            current[track] = {speed = track.Speed, position = track.TimePosition}
+            local anim = track.Animation
+            local id = anim and tostring(anim.AnimationId):match("%d+")
+            if id == "114016332539655" or id == "100207093237932" then
+                AutoLineUps.LateLastSideDash = now
+            end
+        end
     end
     AutoLineUps.LateSeen = current
-    if AutoLineUps.LateCharacter ~= char or not previous then
+    if fresh then
         AutoLineUps.SafeRestore()
         AutoLineUps.LateCharacter = char
         return -- do not arm a shot already underway when enabling the mode
     end
 
     local shot = AutoLineUps.LateShot
-    local now = os.clock()
     if shot then
         -- Never snap after confirmed possession loss, a cancelled animation,
         -- respawn, map change or an expired release window.
@@ -8184,7 +8199,13 @@ function AutoLineUps.UpdateLateShot(dt)
         if shot.snapped then return end
     elseif not AutoLineUps.IsExecuting and HasBall() then
         for _, track in ipairs(tracks) do
-            if current[track] and not previous[track] and track.Speed > 0 then
+            local sample, prior = current[track], previous[track]
+            -- A dash recovery may leave the shot track paused on its first frame.
+            -- Observe the transition to positive speed, not just track identity.
+            local began = sample and sample.speed > 0 and (not prior
+                or prior.speed <= 0
+                or (prior.position - sample.position > 0.04 and sample.position <= 0.08))
+            if began then
                 local style, id = AutoLineUps.LateShotStyle(track)
                 -- Cinematic moves with zero recorder delay do not have a
                 -- reliable release anchor. Leave those shots unmodified.
@@ -8201,6 +8222,8 @@ function AutoLineUps.UpdateLateShot(dt)
                             snapAt = start + duration, deadline = start + windup + 0.12,
                             snapped = false,
                             pingLead = AutoLineUps.GetLateShotPingLead(),
+                            afterSideDash = AutoLineUps.LateLastSideDash ~= nil
+                                and now - AutoLineUps.LateLastSideDash <= 0.25,
                         }
                         AutoLineUps.LateShot = shot
                         break
@@ -8218,8 +8241,9 @@ function AutoLineUps.UpdateLateShot(dt)
         AutoLineUps.SafeRestore()
         return
     end
-    -- Standard Sae gets an extra 20 ms over the other styles.
-    local extraLead = shot.style == "sae" and 0.040 or 0.020
+    -- Keep both Sae forms at their previous fixed lead. Other styles snap
+    -- 10 ms earlier, with a further 10 ms after a recent side dash.
+    local extraLead = AutoLineUps.GetLateShotFixedLead(shot.style, shot.afterSideDash)
     -- No FPS compensation. Apply the per-shot latency estimate only here.
     if now < math.max(shot.start, shot.snapAt - extraLead - (shot.pingLead or 0)) then return end
 
