@@ -6371,6 +6371,52 @@ local gkSettings = {
     daffyDisableKey = Enum.KeyCode.F4
 }
 
+-- Shared ground-shot safety gate for both goalkeeper modes. A jump requires
+-- a known live ball, a real pitch surface, and sustained physical clearance.
+function gkSettings.ResetHighBall(state)
+    state.highBall, state.highSince, state.highTime, state.highY = nil, nil, nil, nil
+end
+
+function gkSettings.HighBallAllowed(state, ball, root, now)
+    local function reject()
+        gkSettings.ResetHighBall(state)
+        return false
+    end
+    local world = game:GetService("Workspace")
+    if not ball or ball ~= world.Terrain:FindFirstChild("Ball") or not ball:IsA("BasePart") then
+        return reject()
+    end
+    local pos = ball.Position
+    -- Retain the old root-relative cutoff as an additional conservative gate.
+    if pos.Y - root.Position.Y <= 4 then return reject() end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local excluded = {ball}
+    for _, player in ipairs(game:GetService("Players"):GetPlayers()) do
+        if player.Character then table.insert(excluded, player.Character) end
+    end
+    params.FilterDescendantsInstances = excluded
+    params.RespectCanCollide = true
+    params.IgnoreWater = true
+    local hit = world:Raycast(pos, Vector3.new(0, -100, 0), params)
+    if not hit or hit.Normal.Y < 0.7 then return reject() end
+    local clearance = pos.Y - ball.Size.Y * 0.5 - hit.Position.Y
+    if clearance <= 4 then return reject() end
+    local elapsed = state.highTime and now - state.highTime or 0
+    local contiguous = state.highBall == ball and elapsed > 0 and elapsed <= 0.1
+    local vy = ball.AssemblyLinearVelocity.Y
+    if contiguous then vy = math.min(vy, (pos.Y - state.highY) / elapsed) end
+    -- Do not jump for a ball already dropping into the grounded envelope.
+    if clearance + math.min(vy, 0) * 0.15 <= 4
+        or pos.Y - root.Position.Y + math.min(vy, 0) * 0.15 <= 4 then
+        return reject()
+    end
+    if not contiguous then state.highSince = now end
+    state.highBall, state.highTime, state.highY = ball, now, pos.Y
+    -- A single high replication sample or brief turf bounce is not enough.
+    return now - state.highSince >= 0.07
+end
+
 local function setGKKey(setting, text, label)
     if typeof(text) ~= "string" then return end
     local requested = text:gsub("%s+", ""):lower()
@@ -6592,6 +6638,7 @@ CeleronLife.Spawn(function()
             end)
         end
         cancelPendingJump()
+        gkSettings.ResetHighBall(gkState)
         gkState.lastHolder = cur
         gkState.motion = nil
         gkState.airborneSince = nil
@@ -6779,6 +6826,7 @@ CeleronLife.Spawn(function()
         gkState.tackle_radius = gkSettings.enhancedRange
         if not gkState.enabled or gkState.pause or plr.Team == game.Teams.lobby then
             cancelPendingJump()
+            gkSettings.ResetHighBall(gkState)
             gkState.look.Enabled = false
             gkState.motion = nil
             gkState.airborneSince = nil
@@ -6790,6 +6838,7 @@ CeleronLife.Spawn(function()
 
         if currentHolder == char or ignoreFriendlyHolder(currentHolder) then
             cancelPendingJump()
+            gkSettings.ResetHighBall(gkState)
             gkState.motion = nil
             gkState.airborneSince = nil
             gkState.aerialAt, gkState.aerialUntil, gkState.fastAerialBall = nil, nil, nil
@@ -6800,6 +6849,7 @@ CeleronLife.Spawn(function()
         local ball = getBall()
         if currentHolder and currentHolder:FindFirstChild("HumanoidRootPart") then
             cancelPendingJump()
+            gkSettings.ResetHighBall(gkState)
             gkState.motion = nil
             gkState.airborneSince = nil
             local holderRoot = currentHolder.HumanoidRootPart
@@ -6830,7 +6880,13 @@ CeleronLife.Spawn(function()
                 gkState.floorY, gkState.tackle_radius, gkState.predictionHorizon,
                 gkState.tackleLead, gkState.jumpLead, gkState.groundReach, jumpRise, ready, gkState.aerialHeightMargin,
                 gkState.fastJumpLead, gkState.fastClosingSpeed, pingLead)
-            local highConfirmed = confirmedHighBall(pos, hrp.Position, gkState.groundReach,
+            local physicalHigh = false
+            if grounded then
+                physicalHigh = gkSettings.HighBallAllowed(gkState, ball, hrp, now)
+            else
+                gkSettings.ResetHighBall(gkState)
+            end
+            local highConfirmed = physicalHigh and confirmedHighBall(pos, hrp.Position, gkState.groundReach,
                 gkState.aerialHeightMargin, previous, ball, now)
             if not grounded then
                 gkState.autoJumpPending = false
@@ -6908,6 +6964,7 @@ CeleronLife.Spawn(function()
             end
         else
             cancelPendingJump()
+            gkSettings.ResetHighBall(gkState)
             gkState.motion = nil
             gkState.airborneSince = nil
             gkState.aerialAt, gkState.aerialUntil, gkState.fastAerialBall = nil, nil, nil
@@ -6919,6 +6976,7 @@ CeleronLife.Spawn(function()
         if gameProcessed then return end
         if input.KeyCode == gkSettings.enhancedToggleKey then
             gkState.enabled = not gkState.enabled
+            gkSettings.ResetHighBall(gkState)
             gkState.motion = nil
             gkState.airborneSince = nil
             gkState.aerialAt, gkState.aerialUntil, gkState.fastAerialBall = nil, nil, nil
@@ -7043,7 +7101,19 @@ autogk:Button("Daffy's Auto GK", "Reset Or Use Configured Key To Disable (Defaul
 
     gkPlayerState.remote = NET
 
+    local function cancelDaffyJump()
+        if gkPlayerState.autoJumpPending then
+            gkPlayerState.autoJumpPending = false
+            if gkPlayerState.hum.Parent and gkPlayerState.hum.FloorMaterial ~= Enum.Material.Air
+                and gkPlayerState.hum.Jump then
+                CeleronLife.Set(gkPlayerState.hum, "Jump", false)
+            end
+        end
+    end
+
     local function cleanup()
+        cancelDaffyJump()
+        gkSettings.ResetHighBall(gkPlayerState)
         gkPlayerState.onn = false
 
         if gkPlayerState.align then
@@ -7066,6 +7136,8 @@ autogk:Button("Daffy's Auto GK", "Reset Or Use Configured Key To Disable (Defaul
 
         local ball = getBall()
         if not ball or gkPlayerState.plr.Team == game.Teams.lobby or gkPlayerState.pause then
+            cancelDaffyJump()
+            gkSettings.ResetHighBall(gkPlayerState)
             if gkPlayerState.align then gkPlayerState.align.Enabled = false end
             return
         end
@@ -7084,11 +7156,22 @@ autogk:Button("Daffy's Auto GK", "Reset Or Use Configured Key To Disable (Defaul
         end
 
         local dist = (gkPlayerState.hrp.Position - ball.Position).Magnitude
+        local grounded = gkPlayerState.hum.FloorMaterial ~= Enum.Material.Air
+        local high = false
+        if grounded and dist <= gkSettings.daffyRange and gkPlayerState.ballHolder.Value == nil then
+            high = gkSettings.HighBallAllowed(gkPlayerState, ball, gkPlayerState.hrp, os.clock())
+        else
+            gkSettings.ResetHighBall(gkPlayerState)
+        end
+        if not grounded then
+            gkPlayerState.autoJumpPending = false
+        elseif not high then
+            cancelDaffyJump()
+        end
         if dist <= gkSettings.daffyRange then
-            if ball.Position.Y >= gkPlayerState.hrp.Position.Y + 6 then
+            if high and ball.Position.Y >= gkPlayerState.hrp.Position.Y + 6 and not gkPlayerState.hum.Jump then
                 CeleronLife.Set(gkPlayerState.hum, "Jump", true)
-            else
-                CeleronLife.Set(gkPlayerState.hum, "Jump", false)
+                gkPlayerState.autoJumpPending = true
             end
 
             gkPlayerState.remote:FireServer(
