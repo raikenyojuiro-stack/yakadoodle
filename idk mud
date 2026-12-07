@@ -6448,6 +6448,10 @@ CeleronLife.Spawn(function()
         -- Short-horizon interception model. These are seconds / studs.
         predictionHorizon = 0.8,
         tackleLead = 0.23,
+        pingLead = 0,
+        nextPingSample = -math.huge,
+        pingLeadCap = 0.06,
+        pingSampleInterval = 0.25,
         trackingLead = 0.10,
         fastTrackingLead = 0.14,
         jumpLead = 0.20,
@@ -6597,6 +6601,21 @@ CeleronLife.Spawn(function()
 
     -- Use observed displacement for CFrame-driven balls (physics velocity can be zero).
     -- Reset rather than extrapolate across possession changes, teleports or stale samples.
+    -- Roblox reports RTT in seconds. Approximate outbound latency using half
+    -- the RTT; cap extra anticipation and keep the original jump guard intact.
+    local function samplePingLead(now)
+        if now >= gkState.nextPingSample then
+            gkState.nextPingSample = now + gkState.pingSampleInterval
+            local ok, rtt = pcall(function() return plr:GetNetworkPing() end)
+            if ok and type(rtt) == "number" and rtt == rtt and rtt >= 0 and rtt < math.huge then
+                gkState.pingLead = math.min(rtt * 0.5, gkState.pingLeadCap)
+            else
+                gkState.pingLead = 0
+            end
+        end
+        return gkState.pingLead
+    end
+
     local function sampleBallMotion(ball, now)
         local pos = ball.Position
         local raw = ball.AssemblyLinearVelocity
@@ -6677,11 +6696,17 @@ CeleronLife.Spawn(function()
             and canJumpForLiveBall(previous.pos, root, reach, margin)
     end
 
-    local function chooseIntercept(pos, vel, accel, root, floorY, radius, horizon, tackleLead, jumpLead, groundReach, jumpRise, ready, margin, fastJumpLead, fastClosingSpeed)
+    local function chooseIntercept(pos, vel, accel, root, floorY, radius, horizon, tackleLead, jumpLead, groundReach, jumpRise, ready, margin, fastJumpLead, fastClosingSpeed, pingLead)
         local low, high, closest
         local groundPreferred = false
+        local groundPreferredSoon = false
+        local closeHigh
         local previousDistance
         local aerialAllowed = ready and canJumpForLiveBall(pos, root, groundReach, margin)
+        local liveDelta = pos - root
+        local closeAerial = aerialAllowed and liveDelta.Magnitude <= radius
+            and liveDelta.Y <= groundReach + jumpRise
+        local closeWindow = math.max(tackleLead, jumpLead + 0.08)
         local offset = Vector3.new(pos.X - root.X, 0, pos.Z - root.Z)
         local closing = offset.Magnitude > 0.05 and -vel:Dot(offset.Unit) or 0
         local fastApproach = aerialAllowed and offset.Magnitude > radius + 2
@@ -6700,6 +6725,16 @@ CeleronLife.Spawn(function()
             -- is just outside tackle range. This is a jump veto, not a range boost.
             if flat <= radius + 2 and delta.Y <= groundReach + margin then
                 groundPreferred = true
+                if t <= closeWindow then groundPreferredSoon = true end
+            end
+            -- Nearby high balls need not wait for the longer aerial approach.
+            -- Require an imminent reachable contact and continued real height.
+            if closeAerial and t >= 0.06 and t <= jumpLead + 0.05
+                and delta.Magnitude <= radius and delta.Y > groundReach + margin
+                and delta.Y <= groundReach + jumpRise
+                and (pos + vel * t + accel * (0.5 * t * t)).Y - root.Y > groundReach + margin
+                and (pos + vel * (t + 0.08) + accel * (0.5 * (t + 0.08)^2)).Y - root.Y > groundReach + margin then
+                if not closeHigh then closeHigh = candidate end
             end
             if delta.Y <= groundReach and delta.Magnitude <= radius then
                 if not low then low = candidate end
@@ -6717,7 +6752,12 @@ CeleronLife.Spawn(function()
             if previousDistance and flat > previousDistance and flat > radius + 2 and closest.flat <= radius + 2 then break end
             previousDistance = flat
         end
-        if low then return low.time <= tackleLead and "tackle" or "wait", low.point, low.time end
+        -- A later drop must not veto a genuinely high, nearby interception.
+        -- A drop during the near-term window still vetoes the jump.
+        if closeHigh and not groundPreferredSoon then
+            return "jump", closeHigh.point, closeHigh.time, false, true
+        end
+        if low then return low.time <= tackleLead + (pingLead or 0) and "tackle" or "wait", low.point, low.time end
         if high and not groundPreferred then return "jump", high.point, high.time, fastApproach end
         return "wait", closest and closest.point or pos
     end
@@ -6781,14 +6821,15 @@ CeleronLife.Spawn(function()
             if grounded then
                 gkState.floorY = hrp.Position.Y - hum.HipHeight - hrp.Size.Y * 0.5 + ball.Size.Y * 0.5
             end
+            local pingLead = samplePingLead(now)
             local previous = gkState.motion
             local pos, vel, accel, ready = sampleBallMotion(ball, now)
             local jumpRise = hum.UseJumpPower and (hum.JumpPower ^ 2 / (2 * math.max(Workspace.Gravity, 1))) or hum.JumpHeight
             jumpRise = math.clamp(jumpRise, 0, 14)
-            local decision, target, interceptTime, fastApproach = chooseIntercept(pos, vel, accel, hrp.Position,
+            local decision, target, interceptTime, fastApproach, closeAerial = chooseIntercept(pos, vel, accel, hrp.Position,
                 gkState.floorY, gkState.tackle_radius, gkState.predictionHorizon,
                 gkState.tackleLead, gkState.jumpLead, gkState.groundReach, jumpRise, ready, gkState.aerialHeightMargin,
-                gkState.fastJumpLead, gkState.fastClosingSpeed)
+                gkState.fastJumpLead, gkState.fastClosingSpeed, pingLead)
             local highConfirmed = confirmedHighBall(pos, hrp.Position, gkState.groundReach,
                 gkState.aerialHeightMargin, previous, ball, now)
             if not grounded then
@@ -6804,7 +6845,7 @@ CeleronLife.Spawn(function()
             local fastTarget
             if fastAerialActive then
                 fastTarget = fastAerialTarget(pos, vel, accel, hrp.Position, gkState.floorY,
-                    gkState.tackle_radius, gkState.groundReach, gkState.fastTackleLead, ready)
+                    gkState.tackle_radius, gkState.groundReach, gkState.fastTackleLead + pingLead, ready)
             end
             local aim = Vector3.new(aimTarget.X, hrp.Position.Y, aimTarget.Z)
             local canAim = (aim - hrp.Position).Magnitude > 0.05
@@ -6823,6 +6864,11 @@ CeleronLife.Spawn(function()
                     and now - gkState.airborneSince >= gkState.minimumAirTime then
                     attemptTackle("fast aerial intercept", true)
                 end
+            elseif not grounded and gkState.aerialAt and gkState.aerialUntil
+                and now >= gkState.aerialAt and now <= gkState.aerialUntil
+                and gkState.airborneSince and now - gkState.airborneSince >= gkState.minimumAirTime
+                and actual.Magnitude <= gkState.tackle_radius and actual.Y <= gkState.groundReach + 2 then
+                attemptTackle("live aerial ball in range", true)
             elseif decision == "tackle" then
                 attemptTackle("predicted intercept", true)
                 gkState.aerialAt, gkState.aerialUntil, gkState.fastAerialBall = nil, nil, nil
@@ -6843,14 +6889,15 @@ CeleronLife.Spawn(function()
                             (interceptTime or gkState.fastJumpLead) + 0.18))
                     else
                         gkState.fastAerialBall = nil
-                        gkState.aerialAt = now + math.max(0, (interceptTime or gkState.jumpLead) - gkState.tackleLead)
+                        gkState.aerialAt = now + (closeAerial and gkState.minimumAirTime
+                            or math.max(0, (interceptTime or gkState.jumpLead) - gkState.tackleLead - pingLead))
                         gkState.aerialUntil = now + 0.35
                     end
                 end
             elseif not grounded and gkState.aerialAt and gkState.aerialUntil
                 and now >= gkState.aerialAt and now <= gkState.aerialUntil then
                 local near = fastAerialTarget(pos, vel, accel, hrp.Position, gkState.floorY,
-                    gkState.tackle_radius, gkState.groundReach, gkState.aerialTackleLead, ready)
+                    gkState.tackle_radius, gkState.groundReach, gkState.aerialTackleLead + pingLead, ready)
                 if near then
                     attemptTackle("aerial intercept", true)
                 end
