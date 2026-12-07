@@ -5635,15 +5635,18 @@ do
         end
     end
 
+    -- Only inspect slots which could have been visible in the last draw.
+    ShotPredictor.VisibleSegments = setmetatable({}, {__mode = "k"})
     local function spHidePool(pool, marker)
         if not pool then return end
-        for i = 1, ShotPredictor.MaxPoints do
+        for i = 1, ShotPredictor.VisibleSegments[pool] or 0 do
             local part = pool[i]
             if part.Transparency ~= 1 then
                 part.Transparency = 1
                 part.CFrame = sp_cf_new(0, -500, 0)
             end
         end
+        ShotPredictor.VisibleSegments[pool] = 0
         if marker.Transparency ~= 1 then
             marker.Transparency = 1
             marker.CFrame = sp_cf_new(0, -500, 0)
@@ -6065,12 +6068,15 @@ do
         for _, c in ipairs(chars:GetChildren()) do
             local state = c:FindFirstChild("state")
             local role = state and state:FindFirstChild("role")
-            local h = c:FindFirstChild("HumanoidRootPart")
-            local t = GetTeam(c.Name)
-            if h and role and role.Value == "GK" and (t == "A" or t == "B") and t ~= team then
-                table.insert(gks, h.Position)
+            if role and role.Value == "GK" then
+                local h = c:FindFirstChild("HumanoidRootPart")
+                local t = h and GetTeam(c.Name)
+                if h and (t == "A" or t == "B") and t ~= team then
+                    table.insert(gks, h.Position)
+                end
             end
         end
+        if #gks == 0 then return nil end
         local acc = 0
         for i = 1, pointsCount - 1 do
             local a,b = spPointsBuffer[i],spPointsBuffer[i+1]
@@ -6113,6 +6119,10 @@ do
         end
         if not highlight and ShotPredictor.UseCustomBrickColor and not isEnemy then highlight = ShotPredictor.BrickColor end
         local segCount = pointsCount - 1
+        local previousCount = ShotPredictor.VisibleSegments[pool] or 0
+        -- Keep the larger bound until drawing succeeds, so error cleanup
+        -- still hides segments from a partially completed draw.
+        ShotPredictor.VisibleSegments[pool] = math.max(previousCount, segCount)
         local opacity = (straight and not highlight) and ShotPredictor.StraightLineTransparency or ShotPredictor.LineTransparency
         for i = 1, segCount do
             local p1 = spPointsBuffer[i]
@@ -6136,7 +6146,7 @@ do
             end
         end
 
-        for i = segCount + 1, ShotPredictor.MaxPoints do
+        for i = segCount + 1, previousCount do
             local part = pool[i]
             if part.Transparency ~= 1 then
                 part.Transparency = 1
@@ -6144,6 +6154,7 @@ do
             end
         end
 
+        ShotPredictor.VisibleSegments[pool] = segCount
         if isEnemy then
             if marker.Transparency ~= 1 then
                 marker.Transparency = 1
@@ -6151,14 +6162,38 @@ do
             end
         else
             local lastPos = spPointsBuffer[pointsCount]
-            marker.Color = highlight or config.LandingMarkerColor
-            marker.Transparency = 0.35
-            marker.CFrame = sp_cf_new(lastPos.X, lastPos.Y + 0.08, lastPos.Z) * sp_cf_angles(0, 0, sp_m_rad(90))
+            local color = highlight or config.LandingMarkerColor
+            local cf = sp_cf_new(lastPos.X, lastPos.Y + 0.08, lastPos.Z) * sp_cf_angles(0, 0, sp_m_rad(90))
+            if marker.Color ~= color then marker.Color = color end
+            if marker.Transparency ~= 0.35 then marker.Transparency = 0.35 end
+            if marker.CFrame ~= cf then marker.CFrame = cf end
         end
     end
 
     -- Straight Flow is a ground-only projection, independent of vertical aim,
     -- curve physics and the shared ballistic bounce state.
+    ShotPredictor.StraightDistanceCache = {}
+    function ShotPredictor.StraightDistance(speed, power, maxTime)
+        local cache = ShotPredictor.StraightDistanceCache
+        if cache.power ~= power or cache.maxTime ~= maxTime then
+            table.clear(cache)
+            cache.power, cache.maxTime = power, maxTime
+        end
+        local cached = cache[speed]
+        if cached ~= nil then return cached end
+        local velocity = (power / 10) * 50
+        local elapsed, distance = 0, 0
+        while elapsed < maxTime and velocity >= 0.1 do
+            local dt = math.min(1 / 60, maxTime - elapsed)
+            if dt <= 0 then break end
+            elapsed = elapsed + dt
+            local scaledDt = dt / speed
+            velocity = velocity * sp_m_pow(0.1, scaledDt)
+            distance = distance + velocity * scaledDt
+        end
+        cache[speed] = distance
+        return distance
+    end
     local function spPredictStraightGround(targetChar, targetHrp, isEnemy, profile)
         local look = isEnemy and targetHrp.CFrame.LookVector or spResolveDirection(targetHrp, profile)
         local flat = sp_v3_new(look.X, 0, look.Z)
@@ -6172,16 +6207,7 @@ do
         -- Same ball-center ground level as the existing pitch simulation.
         local startPos = sp_v3_new(origin.X, 0.85, origin.Z)
         local speed = profile.DefaultSpeed or spStraightConfig.DefaultSpeed
-        local velocity = (ShotPredictor.StraightShotPower / 10) * 50
-        local elapsed, distance = 0, 0
-        while elapsed < spStraightConfig.MaxTime and velocity >= 0.1 do
-            local dt = math.min(1 / 60, spStraightConfig.MaxTime - elapsed)
-            if dt <= 0 then break end
-            elapsed = elapsed + dt
-            local scaledDt = dt / speed
-            velocity = velocity * sp_m_pow(0.1, scaledDt)
-            distance = distance + velocity * scaledDt
-        end
+        local distance = ShotPredictor.StraightDistance(speed, ShotPredictor.StraightShotPower, spStraightConfig.MaxTime)
         if distance < 0.02 then return 0 end
         local endPos = startPos + flat * distance
         if spBarrier then
@@ -6347,7 +6373,7 @@ do
 
     -- GK visibility is independent of the local camera and attacker filters.
     -- Keep the last valid enemy through the throw-up / cutscene possession gap.
-    local spGK = { shooter = nil, sample = nil, team = nil, map = nil, character = nil }
+    local spGK = { shooter = nil, team = nil, map = nil, character = nil }
     local function spResetGK()
         table.clear(spGK)
     end
@@ -6381,66 +6407,6 @@ do
         if plr and plr:GetAttribute("FlowActive") == true then return true end
         return spCanPredictStraightFlow(c, style, true)
     end
-    -- Free-ball trace uses real replicated movement, not the cutscene camera.
-    -- Bounded short-horizon estimate; no extra visual objects or raycast loop.
-    local function spGKFlight(now)
-        local ball = spFindWorldBall()
-        if not ball then spGK.sample = nil; return 0 end
-        local pos, vel = ball.Position, ball.AssemblyLinearVelocity
-        local prev = spGK.sample
-        local acc = sp_v3_zero
-        local observed = false
-        if prev and prev.ball == ball then
-            local dt = now - prev.time
-            if dt >= 0.015 and dt <= 0.25 then
-                local measured = (pos - prev.pos) / dt
-                if measured.Magnitude <= 900 then
-                    if vel.Magnitude < 2 or (vel - measured).Magnitude > math.max(20, measured.Magnitude * 0.45) then
-                        vel = measured
-                        observed = true
-                    end
-                    if prev.observed == observed and prev.vel.Magnitude > 2 and vel.Magnitude > 2 then
-                        local change = (vel - prev.vel) / dt
-                        if change.Magnitude <= 700 then
-                            acc = prev.acc:Lerp(change, 0.45)
-                        end
-                    end
-                else
-                    spGK.sample = nil
-                    return 0 -- teleport / discontinuity: do not extrapolate
-                end
-            end
-        end
-        if vel.Magnitude ~= vel.Magnitude or vel.Magnitude > 900 then spGK.sample = nil; return 0 end
-        if acc.Magnitude < 1 and pos.Y > 3 and not observed then
-            acc = sp_v3_new(0, -Workspace.Gravity, 0)
-        end
-        spGK.sample = {ball=ball, pos=pos, vel=vel, acc=acc, time=now, observed=observed}
-        local horizontal = sp_v3_new(vel.X, 0, vel.Z).Magnitude
-        -- A near-vertical toss is still a windup, not an incoming shot.
-        if horizontal < 8 then return 0 end
-        local floorY = 0.85
-        spPointsBuffer[1] = pos
-        local count = 1
-        for i = 1, math.min(24, ShotPredictor.MaxPoints - 1) do
-            local t = i / 24 -- one second, 24 segments maximum
-            local nextPos = pos + vel * t + acc * (0.5 * t * t)
-            if nextPos.Y < floorY then nextPos = sp_v3_new(nextPos.X, floorY, nextPos.Z) end
-            if spBarrier then
-                -- At most one cast per output segment, not per physics substep.
-                local from = spPointsBuffer[count]
-                local delta = nextPos - from
-                local hit = delta.Magnitude > 0.02 and Workspace:Raycast(from, delta, spRayParams)
-                if hit then
-                    count = count + 1; spPointsBuffer[count] = hit.Position; break
-                end
-            end
-            count = count + 1
-            spPointsBuffer[count] = nextPos
-            if pos.Y > floorY + 1 and nextPos.Y <= floorY then break end
-        end
-        return count
-    end
     local function spUpdateGK(now, char, myTeam, map, cutscene)
         if spGK.character ~= char or spGK.team ~= myTeam or spGK.map ~= map then
             spResetGK()
@@ -6455,14 +6421,24 @@ do
             enemy, root = spGetEnemyWithBall(myTeam)
         end
         if holder and not root then
-            spGK.shooter, spGK.sample = nil, nil
+            spGK.shooter = nil
             spHideVisuals(); return
         end
+        local hasEnemyPossession = root ~= nil
         if root then
             local style = spGetCharacterStyle(enemy) or ""
+            local previous = spGK.shooter
+            local same = previous and previous.char == enemy and previous.style == style
             local flow = spGKFlow(enemy, style)
-            spGK.shooter = {char=enemy, style=style, flow=flow, time=now, cutsceneTime=cutscene and now or nil}
-            spGK.sample = nil
+            local flowSeenAt = flow and now or (same and previous.flowSeenAt or nil)
+            -- Replication may clear FlowActive just before the ball is thrown.
+            -- Preserve the confirmed Flow flag through that short transition.
+            if not flow and same and previous.flow and flowSeenAt
+                and (cutscene or now - flowSeenAt <= 0.5) then
+                flow = true
+            end
+            spGK.shooter = {char=enemy, style=style, flow=flow, flowSeenAt=flowSeenAt,
+                time=now, cutsceneTime=cutscene and now or nil}
         else
             local last = spGK.shooter
             if last then
@@ -6472,7 +6448,11 @@ do
                     -- Keep the shooter throughout the cutscene, then a short
                     -- release grace period; never retain across a team/map change.
                     if cutscene then last.cutsceneTime = now end
-                    if now - math.max(last.time, last.cutsceneTime or last.time) <= 3 then
+                    -- The GK camera may never become Scriptable during an enemy cinematic.
+                    -- Allow a longer possession gap for a confirmed straight Flow shooter.
+                    local grace = 8
+                    if last.flow and spStraightFlowStyles[last.style]
+                        and now - math.max(last.time, last.cutsceneTime or last.time) <= grace then
                         enemy, root = last.char, lastRoot
                     else spGK.shooter = nil end
                 end
@@ -6480,14 +6460,20 @@ do
         end
         spHideScrewVisuals()
         spHidePool(spRinKillPool, spRinKillMarker)
-        if not holder and (known or not root) then
-            local n = spGKFlight(now)
-            if n >= 2 then
-                spHidePool(spStraightPool, spStraightMarker)
-                local cfg = (spGK.shooter and STYLES_CONFIG[spGK.shooter.style]) or spStraightConfig
-                spRenderPath(n, spPartPool, spLandingMarker, cfg, nil, true, false, myTeam)
-                return
+        local retained = spGK.shooter
+        -- During a possession gap, show only the confirmed straight Flow aiming guide.
+        -- No new ball-flight prediction or retained ordinary shot curve.
+        if not hasEnemyPossession then
+            spHidePool(spPartPool, spLandingMarker)
+            if root and retained and retained.flow and spStraightFlowStyles[retained.style] then
+                spEnsureStraightVisuals()
+                local cfg = STYLES_CONFIG[retained.style] or spStraightConfig
+                local n = spPredictPath(enemy, root, spStraightConfig, true, true, cfg)
+                spRenderPath(n, spStraightPool, spStraightMarker, spStraightConfig, nil, true, true, myTeam)
+            else
+                spHideVisuals()
             end
+            return
         end
         if not root or not spGK.shooter then spHideVisuals(); return end
         local last = spGK.shooter
@@ -6508,6 +6494,9 @@ do
     end
 
     function ShotPredictor.Update()
+        local updateNow = os.clock()
+        if updateNow - ShotPredictor.LastUpdate < ShotPredictor.UpdateInterval then return end
+        ShotPredictor.LastUpdate = updateNow
         if not ShotPredictor.Enabled then
             spHideVisuals()
             return
@@ -6531,9 +6520,6 @@ do
             return
         end
 
-        local updateNow = os.clock()
-        if updateNow - ShotPredictor.LastUpdate < ShotPredictor.UpdateInterval then return end
-        ShotPredictor.LastUpdate = updateNow
         spEnsureModel()
         local map = Workspace:FindFirstChild("map")
         local barrier = map and map:FindFirstChild("barriar")
@@ -16163,6 +16149,72 @@ do
         return table.concat(parts, " | ")
     end
 
+    -- Reo copy metadata is not guaranteed to replicate to other clients.
+    -- Resolve only recognized copy-specific fields; never guess from nearby players.
+    function StyleIndicator.ResolveReoCopy(cache, char)
+        local now = os.clock()
+        if cache.ReoCopyChar == char and now < (cache.ReoCopyNext or 0) then
+            return cache.ReoCopyName
+        end
+        cache.ReoCopyChar, cache.ReoCopyNext = char, now + 0.25
+        cache.ReoCopyName = nil
+
+        local function styleName(value)
+            if type(value) ~= "string" then return nil end
+            local mapped = AutoLineUps.ReoSkillMapping[value]
+            local key = (mapped or value):lower():gsub("[^%w]", "")
+            if key == "rinflow" then key = "rin"
+            elseif key == "yukimiyaflow" or key == "yukimiyaswordscrew" then key = "yukimiya"
+            elseif key == "saereflex" then key = "sae"
+            elseif key == "masteryaiku" then key = "aiku2"
+            elseif key == "baroucurve" then key = "barou"
+            elseif key == "kiyorastrong" then key = "kiyora" end
+            if key == "reo" or key == "unknown" then return nil end
+            for style, label in pairs(StyleIndicator.StyleDisplayNames) do
+                if style:gsub("[^%w]", "") == key or label:lower():gsub("[^%w]", "") == key then
+                    return label
+                end
+            end
+            return nil
+        end
+
+        local function readCopyFields(obj, nested)
+            if not obj then return nil end
+            local function isCopyField(name)
+                local key = name:lower():gsub("[^%w]", "")
+                return key == "copiedstyle" or key == "copystyle" or key == "reocopiedstyle"
+                    or key == "reocopystyle" or key == "chameleonstyle"
+                    or key == "copiedmove" or key == "copymove" or key == "copiedskill"
+                    or key == "reocopiedmove" or key == "reocopiedskill"
+                    or (nested and (key == "style" or key == "move" or key == "skill"))
+            end
+            for name, value in pairs(obj:GetAttributes()) do
+                if isCopyField(name) then
+                    local label = styleName(value)
+                    if label then return label end
+                end
+            end
+            for _, child in ipairs(obj:GetChildren()) do
+                if child:IsA("StringValue") and isCopyField(child.Name) then
+                    local label = styleName(child.Value)
+                    if label then return label end
+                elseif not nested and (child:IsA("Folder") or child:IsA("Configuration")) then
+                    local key = child.Name:lower():gsub("[^%w]", "")
+                    if key == "copy" or key == "reocopy" or key == "copiedmove" or key == "copiedskill" or key == "chameleon" then
+                        local label = readCopyFields(child, true)
+                        if label then return label end
+                    end
+                end
+            end
+            return nil
+        end
+
+        cache.ReoCopyName = readCopyFields(cache.player, false)
+            or readCopyFields(char, false)
+            or readCopyFields(char:FindFirstChild("state"), false)
+        return cache.ReoCopyName
+    end
+
     function StyleIndicator.UpdatePlayer(cache, camPos)
         local plr = cache.player
         if not plr or not plr.Parent then
@@ -16219,6 +16271,12 @@ do
         if cache.cooldownLabel then cache.cooldownLabel.Size = StyleIndicator.TextSize end
 
         if StyleIndicator.ShowStyle then
+            if styleAttr:lower() == "reo" then
+                local copied = StyleIndicator.ResolveReoCopy(cache, char)
+                if copied then displayName = "Reo/" .. copied end
+            else
+                cache.ReoCopyChar, cache.ReoCopyName, cache.ReoCopyNext = nil, nil, nil
+            end
             cache.label.Text = displayName
             cache.label.Color = color
             cache.label.Position = Vector2.new(boxTL.X + boxSize.X * 0.5, boxTL.Y - 18)
@@ -16560,9 +16618,9 @@ do
             if chamsShouldApply(v) then
                 chamsApplyToPart(v, SelfChams.ChamsColor, parts)
                 pcall(function()
-                    v.Material = Enum.Material.ForceField
-                    v.Color = SelfChams.ChamsColor
-                    if v:IsA("MeshPart") then v.TextureID = "" end
+                    if v.Material ~= Enum.Material.ForceField then v.Material = Enum.Material.ForceField end
+                    if v.Color ~= SelfChams.ChamsColor then v.Color = SelfChams.ChamsColor end
+                    if v:IsA("MeshPart") and v.TextureID ~= "" then v.TextureID = "" end
                 end)
             end
         end
@@ -16578,11 +16636,13 @@ do
             if SelfChams.Enabled then SelfChams.Apply() end
         end)
         if SelfChams.Cache._selfHeartbeat then SelfChams.Cache._selfHeartbeat:Disconnect(); SelfChams.Cache._selfHeartbeat = nil end
-        SelfChams.Cache._selfHeartbeat = AzlLife.Connect(RunService.RenderStepped, function()
-            if SelfChams.Enabled then
-                SelfChams
-                    .Apply()
-            end
+        local elapsed = 0
+        SelfChams.Cache._selfHeartbeat = AzlLife.Connect(RunService.Heartbeat, function(dt)
+            if not SelfChams.Enabled then return end
+            elapsed = elapsed + dt
+            if elapsed < 0.10 then return end
+            elapsed = 0
+            SelfChams.Apply()
         end)
         SafeNotify("Self Chams Enabled", 2, "Enable")
     end
