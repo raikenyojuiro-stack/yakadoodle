@@ -6388,7 +6388,7 @@ function gkSettings.HighBallAllowed(state, ball, root, now)
     end
     local pos = ball.Position
     -- Retain the old root-relative cutoff as an additional conservative gate.
-    if pos.Y - root.Position.Y <= 4 then return reject() end
+    if pos.Y - root.Position.Y <= 6 then return reject() end
     local params = RaycastParams.new()
     params.FilterType = Enum.RaycastFilterType.Exclude
     local excluded = {ball}
@@ -6401,14 +6401,14 @@ function gkSettings.HighBallAllowed(state, ball, root, now)
     local hit = world:Raycast(pos, Vector3.new(0, -100, 0), params)
     if not hit or hit.Normal.Y < 0.7 then return reject() end
     local clearance = pos.Y - ball.Size.Y * 0.5 - hit.Position.Y
-    if clearance <= 4 then return reject() end
+    if clearance <= 6 then return reject() end
     local elapsed = state.highTime and now - state.highTime or 0
     local contiguous = state.highBall == ball and elapsed > 0 and elapsed <= 0.1
     local vy = ball.AssemblyLinearVelocity.Y
     if contiguous then vy = math.min(vy, (pos.Y - state.highY) / elapsed) end
     -- Do not jump for a ball already dropping into the grounded envelope.
-    if clearance + math.min(vy, 0) * 0.15 <= 4
-        or pos.Y - root.Position.Y + math.min(vy, 0) * 0.15 <= 4 then
+    if clearance + math.min(vy, 0) * 0.15 <= 6
+        or pos.Y - root.Position.Y + math.min(vy, 0) * 0.15 <= 6 then
         return reject()
     end
     if not contiguous then state.highSince = now end
@@ -6506,7 +6506,7 @@ CeleronLife.Spawn(function()
         fastTackleLead = 0.29,
         aerialTackleLead = 0.17,
         groundReach = 4,
-        aerialHeightMargin = 0, -- Never auto-jump at or below 4 studs above the root.
+        aerialHeightMargin = 2, -- Never auto-jump at or below 6 studs above the root.
         autoJumpPending = false,
         motion = nil,
         floorY = nil,
@@ -6909,8 +6909,15 @@ CeleronLife.Spawn(function()
                 and actual.Y <= gkState.groundReach
             local aerialInReach = not grounded and actual.Magnitude <= gkState.tackle_radius
                 and actual.Y <= gkState.groundReach + 2
-            if aerialInReach then aimTarget = pos end
-            gkState.look.RigidityEnabled = aerialInReach
+            -- Fast high shots use a single update for facing, jump and tackle.
+            -- The live pitch and root height checks still gate this path.
+            local fastClose = closeAerial and Vector3.new(vel.X, 0, vel.Z).Magnitude >= gkState.fastClosingSpeed
+            local fastJumpNow = grounded and decision == "jump" and highConfirmed
+                and (fastApproach or fastClose) and ball.Parent
+                and canJumpForLiveBall(ball.Position, hrp.Position, gkState.groundReach, gkState.aerialHeightMargin)
+                and now - (gkState.lastAerialJump or -math.huge) >= 0.2
+            if aerialInReach or fastJumpNow then aimTarget = pos end
+            gkState.look.RigidityEnabled = aerialInReach or fastJumpNow == true
             local aim = Vector3.new(aimTarget.X, hrp.Position.Y, aimTarget.Z)
             local canAim = (aim - hrp.Position).Magnitude > 0.05
             gkState.look.Enabled = canAim
@@ -6939,11 +6946,15 @@ CeleronLife.Spawn(function()
                         gkState.autoJumpPending = true
                     end
                     -- Recheck the live trajectory near the anticipated aerial contact.
-                    if fastApproach then
+                    if fastJumpNow then
                         gkState.fastAerialBall = ball
                         gkState.aerialAt = now
                         gkState.aerialUntil = now + math.min(0.65, math.max(0.35,
                             (interceptTime or gkState.fastJumpLead) + 0.18))
+                        -- Dispatch immediately after requesting Jump, with no yield
+                        -- or wait for FloorMaterial to become Air. Existing packet
+                        -- cooldown and possession checks remain in attemptTackle.
+                        attemptTackle("fast high jump + tackle", true)
                     else
                         gkState.fastAerialBall = nil
                         gkState.aerialAt = now + (closeAerial and 0
