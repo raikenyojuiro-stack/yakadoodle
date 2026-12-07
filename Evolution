@@ -6343,23 +6343,183 @@ do
         return 0
     end
 
+    -- GK visibility is independent of the local camera and attacker filters.
+    -- Keep the last valid enemy through the throw-up / cutscene possession gap.
+    local spGK = { shooter = nil, sample = nil, team = nil, map = nil, character = nil }
+    local function spResetGK()
+        table.clear(spGK)
+    end
+    local function spIsLocalGK(char)
+        local chars = Workspace:FindFirstChild("characters")
+        local replicated = chars and chars:FindFirstChild(Player.Name)
+        local function roleOf(c)
+            local state = c and c:FindFirstChild("state")
+            local role = state and state:FindFirstChild("role")
+            return role and tostring(role.Value):upper() or nil
+        end
+        return (roleOf(replicated) or roleOf(char) or tostring(Player:GetAttribute("role") or ""):upper()) == "GK"
+    end
+    local function spGKHolder()
+        local folder = ReplicatedStorage:FindFirstChild("workspace")
+        local holder = folder and folder:FindFirstChild("ballHolder")
+        if not holder then return nil, false end
+        local who = holder.Value
+        if typeof(who) == "Instance" and who:IsA("Player") then who = who.Character end
+        return who, true
+    end
+    local function spGKEnemy(c, myTeam)
+        if not c or typeof(c) ~= "Instance" or not c:IsA("Model") or not c:IsDescendantOf(Workspace) or c.Name == Player.Name then return nil end
+        local t = GetTeam(c.Name)
+        if (t ~= "A" and t ~= "B") or t == myTeam then return nil end
+        return c:FindFirstChild("HumanoidRootPart")
+    end
+    local function spGKFlow(c, style)
+        if c:GetAttribute("FlowActive") == true then return true end
+        local plr = Players:GetPlayerFromCharacter(c) or Players:FindFirstChild(c.Name)
+        if plr and plr:GetAttribute("FlowActive") == true then return true end
+        return spCanPredictStraightFlow(c, style, true)
+    end
+    -- Free-ball trace uses real replicated movement, not the cutscene camera.
+    -- Bounded short-horizon estimate; no extra visual objects or raycast loop.
+    local function spGKFlight(now)
+        local ball = spFindWorldBall()
+        if not ball then spGK.sample = nil; return 0 end
+        local pos, vel = ball.Position, ball.AssemblyLinearVelocity
+        local prev = spGK.sample
+        local acc = sp_v3_zero
+        local observed = false
+        if prev and prev.ball == ball then
+            local dt = now - prev.time
+            if dt >= 0.015 and dt <= 0.25 then
+                local measured = (pos - prev.pos) / dt
+                if measured.Magnitude <= 900 then
+                    if vel.Magnitude < 2 or (vel - measured).Magnitude > math.max(20, measured.Magnitude * 0.45) then
+                        vel = measured
+                        observed = true
+                    end
+                    if prev.observed == observed and prev.vel.Magnitude > 2 and vel.Magnitude > 2 then
+                        local change = (vel - prev.vel) / dt
+                        if change.Magnitude <= 700 then
+                            acc = prev.acc:Lerp(change, 0.45)
+                        end
+                    end
+                else
+                    spGK.sample = nil
+                    return 0 -- teleport / discontinuity: do not extrapolate
+                end
+            end
+        end
+        if vel.Magnitude ~= vel.Magnitude or vel.Magnitude > 900 then spGK.sample = nil; return 0 end
+        if acc.Magnitude < 1 and pos.Y > 3 and not observed then
+            acc = sp_v3_new(0, -Workspace.Gravity, 0)
+        end
+        spGK.sample = {ball=ball, pos=pos, vel=vel, acc=acc, time=now, observed=observed}
+        local horizontal = sp_v3_new(vel.X, 0, vel.Z).Magnitude
+        -- A near-vertical toss is still a windup, not an incoming shot.
+        if horizontal < 8 then return 0 end
+        local floorY = 0.85
+        spPointsBuffer[1] = pos
+        local count = 1
+        for i = 1, math.min(24, ShotPredictor.MaxPoints - 1) do
+            local t = i / 24 -- one second, 24 segments maximum
+            local nextPos = pos + vel * t + acc * (0.5 * t * t)
+            if nextPos.Y < floorY then nextPos = sp_v3_new(nextPos.X, floorY, nextPos.Z) end
+            if spBarrier then
+                -- At most one cast per output segment, not per physics substep.
+                local from = spPointsBuffer[count]
+                local delta = nextPos - from
+                local hit = delta.Magnitude > 0.02 and Workspace:Raycast(from, delta, spRayParams)
+                if hit then
+                    count = count + 1; spPointsBuffer[count] = hit.Position; break
+                end
+            end
+            count = count + 1
+            spPointsBuffer[count] = nextPos
+            if pos.Y > floorY + 1 and nextPos.Y <= floorY then break end
+        end
+        return count
+    end
+    local function spUpdateGK(now, char, myTeam, map, cutscene)
+        if spGK.character ~= char or spGK.team ~= myTeam or spGK.map ~= map then
+            spResetGK()
+            spGK.character, spGK.team, spGK.map = char, myTeam, map
+        end
+        if not myTeam or not map then spHideVisuals(); return end
+        local holder, known = spGKHolder()
+        local enemy, root
+        if holder then
+            enemy, root = holder, spGKEnemy(holder, myTeam)
+        elseif not known then
+            enemy, root = spGetEnemyWithBall(myTeam)
+        end
+        if holder and not root then
+            spGK.shooter, spGK.sample = nil, nil
+            spHideVisuals(); return
+        end
+        if root then
+            local style = spGetCharacterStyle(enemy) or ""
+            local flow = spGKFlow(enemy, style)
+            spGK.shooter = {char=enemy, style=style, flow=flow, time=now, cutsceneTime=cutscene and now or nil}
+            spGK.sample = nil
+        else
+            local last = spGK.shooter
+            if last then
+                local lastRoot = spGKEnemy(last.char, myTeam)
+                if not lastRoot then spGK.shooter = nil
+                else
+                    -- Keep the shooter throughout the cutscene, then a short
+                    -- release grace period; never retain across a team/map change.
+                    if cutscene then last.cutsceneTime = now end
+                    if now - math.max(last.time, last.cutsceneTime or last.time) <= 3 then
+                        enemy, root = last.char, lastRoot
+                    else spGK.shooter = nil end
+                end
+            end
+        end
+        spHideScrewVisuals()
+        spHidePool(spRinKillPool, spRinKillMarker)
+        if not holder and (known or not root) then
+            local n = spGKFlight(now)
+            if n >= 2 then
+                spHidePool(spStraightPool, spStraightMarker)
+                local cfg = (spGK.shooter and STYLES_CONFIG[spGK.shooter.style]) or spStraightConfig
+                spRenderPath(n, spPartPool, spLandingMarker, cfg, nil, true, false, myTeam)
+                return
+            end
+        end
+        if not root or not spGK.shooter then spHideVisuals(); return end
+        local last = spGK.shooter
+        local cfg = STYLES_CONFIG[last.style] or spStraightConfig
+        if last.flow then
+            if last.style == "rin" then cfg = STYLES_CONFIG.rin_trivela or cfg
+            elseif last.style == "yukimiya" then cfg = STYLES_CONFIG.yukimiya_flow or cfg end
+        end
+        local straight = last.flow and spStraightFlowStyles[last.style] == true
+        if straight then
+            spEnsureStraightVisuals()
+            local n = spPredictPath(enemy, root, spStraightConfig, true, true, cfg)
+            spRenderPath(n, spStraightPool, spStraightMarker, spStraightConfig, nil, true, true, myTeam)
+        else spHidePool(spStraightPool, spStraightMarker) end
+        spUpdateColorGradient(cfg, "gk_" .. last.style .. tostring(cfg))
+        local n = spSafeRegularPath(enemy, root, cfg, true)
+        spRenderPath(n, spPartPool, spLandingMarker, cfg, spCachedColors, true, false, myTeam)
+    end
+
     function ShotPredictor.Update()
         if not ShotPredictor.Enabled then
             spHideVisuals()
             return
         end
 
-        if ShotPredictor.OnlyWhenGK then
-            local state = Player.Character and Player.Character:FindFirstChild("state")
-            local role = state and state:FindFirstChild("role")
-            if not role or role.Value ~= "GK" then
-                spHideVisuals()
-                return
-            end
-        end
-
         local char = Player.Character
+        local isGK = spIsLocalGK(char)
+        if not isGK then spResetGK() end
+        if ShotPredictor.OnlyWhenGK and not isGK then
+            spHideVisuals()
+            return
+        end
         if not char or not char:IsDescendantOf(Workspace) then
+            spResetGK()
             spHideVisuals()
             return
         end
@@ -6384,7 +6544,19 @@ do
         local hasBall = HasBall() or HasBall(Player.Name) or char:FindFirstChild("Ball") ~= nil
             or char:FindFirstChild("AlternateBallRig") ~= nil
         local camera = Workspace.CurrentCamera
-        if camera and camera.CameraType == Enum.CameraType.Scriptable then
+        local cutscene = camera and camera.CameraType == Enum.CameraType.Scriptable
+        if isGK then
+            local holder, known = spGKHolder()
+            -- Authoritative possession wins over stale character Ball rigs.
+            local ownBall = known and holder ~= nil and (holder == char or holder.Name == Player.Name)
+            if not known then ownBall = hasBall end
+            if not ownBall then
+                spUpdateGK(updateNow, char, myTeam, map, cutscene)
+                return
+            end
+            spResetGK()
+        end
+        if cutscene then
             spHideVisuals()
             return
         end
@@ -6524,6 +6696,7 @@ do
         if ShotPredictor.Connection then ShotPredictor.Connection:Disconnect() end
         ShotPredictor.Enabled = true
         ShotPredictor.LastUpdate = -math.huge
+        spResetGK()
         table.clear(failedProfiles)
         local nextRetry = 0
         local lastWarning = -math.huge
@@ -6548,6 +6721,7 @@ do
 
     AzlLife.RegisterStop(function() if ShotPredictor.Enabled or ShotPredictor.enabled then ShotPredictor.Stop() end end)
     function ShotPredictor.Stop()
+        spResetGK()
         ShotPredictor.Enabled = false
         if ShotPredictor.Connection then
             ShotPredictor.Connection:Disconnect()
