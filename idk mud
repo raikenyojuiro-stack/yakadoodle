@@ -6459,9 +6459,8 @@ CeleronLife.Spawn(function()
         fastClosingSpeed = 90,
         fastTackleLead = 0.29,
         aerialTackleLead = 0.17,
-        minimumAirTime = 0.06,
         groundReach = 4,
-        aerialHeightMargin = 0.75, -- Require a genuinely elevated live ball.
+        aerialHeightMargin = 0, -- Never auto-jump at or below 4 studs above the root.
         autoJumpPending = false,
         motion = nil,
         floorY = nil,
@@ -6804,6 +6803,7 @@ CeleronLife.Spawn(function()
             gkState.motion = nil
             gkState.airborneSince = nil
             local holderRoot = currentHolder.HumanoidRootPart
+            gkState.look.RigidityEnabled = false
             gkState.look.Enabled = true
             gkState.look.CFrame = CFrame.lookAt(hrp.Position, Vector3.new(holderRoot.Position.X, hrp.Position.Y, holderRoot.Position.Z))
             local dist = (hrp.Position - holderRoot.Position).Magnitude
@@ -6847,28 +6847,29 @@ CeleronLife.Spawn(function()
                 fastTarget = fastAerialTarget(pos, vel, accel, hrp.Position, gkState.floorY,
                     gkState.tackle_radius, gkState.groundReach, gkState.fastTackleLead + pingLead, ready)
             end
+            -- On the first airborne update, prioritize the real ball within aerial reach.
+            local actual = pos - hrp.Position
+            local inReach = actual.Magnitude <= gkState.tackle_radius
+                and actual.Y <= gkState.groundReach
+            local aerialInReach = not grounded and actual.Magnitude <= gkState.tackle_radius
+                and actual.Y <= gkState.groundReach + 2
+            if aerialInReach then aimTarget = pos end
+            gkState.look.RigidityEnabled = aerialInReach
             local aim = Vector3.new(aimTarget.X, hrp.Position.Y, aimTarget.Z)
             local canAim = (aim - hrp.Position).Magnitude > 0.05
             gkState.look.Enabled = canAim
             if canAim then gkState.look.CFrame = CFrame.lookAt(hrp.Position, aim) end
             -- Actual reachable balls must never be ignored because of a forecast.
-            local actual = pos - hrp.Position
-            local inReach = actual.Magnitude <= gkState.tackle_radius
-                and actual.Y <= gkState.groundReach
             if inReach then
                 attemptTackle("live ball in range", true)
                 gkState.aerialAt, gkState.aerialUntil, gkState.fastAerialBall = nil, nil, nil
+            elseif aerialInReach then
+                -- No extra airborne timer or predicted-target gate for a live reachable ball.
+                attemptTackle("live aerial ball in range", true)
             elseif fastAerialActive then
-                -- Do not spend the tackle while still waiting for the jump to lift us.
-                if fastTarget and now >= gkState.aerialAt and gkState.airborneSince
-                    and now - gkState.airborneSince >= gkState.minimumAirTime then
+                if fastTarget and now >= gkState.aerialAt then
                     attemptTackle("fast aerial intercept", true)
                 end
-            elseif not grounded and gkState.aerialAt and gkState.aerialUntil
-                and now >= gkState.aerialAt and now <= gkState.aerialUntil
-                and gkState.airborneSince and now - gkState.airborneSince >= gkState.minimumAirTime
-                and actual.Magnitude <= gkState.tackle_radius and actual.Y <= gkState.groundReach + 2 then
-                attemptTackle("live aerial ball in range", true)
             elseif decision == "tackle" then
                 attemptTackle("predicted intercept", true)
                 gkState.aerialAt, gkState.aerialUntil, gkState.fastAerialBall = nil, nil, nil
@@ -6884,12 +6885,12 @@ CeleronLife.Spawn(function()
                     -- Recheck the live trajectory near the anticipated aerial contact.
                     if fastApproach then
                         gkState.fastAerialBall = ball
-                        gkState.aerialAt = now + gkState.minimumAirTime
+                        gkState.aerialAt = now
                         gkState.aerialUntil = now + math.min(0.65, math.max(0.35,
                             (interceptTime or gkState.fastJumpLead) + 0.18))
                     else
                         gkState.fastAerialBall = nil
-                        gkState.aerialAt = now + (closeAerial and gkState.minimumAirTime
+                        gkState.aerialAt = now + (closeAerial and 0
                             or math.max(0, (interceptTime or gkState.jumpLead) - gkState.tackleLead - pingLead))
                         gkState.aerialUntil = now + 0.35
                     end
