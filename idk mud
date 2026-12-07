@@ -6443,11 +6443,17 @@ CeleronLife.Spawn(function()
         tackleAttempts = 0,
         aerialAt = nil,
         aerialUntil = nil,
+        fastAerialBall = nil,
+        airborneSince = nil,
         map = Workspace:WaitForChild("map"),
         -- Short-horizon interception model. These are seconds / studs.
         predictionHorizon = 0.8,
         tackleLead = 0.12,
         jumpLead = 0.20,
+        fastJumpLead = 0.36,
+        fastClosingSpeed = 90,
+        fastTackleLead = 0.18,
+        minimumAirTime = 0.06,
         groundReach = 4,
         aerialHeightMargin = 0.75, -- Require a genuinely elevated live ball.
         motion = nil,
@@ -6474,8 +6480,27 @@ CeleronLife.Spawn(function()
         return pcall(packet.send, ...)
     end
 
+    -- Use the replicated team and nearGoal state rather than fixed map coordinates.
+    local function ignoreFriendlyHolder(holder)
+        if not holder or holder == char then return false end
+        local myTeam = plr.Team and plr.Team.Name
+        if myTeam ~= "A" and myTeam ~= "B" then return false end
+        local state = holder:FindFirstChild("state")
+        local team = state and state:FindFirstChild("team")
+        local owner = Players:GetPlayerFromCharacter(holder)
+        local holderTeam = owner and owner.Team and owner.Team.Name or (team and team.Value)
+        if holderTeam ~= myTeam then return false end
+        local nearGoal = state and state:FindFirstChild("nearGoal")
+        -- If the box state is unavailable, err on the side of not tackling a teammate.
+        if not nearGoal then return true end
+        return nearGoal.Value == myTeam
+    end
+
     local function attemptTackle(reason, freeBall)
-        if not gkState.enabled or gkState.pause or gkState.ballHolder.Value == char then return end
+        local holder = gkState.ballHolder.Value
+        if not gkState.enabled or gkState.pause or holder == char or ignoreFriendlyHolder(holder) then return end
+        -- Do not run a stale free-ball decision after anyone takes possession.
+        if freeBall and holder ~= nil then return end
         local now = os.clock()
         if now - gkState.lastTackleAttempt < 0.06 then return end
         gkState.lastTackleAttempt = now
@@ -6550,7 +6575,8 @@ CeleronLife.Spawn(function()
         end
         gkState.lastHolder = cur
         gkState.motion = nil
-        gkState.aerialAt, gkState.aerialUntil = nil, nil
+        gkState.airborneSince = nil
+        gkState.aerialAt, gkState.aerialUntil, gkState.fastAerialBall = nil, nil, nil
     end)
 
     local function predictgoalimpact(pos, vel, accel, goal)
@@ -6631,10 +6657,15 @@ CeleronLife.Spawn(function()
         return pos.Y - root.Y > groundReach + margin
     end
 
-    local function chooseIntercept(pos, vel, accel, root, floorY, radius, horizon, tackleLead, jumpLead, groundReach, jumpRise, ready, margin)
+    local function chooseIntercept(pos, vel, accel, root, floorY, radius, horizon, tackleLead, jumpLead, groundReach, jumpRise, ready, margin, fastJumpLead, fastClosingSpeed)
         local low, high, closest
         local previousDistance
         local aerialAllowed = ready and canJumpForLiveBall(pos, root, groundReach, margin)
+        local offset = Vector3.new(pos.X - root.X, 0, pos.Z - root.Z)
+        local closing = offset.Magnitude > 0.05 and -vel:Dot(offset.Unit) or 0
+        local fastApproach = aerialAllowed and offset.Magnitude > radius + 2
+            and closing >= fastClosingSpeed
+        local aerialLead = fastApproach and fastJumpLead or jumpLead
         local steps = ready and math.ceil(horizon * 60) or 0
         for i = 0, steps do
             local t = steps > 0 and i * horizon / steps or 0
@@ -6647,9 +6678,9 @@ CeleronLife.Spawn(function()
                 if not low then low = candidate end
             elseif aerialAllowed and delta.Y > groundReach + margin and delta.Y <= groundReach + jumpRise
                 and (pos + vel * t + accel * (0.5 * t * t)).Y - root.Y > groundReach + margin
-                and flat <= radius + 2 and t >= jumpLead * 0.6 and t <= jumpLead + 0.05 then
+                and flat <= radius + 2 and t >= jumpLead * 0.6 and t <= aerialLead + 0.05 then
                 -- Favor a sample near the jump's effective lead rather than a high ball at t=0.
-                if not high or math.abs(t - jumpLead) < math.abs(high.time - jumpLead) then high = candidate end
+                if not high or math.abs(t - aerialLead) < math.abs(high.time - aerialLead) then high = candidate end
             end
             -- If the ball has passed the keeper and is leaving the approach area,
             -- stop considering later extrapolation beyond that pass.
@@ -6657,8 +6688,22 @@ CeleronLife.Spawn(function()
             previousDistance = flat
         end
         if low then return low.time <= tackleLead and "tackle" or "wait", low.point, low.time end
-        if high then return "jump", high.point, high.time end
+        if high then return "jump", high.point, high.time, fastApproach end
         return "wait", closest and closest.point or pos
+    end
+
+    -- A fast aerial follow-up requires a live or imminent reachable point.
+    local function fastAerialTarget(pos, vel, accel, root, floorY, radius, groundReach, lead, ready)
+        local steps = ready and math.ceil(lead * 60) or 0
+        for i = 0, steps do
+            local t = steps > 0 and i * lead / steps or 0
+            local p = projectedPoint(pos, vel, accel, t, floorY)
+            local delta = p - root
+            if delta.Magnitude <= radius and delta.Y <= groundReach + 2 then
+                return p
+            end
+        end
+        return nil
     end
 
     gkState.renderConn = CeleronLife.Connect(RunService.RenderStepped, function(dt)
@@ -6666,15 +6711,17 @@ CeleronLife.Spawn(function()
         if not gkState.enabled or gkState.pause or plr.Team == game.Teams.lobby then
             gkState.look.Enabled = false
             gkState.motion = nil
-            gkState.aerialAt, gkState.aerialUntil = nil, nil
+            gkState.airborneSince = nil
+            gkState.aerialAt, gkState.aerialUntil, gkState.fastAerialBall = nil, nil, nil
             return
         end
 
         local currentHolder = gkState.ballHolder.Value
 
-        if currentHolder == char then
+        if currentHolder == char or ignoreFriendlyHolder(currentHolder) then
             gkState.motion = nil
-            gkState.aerialAt, gkState.aerialUntil = nil, nil
+            gkState.airborneSince = nil
+            gkState.aerialAt, gkState.aerialUntil, gkState.fastAerialBall = nil, nil, nil
             gkState.look.Enabled = false
             return
         end
@@ -6682,6 +6729,7 @@ CeleronLife.Spawn(function()
         local ball = getBall()
         if currentHolder and currentHolder:FindFirstChild("HumanoidRootPart") then
             gkState.motion = nil
+            gkState.airborneSince = nil
             local holderRoot = currentHolder.HumanoidRootPart
             gkState.look.Enabled = true
             gkState.look.CFrame = CFrame.lookAt(hrp.Position, Vector3.new(holderRoot.Position.X, hrp.Position.Y, holderRoot.Position.Z))
@@ -6691,15 +6739,22 @@ CeleronLife.Spawn(function()
             end
         elseif ball then
             local grounded = hum.FloorMaterial ~= Enum.Material.Air
+            local now = os.clock()
+            if grounded then
+                gkState.airborneSince = nil
+            else
+                gkState.airborneSince = gkState.airborneSince or now
+            end
             if grounded then
                 gkState.floorY = hrp.Position.Y - hum.HipHeight - hrp.Size.Y * 0.5 + ball.Size.Y * 0.5
             end
-            local pos, vel, accel, ready = sampleBallMotion(ball, os.clock())
+            local pos, vel, accel, ready = sampleBallMotion(ball, now)
             local jumpRise = hum.UseJumpPower and (hum.JumpPower ^ 2 / (2 * math.max(Workspace.Gravity, 1))) or hum.JumpHeight
             jumpRise = math.clamp(jumpRise, 0, 14)
-            local decision, target, interceptTime = chooseIntercept(pos, vel, accel, hrp.Position,
+            local decision, target, interceptTime, fastApproach = chooseIntercept(pos, vel, accel, hrp.Position,
                 gkState.floorY, gkState.tackle_radius, gkState.predictionHorizon,
-                gkState.tackleLead, gkState.jumpLead, gkState.groundReach, jumpRise, ready, gkState.aerialHeightMargin)
+                gkState.tackleLead, gkState.jumpLead, gkState.groundReach, jumpRise, ready, gkState.aerialHeightMargin,
+                gkState.fastJumpLead, gkState.fastClosingSpeed)
             local goal = (plr.Team == game.Teams.B and gkState.map.Bgoal) or (plr.Team == game.Teams.A and gkState.map.Agoal)
             -- Keep original goal-direction tracking when the ball is outside the approach window.
             local delta = target - hrp.Position
@@ -6707,21 +6762,34 @@ CeleronLife.Spawn(function()
                 local tImpact = predictgoalimpact(pos, vel, accel, goal)
                 target = projectedPoint(pos, vel, accel, math.clamp(tImpact or 0.25, 0, gkState.predictionHorizon), gkState.floorY)
             end
+            local fastAerialActive = not grounded and gkState.fastAerialBall == ball
+                and gkState.aerialAt and gkState.aerialUntil and now <= gkState.aerialUntil
+            local fastTarget
+            if fastAerialActive then
+                fastTarget = fastAerialTarget(pos, vel, accel, hrp.Position, gkState.floorY,
+                    gkState.tackle_radius, gkState.groundReach, gkState.fastTackleLead, ready)
+                if fastTarget then target = fastTarget end
+            end
             local aim = Vector3.new(target.X, hrp.Position.Y, target.Z)
             local canAim = (aim - hrp.Position).Magnitude > 0.05
             gkState.look.Enabled = canAim
             if canAim then gkState.look.CFrame = CFrame.lookAt(hrp.Position, aim) end
             -- Actual reachable balls must never be ignored because of a forecast.
-            local now = os.clock()
             local actual = pos - hrp.Position
             local inReach = actual.Magnitude <= gkState.tackle_radius
                 and actual.Y <= gkState.groundReach
             if inReach then
                 attemptTackle("live ball in range", true)
-                gkState.aerialAt, gkState.aerialUntil = nil, nil
+                gkState.aerialAt, gkState.aerialUntil, gkState.fastAerialBall = nil, nil, nil
+            elseif fastAerialActive then
+                -- Do not spend the tackle while still waiting for the jump to lift us.
+                if fastTarget and now >= gkState.aerialAt and gkState.airborneSince
+                    and now - gkState.airborneSince >= gkState.minimumAirTime then
+                    attemptTackle("fast aerial intercept", true)
+                end
             elseif decision == "tackle" then
                 attemptTackle("predicted intercept", true)
-                gkState.aerialAt, gkState.aerialUntil = nil, nil
+                gkState.aerialAt, gkState.aerialUntil, gkState.fastAerialBall = nil, nil, nil
             elseif decision == "jump" and grounded
                 and ball.Parent and canJumpForLiveBall(ball.Position, hrp.Position,
                     gkState.groundReach, gkState.aerialHeightMargin) then
@@ -6729,8 +6797,16 @@ CeleronLife.Spawn(function()
                     gkState.lastAerialJump = now
                     CeleronLife.Set(hum, "Jump", true)
                     -- Recheck the live trajectory near the anticipated aerial contact.
-                    gkState.aerialAt = now + math.max(0, (interceptTime or gkState.jumpLead) - gkState.tackleLead)
-                    gkState.aerialUntil = now + 0.35
+                    if fastApproach then
+                        gkState.fastAerialBall = ball
+                        gkState.aerialAt = now + gkState.minimumAirTime
+                        gkState.aerialUntil = now + math.min(0.65, math.max(0.35,
+                            (interceptTime or gkState.fastJumpLead) + 0.18))
+                    else
+                        gkState.fastAerialBall = nil
+                        gkState.aerialAt = now + math.max(0, (interceptTime or gkState.jumpLead) - gkState.tackleLead)
+                        gkState.aerialUntil = now + 0.35
+                    end
                 end
             elseif not grounded and gkState.aerialAt and gkState.aerialUntil
                 and now >= gkState.aerialAt and now <= gkState.aerialUntil then
@@ -6741,11 +6817,12 @@ CeleronLife.Spawn(function()
                 end
             end
             if gkState.aerialUntil and now > gkState.aerialUntil then
-                gkState.aerialAt, gkState.aerialUntil = nil, nil
+                gkState.aerialAt, gkState.aerialUntil, gkState.fastAerialBall = nil, nil, nil
             end
         else
             gkState.motion = nil
-            gkState.aerialAt, gkState.aerialUntil = nil, nil
+            gkState.airborneSince = nil
+            gkState.aerialAt, gkState.aerialUntil, gkState.fastAerialBall = nil, nil, nil
             gkState.look.Enabled = false
         end
     end)
@@ -6755,7 +6832,8 @@ CeleronLife.Spawn(function()
         if input.KeyCode == gkSettings.enhancedToggleKey then
             gkState.enabled = not gkState.enabled
             gkState.motion = nil
-            gkState.aerialAt, gkState.aerialUntil = nil, nil
+            gkState.airborneSince = nil
+            gkState.aerialAt, gkState.aerialUntil, gkState.fastAerialBall = nil, nil, nil
             updateindicator()
             if not gkState.enabled then
                 gkState.look.Enabled = false
