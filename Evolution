@@ -406,13 +406,6 @@ local MiscUISection        = Library:CreateSection(MiscCat, "UI Settings", "righ
 local ESPCat                = Window:CreateCategory(VisualsTab, "ESP")
 local ESPSection            = Library:CreateSection(ESPCat, "Style Indicator", "left")
 
-local CrosshairCat          = Window:CreateCategory(VisualsTab, "Crosshair")
-local CrosshairMainSection  = Library:CreateSection(CrosshairCat, "Crosshair", "left")
-local CrosshairStyleSection = Library:CreateSection(CrosshairCat, "Style", "right")
-local CrosshairAnimSection  = Library:CreateSection(CrosshairCat, "Animations", "left")
-local CrosshairColorSection = Library:CreateSection(CrosshairCat, "Colors", "right")
-
-
 local UISettings = { Watermark = not IS_MOBILE, Notifications = true }
 
 local function SafeNotify(message, duration, sound)
@@ -10870,12 +10863,42 @@ end
 
 MoveBuff = {
     ActiveBuffs = {},
+    EligibleBuffs = {},
     ActiveDashes = {},
     RenderConn = nil,
-    AnimConn = nil
+    AnimConn = nil,
+    StyleEpoch = 0,
+    CharacterEpoch = 0,
+    StyleAliases = {aiku2 = "aiku", masterykaiser = "kaiser", masterylorenzo = "donlorenzo"},
 }
 
-AzlLife.RegisterStop(function() MoveBuff.StopAll() end)
+function MoveBuff.StyleKey()
+    local style = Player:GetAttribute("style")
+    if type(style) ~= "string" then return nil end
+    style = style:lower()
+    return MoveBuff.StyleAliases[style] or style
+end
+
+function MoveBuff.IsEligible(buff)
+    return buff.enabled and (not buff.style or buff.style == MoveBuff.StyleKey())
+end
+
+function MoveBuff.RefreshEligible()
+    local style = MoveBuff.StyleKey()
+    table.clear(MoveBuff.EligibleBuffs)
+    for _, buff in ipairs(MoveBuff.ActiveBuffs) do
+        if buff.enabled and (not buff.style or buff.style == style) then
+            table.insert(MoveBuff.EligibleBuffs, buff)
+        end
+    end
+end
+
+AzlLife.RegisterStop(function()
+    MoveBuff.StyleEpoch = MoveBuff.StyleEpoch + 1
+    MoveBuff.CharacterEpoch = MoveBuff.CharacterEpoch + 1
+    MoveBuff.StopAll()
+    if MoveBuff.AnimConn then MoveBuff.AnimConn:Disconnect(); MoveBuff.AnimConn = nil end
+end)
 function MoveBuff.StopAll()
     table.clear(MoveBuff.ActiveDashes)
     if MoveBuff.RenderConn then
@@ -10932,7 +10955,7 @@ local function updateDashes(dt)
     for i = #MoveBuff.ActiveDashes, 1, -1 do
         local dash = MoveBuff.ActiveDashes[i]
         local hrp = dash.hrp
-        if not hrp or not hrp.Parent then
+        if not hrp or hrp.Parent ~= Player.Character or not MoveBuff.IsEligible(dash.buff) then
             table.remove(MoveBuff.ActiveDashes, i)
             continue
         end
@@ -10985,16 +11008,19 @@ end
 
 local function startDash(hrp, buff, track, directionName)
     local rawDist = buff.distance or 0
-    if not buff.enabled or rawDist <= 0 then return end
+    if not MoveBuff.IsEligible(buff) or rawDist <= 0 then return end
     if AutoLineUps and (AutoLineUps.IsExecuting or AutoLineUps.Frozen) then return end
 
     local now = tick()
     if buff.lastTrigger and (now - buff.lastTrigger) < (buff.cooldown or 0.15) then return end
     buff.lastTrigger = now
 
+    local styleEpoch, characterEpoch, toggleEpoch = MoveBuff.StyleEpoch, MoveBuff.CharacterEpoch, buff.toggleEpoch
     AzlLife.Delay(buff.delay or 0, function()
-        if not hrp or not hrp.Parent then return end
-        if not buff.enabled then return end
+        if not hrp or hrp.Parent ~= Player.Character then return end
+        if characterEpoch ~= MoveBuff.CharacterEpoch or toggleEpoch ~= buff.toggleEpoch then return end
+        if buff.style and styleEpoch ~= MoveBuff.StyleEpoch then return end
+        if not MoveBuff.IsEligible(buff) then return end
         if AutoLineUps and (AutoLineUps.IsExecuting or AutoLineUps.Frozen) then return end
 
         if buff.requiresBall then
@@ -11062,8 +11088,8 @@ function MoveBuff.OnAnimationPlayed(track)
         end
     end
 
-    for _, buff in ipairs(MoveBuff.ActiveBuffs) do
-        if buff.enabled and (buff.distance or 0) > 0 then
+    for _, buff in ipairs(MoveBuff.EligibleBuffs) do
+        if MoveBuff.IsEligible(buff) and (buff.distance or 0) > 0 then
             local match = false
             local directionName = nil
 
@@ -11091,6 +11117,9 @@ function MoveBuff.OnAnimationPlayed(track)
 end
 
 function MoveBuff.SetupCharacter(char)
+    MoveBuff.CharacterEpoch = MoveBuff.CharacterEpoch + 1
+    local epoch = MoveBuff.CharacterEpoch
+    MoveBuff.StopAll()
     if MoveBuff.AnimConn then
         MoveBuff.AnimConn:Disconnect()
         MoveBuff.AnimConn = nil
@@ -11098,8 +11127,19 @@ function MoveBuff.SetupCharacter(char)
     local hum = char:WaitForChild("Humanoid", 5)
     if not hum then return end
     local animator = hum:WaitForChild("Animator", 5) or hum
+    if epoch ~= MoveBuff.CharacterEpoch or Player.Character ~= char then return end
     MoveBuff.AnimConn = AzlLife.Connect(animator.AnimationPlayed, MoveBuff.OnAnimationPlayed)
 end
+
+AzlLife.Connect(Player:GetAttributeChangedSignal("style"), function()
+    MoveBuff.StyleEpoch = MoveBuff.StyleEpoch + 1
+    -- Stop only style-specific dashes; base movement remains available.
+    for i = #MoveBuff.ActiveDashes, 1, -1 do
+        if MoveBuff.ActiveDashes[i].buff.style then table.remove(MoveBuff.ActiveDashes, i) end
+    end
+    if #MoveBuff.ActiveDashes == 0 then MoveBuff.StopAll() end
+    MoveBuff.RefreshEligible()
+end)
 
 if Player.Character then AzlLife.Spawn(MoveBuff.SetupCharacter, Player.Character) end
 AzlLife.Connect(Player.CharacterAdded, MoveBuff.SetupCharacter)
@@ -11113,6 +11153,8 @@ function MoveBuff.Create(section, config)
 
     local buff = {
         name = config.name or "Move Buff",
+        style = config.style,
+        toggleEpoch = 0,
         animIds = config.animIds or (config.animId and { config.animId } or {}),
         animId = config.animId,
         delay = config.delay or config.wait or 0,
@@ -11135,7 +11177,9 @@ function MoveBuff.Create(section, config)
         Name = buff.name,
         Default = false,
         Callback = function(v)
+            if buff.enabled ~= v then buff.toggleEpoch = buff.toggleEpoch + 1 end
             buff.enabled = v
+            MoveBuff.RefreshEligible()
             SafeNotify(buff.name .. (v and " Enabled" or " Disabled"), 2, v and "Enable" or "Disable")
         end
     })
@@ -11770,9 +11814,9 @@ do
     local IsagiSection = Library:CreateSection(IsagiCat, "Distance Increase", "left")
 
     MoveBuff.Create(IsagiSection,
-        { name = "Naruhaya Footwork", animIds = { "82240286756891" }, delay = 0.33, duration = 0.45, maxDistance = 10, defaultDistance = 6 })
+        { style = "isagi", name = "Naruhaya Footwork", animIds = { "82240286756891" }, delay = 0.33, duration = 0.45, maxDistance = 10, defaultDistance = 6 })
     MoveBuff.Create(IsagiSection,
-        { name = "Reflex Shot Run Distance Increase", animIds = { "106307629508344" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { style = "isagi", name = "Reflex Shot Run Distance Increase", animIds = { "106307629508344" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
 end
 
 do
@@ -11780,13 +11824,13 @@ do
     local ChigiriSection = Library:CreateSection(ChigiriCat, "Distance Increase", "left")
 
     MoveBuff.Create(ChigiriSection,
-        { name = "Self Pass", animIds = { "84083782378049" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { style = "chigiri", name = "Self Pass", animIds = { "84083782378049" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(ChigiriSection,
-        { name = "Non-Stop Dribble", animIds = { "105707565952027" }, delay = 0, duration = 0.5, maxDistance = 10, defaultDistance = 4 })
+        { style = "chigiri", name = "Non-Stop Dribble", animIds = { "105707565952027" }, delay = 0, duration = 0.5, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(ChigiriSection,
-        { name = "Mach Cut-In Dash", animIds = { "133945265328817", "88448030655006" }, delay = 0.625, duration = 0.15, maxDistance = 10, defaultDistance = 6, useMovement = true })
+        { style = "chigiri", name = "Mach Cut-In Dash", animIds = { "133945265328817", "88448030655006" }, delay = 0.625, duration = 0.15, maxDistance = 10, defaultDistance = 6, useMovement = true })
     MoveBuff.Create(ChigiriSection,
-        { name = "Blitz", animIds = { "87517087691471" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { style = "chigiri", name = "Blitz", animIds = { "87517087691471" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
 end
 
 do
@@ -11795,11 +11839,11 @@ do
     local BachiraInstantSection = Library:CreateSection(BachiraCat, "Instant Skills", "right")
 
     MoveBuff.Create(BachiraSection,
-        { name = "Step Overs Distance Increase", animIds = { "84063609284472" }, delay = 1.275, duration = 0.15, maxDistance = 10, defaultDistance = 6, useMovement = true })
+        { style = "bachira", name = "Step Overs Distance Increase", animIds = { "84063609284472" }, delay = 1.275, duration = 0.15, maxDistance = 10, defaultDistance = 6, useMovement = true })
     MoveBuff.Create(BachiraSection,
-        { name = "Monster Trance Distance Increase", animIds = { "97921174307159" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { style = "bachira", name = "Monster Trance Distance Increase", animIds = { "97921174307159" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(BachiraSection,
-        { name = "Counter Distance Increase", animIds = { "139469489709120" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { style = "bachira", name = "Counter Distance Increase", animIds = { "139469489709120" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
 
     local BachiraInstantSkills = {
         { name = "Instant Monster Leap", style = "bachira", skillName = "Tspecialer", playAnimId = "76587445975710", requireFlowDrop = false, kickPower = 29, kickFromLook = true, key = Enum.KeyCode.Y },
@@ -11828,7 +11872,7 @@ do
     local NagiInstantSection = Library:CreateSection(NagiCat, "Instant Skills", "right")
 
     MoveBuff.Create(NagiSection,
-        { name = "Control Ground Distance Increase", animIds = { "77370115011368" }, delay = 0.1, duration = 0.3, maxDistance = 10, defaultDistance = 4 })
+        { style = "nagi", name = "Control Ground Distance Increase", animIds = { "77370115011368" }, delay = 0.1, duration = 0.3, maxDistance = 10, defaultDistance = 4 })
 
     local NagiInstantSkills = {
         { name = "Instant Heavy Variant", style = "nagi", skillName = "Tspecialer", playAnimId = "76587445975710", blockAnimIds = { "130372168910538" }, kickPower = 24, kickVector = Vector3.new(0, 1, 0), key = Enum.KeyCode.V },
@@ -11845,7 +11889,7 @@ do
     local ShidouMacroSection = Library:CreateSection(ShidouCat, "Formless Macro", "right")
 
     MoveBuff.Create(ShidouSection,
-        { name = "Draconic Rush Distance Increase", animIds = { "95359966795185" }, delay = 0.175, duration = 0.625, maxDistance = 10, defaultDistance = 5 })
+        { style = "shidou", name = "Draconic Rush Distance Increase", animIds = { "95359966795185" }, delay = 0.175, duration = 0.625, maxDistance = 10, defaultDistance = 5 })
 
     local ShidouInstantSkills = {
         { name = "Instant Big Bang Drive", style = "shidou", skillName = "skill4", playAnimId = "76587445975710", blockAnimIds = { "132876424584395" }, kickPower = 24, kickVector = Vector3.new(0, 1, 0), key = Enum.KeyCode.V },
@@ -12034,15 +12078,15 @@ do
     local KuronaSection = Library:CreateSection(KuronaCat, "Distance Increase", "left")
 
     MoveBuff.Create(KuronaSection,
-        { name = "Close Quarter Dribble Distance Increase", animIds = { "94171465685487" }, delay = 0.18, duration = 2.25, maxDistance = 10, defaultDistance = 5, useMovement = true })
+        { style = "kurona", name = "Close Quarter Dribble Distance Increase", animIds = { "94171465685487" }, delay = 0.18, duration = 2.25, maxDistance = 10, defaultDistance = 5, useMovement = true })
     MoveBuff.Create(KuronaSection,
-        { name = "Go-Go! Distance Increase", animIds = { "111297568709238" }, delay = 0.55, duration = 0.35, maxDistance = 10, defaultDistance = 4 })
+        { style = "kurona", name = "Go-Go! Distance Increase", animIds = { "111297568709238" }, delay = 0.55, duration = 0.35, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(KuronaSection,
-        { name = "Fetch Distance Increase", animIds = { "110734304480469" }, delay = 0.125, duration = 0.525, maxDistance = 10, defaultDistance = 4 })
+        { style = "kurona", name = "Fetch Distance Increase", animIds = { "110734304480469" }, delay = 0.125, duration = 0.525, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(KuronaSection,
-        { name = "Guard Dog Distance Increase", animIds = { "111439544531399" }, delay = 0.1, duration = 0.35, maxDistance = 10, defaultDistance = 4 })
+        { style = "kurona", name = "Guard Dog Distance Increase", animIds = { "111439544531399" }, delay = 0.1, duration = 0.35, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(KuronaSection,
-        { name = "Speedy Turn Distance Increase", animIds = { "109145068926350" }, delay = 0.05, duration = 0.7, maxDistance = 10, defaultDistance = 5 })
+        { style = "kurona", name = "Speedy Turn Distance Increase", animIds = { "109145068926350" }, delay = 0.05, duration = 0.7, maxDistance = 10, defaultDistance = 5 })
 end
 
 do
@@ -12061,9 +12105,9 @@ do
     })
 
     MoveBuff.Create(KiyoraSection,
-        { name = "Dance Battle Distance Increase", animIds = { "95483906118039" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { style = "kiyora", name = "Dance Battle Distance Increase", animIds = { "95483906118039" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(KiyoraSection,
-        { name = "Twister Pass Steal Distance Increase", animIds = { "80730958176662" }, delay = 0.4, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { style = "kiyora", name = "Twister Pass Steal Distance Increase", animIds = { "80730958176662" }, delay = 0.4, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
 
     TrapHelper.Create(KiyoraTrapSection, { name = "Kiyora", animId = "101043441232233" })
 end
@@ -12074,11 +12118,11 @@ do
     local OtoyaInstantSection = Library:CreateSection(OtoyaCat, "Instant Skills", "right")
 
     MoveBuff.Create(OtoyaSection,
-        { name = "Kusarigama Slash Distance Increase", animIds = { "84772583028665" }, delay = 0, duration = 0.55, maxDistance = 10, defaultDistance = 4 })
+        { style = "otoya", name = "Kusarigama Slash Distance Increase", animIds = { "84772583028665" }, delay = 0, duration = 0.55, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(OtoyaSection,
-        { name = "Stealthy Steps Distance Increase", animIds = { "83067604549127" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { style = "otoya", name = "Stealthy Steps Distance Increase", animIds = { "83067604549127" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(OtoyaSection,
-        { name = "Shadow Step Distance Increase", animIds = { "133810381664491", "139230259021390" }, delay = 0, duration = 0.3, maxDistance = 10, defaultDistance = 4 })
+        { style = "otoya", name = "Shadow Step Distance Increase", animIds = { "133810381664491", "139230259021390" }, delay = 0, duration = 0.3, maxDistance = 10, defaultDistance = 4 })
 
     for _, cfg in ipairs({
         { name = "Instant Center Of The World", style = "otoya", skillName = "skill5", playAnimId = "76587445975710", playerRadius = 40, blockOnce = false, kickPower = 24, kickVector = Vector3.new(0, 1, 0), key = Enum.KeyCode.V },
@@ -12185,9 +12229,9 @@ do
     local KunigamiInstantSection = Library:CreateSection(KunigamiCat, "Instant Skills", "right")
 
     MoveBuff.Create(KunigamiSection,
-        { name = "Hero's Instinct Distance Increase", animIds = { "82417661349987" }, delay = 0.33, duration = 1.25, maxDistance = 15, defaultDistance = 6 })
+        { style = "kunigami", name = "Hero's Instinct Distance Increase", animIds = { "82417661349987" }, delay = 0.33, duration = 1.25, maxDistance = 15, defaultDistance = 6 })
     MoveBuff.Create(KunigamiSection,
-        { name = "Heroic Clash Distance Increase", animIds = { "101568232677122" }, delay = 0, duration = 0.5, maxDistance = 10, defaultDistance = 4, useMovement = true })
+        { style = "kunigami", name = "Heroic Clash Distance Increase", animIds = { "101568232677122" }, delay = 0, duration = 0.5, maxDistance = 10, defaultDistance = 4, useMovement = true })
 
     local KunigamiInstantSkills = {
         { name = "Instant Demon's Contract", style = "kunigami", skillName = "skill5", playAnimId = "76587445975710", enemyRadius = 50, blockOnce = false, kickPower = 24, kickVector = Vector3.new(0, 1, 0), key = Enum.KeyCode.V },
@@ -12550,7 +12594,7 @@ do
     local YukimiyaCat = Window:CreateCategory(PlayerTab, "Yukimiya")
     local YukimiyaSection = Library:CreateSection(YukimiyaCat, "Distance Increase", "left")
 
-    MoveBuff.Create(YukimiyaSection, {
+    MoveBuff.Create(YukimiyaSection, { style = "yukimiya",
         name = "Razor Break Distance Increase",
         animIds = {
             ["131681055843039"] = "Front",
@@ -12571,13 +12615,13 @@ do
         isDirectional = true
     })
     MoveBuff.Create(YukimiyaSection,
-        { name = "Drag Scissors Distance Increase", animIds = { "87853371514282", "71217538180364" }, delay = 0.2, duration = 1.0, maxDistance = 10, defaultDistance = 4, useMovement = true })
+        { style = "yukimiya", name = "Drag Scissors Distance Increase", animIds = { "87853371514282", "71217538180364" }, delay = 0.2, duration = 1.0, maxDistance = 10, defaultDistance = 4, useMovement = true })
     MoveBuff.Create(YukimiyaSection,
-        { name = "Counter Distance Increase", animIds = { "93881520867340", "133198924811958" }, delay = 0.4, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
+        { style = "yukimiya", name = "Counter Distance Increase", animIds = { "93881520867340", "133198924811958" }, delay = 0.4, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
     MoveBuff.Create(YukimiyaSection,
-        { name = "Lane Splitter Distance Increase", animIds = { "126021811944208" }, delay = 0.4, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
+        { style = "yukimiya", name = "Lane Splitter Distance Increase", animIds = { "126021811944208" }, delay = 0.4, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
     MoveBuff.Create(YukimiyaSection,
-        { name = "Full Breakthrough Distance Increase", animIds = { "96872849167773", "97563821982092", "105545130257223", "134599636818066" }, delay = 0.4, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
+        { style = "yukimiya", name = "Full Breakthrough Distance Increase", animIds = { "96872849167773", "97563821982092", "105545130257223", "134599636818066" }, delay = 0.4, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
 
     local YukimiyaChainSection = Library:CreateSection(YukimiyaCat, "Awakening Chain", "right")
     local YukiChain = {
@@ -12917,11 +12961,11 @@ do
     local BarouSection = Library:CreateSection(BarouCat, "Distance Increase", "left")
 
     MoveBuff.Create(BarouSection,
-        { name = "King's Path Distance Increase", animIds = { "73560885704292" }, delay = 0.4, duration = 1.175, maxDistance = 15, defaultDistance = 6 })
+        { style = "barou", name = "King's Path Distance Increase", animIds = { "73560885704292" }, delay = 0.4, duration = 1.175, maxDistance = 15, defaultDistance = 6 })
     MoveBuff.Create(BarouSection,
-        { name = "Chop Dribble Distance Increase", animIds = { "78306683522961", "108343574100752" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
+        { style = "barou", name = "Chop Dribble Distance Increase", animIds = { "78306683522961", "108343574100752" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
     MoveBuff.Create(BarouSection,
-        { name = "Devour Distance Increase", animIds = { "117921992582675" }, delay = 0.2, maxDistance = 10, defaultDistance = 4, isUnlimited = true, speed = 150 })
+        { style = "barou", name = "Devour Distance Increase", animIds = { "117921992582675" }, delay = 0.2, maxDistance = 10, defaultDistance = 4, isUnlimited = true, speed = 150 })
 end
 
 do
@@ -12931,13 +12975,13 @@ do
     local KarasuAimbotSection = Library:CreateSection(KarasuCat, "Aimbots", "right")
 
     MoveBuff.Create(KarasuSection,
-        { name = "Corvine Feint Distance Increase", animIds = { "79459013513539" }, delay = 1.1, duration = 0.4, maxDistance = 10, defaultDistance = 5 })
+        { style = "karasu", name = "Corvine Feint Distance Increase", animIds = { "79459013513539" }, delay = 1.1, duration = 0.4, maxDistance = 10, defaultDistance = 5 })
     MoveBuff.Create(KarasuSection,
-        { name = "Corvine Feint Clash Distance Increase", animIds = { "114866946968143" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { style = "karasu", name = "Corvine Feint Clash Distance Increase", animIds = { "114866946968143" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(KarasuSection,
-        { name = "Silent Steal Distance Increase", animIds = { "89782964116671" }, delay = 0.1, duration = 0.55, maxDistance = 10, defaultDistance = 4 })
+        { style = "karasu", name = "Silent Steal Distance Increase", animIds = { "89782964116671" }, delay = 0.1, duration = 0.55, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(KarasuSection,
-        { name = "Wing Arm Block Land Distance Increase", animIds = { "123994829903056" }, delay = 0.8, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { style = "karasu", name = "Wing Arm Block Land Distance Increase", animIds = { "123994829903056" }, delay = 0.8, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
 
     for _, cfg in ipairs({
         { name = "Instant Dive-Bomb Assault", style = "karasu", skillName = "skill3", playAnimId = "76587445975710", blockOnce = false, kickPower = 24, kickVector = Vector3.new(0, 1, 0), key = Enum.KeyCode.V },
@@ -13457,11 +13501,11 @@ do
     TrapHelper.Create(AikuTrapSection, { name = "Aiku", animId = "116422938520670" })
 
     MoveBuff.Create(AikuSection,
-        { name = "Reflex Tackle Distance Increase", animIds = { "113088324958896" }, delay = 0, duration = 0.2, maxDistance = 10, defaultDistance = 4 })
+        { style = "aiku", name = "Reflex Tackle Distance Increase", animIds = { "113088324958896" }, delay = 0, duration = 0.2, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(AikuSection,
-        { name = "Serpent's Sway Off Ball Distance Increase", animIds = { "112312116169687" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { style = "aiku", name = "Serpent's Sway Off Ball Distance Increase", animIds = { "112312116169687" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(AikuSection,
-        { name = "Snake's Grasp Distance Increase", animIds = { "130345228612384" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { style = "aiku", name = "Snake's Grasp Distance Increase", animIds = { "130345228612384" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
 
     local VenomTrapHeight = { value = 5, minBallHeight = 15 }
     Library:CreateSlider(AikuSection, {
@@ -13473,7 +13517,7 @@ do
         Suffix = "",
         Callback = function(v) VenomTrapHeight.value = v end
     })
-    MoveBuff.Create(AikuSection, {
+    MoveBuff.Create(AikuSection, { style = "aiku",
         name = "Venom Trap Distance Increase",
         animIds = { "116422938520670" },
         delay = 0,
@@ -13491,9 +13535,9 @@ do
         end
     })
     MoveBuff.Create(AikuSection,
-        { name = "Serpent's Sway Distance Increase", animIds = { "93382093981195", "71920366343806" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
+        { style = "aiku", name = "Serpent's Sway Distance Increase", animIds = { "93382093981195", "71920366343806" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
     MoveBuff.Create(AikuSection,
-        { name = "Aiku Run Flow Distance Increase", animIds = { "119774966094217" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { style = "aiku", name = "Aiku Run Flow Distance Increase", animIds = { "119774966094217" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
 
 
     local VenomTrap
@@ -13708,6 +13752,7 @@ do
 
     AzlLife.Spawn(function()
         local shown = false
+        local lastKey, lastActive, lastWindow
         while true do
             local isAiku = VenomTrap.isSupported(Player:GetAttribute("style"))
             if not isAiku and VenomTrap.enabled then
@@ -13717,14 +13762,13 @@ do
             end
             local kbw, kb = Library.KeybindsWindow, VenomTrap.Keybind
             if kbw and kb then
-                if isAiku and not shown then
-                    kbw:UpdateKeybind("Auto Venom Trap", kb.Key and kb.Key.Name or "None", kb.Active)
-                    shown = true
+                local keyName = kb.Key and kb.Key.Name or "None"
+                if isAiku and (not shown or lastKey ~= keyName or lastActive ~= kb.Active or lastWindow ~= kbw) then
+                    kbw:UpdateKeybind("Auto Venom Trap", keyName, kb.Active)
+                    shown, lastKey, lastActive, lastWindow = true, keyName, kb.Active, kbw
                 elseif not isAiku and shown then
                     if kbw.RemoveKeybind then kbw:RemoveKeybind("Auto Venom Trap") end
-                    shown = false
-                elseif isAiku and shown then
-                    kbw:UpdateKeybind("Auto Venom Trap", kb.Key and kb.Key.Name or "None", kb.Active)
+                    shown, lastKey, lastActive, lastWindow = false, nil, nil, nil
                 end
             end
             task.wait(0.25)
@@ -13990,15 +14034,15 @@ do
     local SaeOSTSection = Library:CreateSection(SaeCat, "OST", "right")
 
     MoveBuff.Create(SaeSection,
-        { name = "Beautiful Destruction Forward", animIds = { "83467654630220", "132788854309681", "138985718053619" }, delay = 0, duration = 0.3, maxDistance = 10, defaultDistance = 4 })
+        { style = "sae", name = "Beautiful Destruction Forward", animIds = { "83467654630220", "132788854309681", "138985718053619" }, delay = 0, duration = 0.3, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(SaeSection,
-        { name = "Beautiful Destruction Side", animIds = { "77926234700416" }, delay = 0.85, duration = 0.2, maxDistance = 10, defaultDistance = 4 })
+        { style = "sae", name = "Beautiful Destruction Side", animIds = { "77926234700416" }, delay = 0.85, duration = 0.2, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(SaeSection,
-        { name = "Rabona Nutmeg Distance Increase", animIds = { "73266865968554" }, delay = 0.05, duration = 0.25, maxDistance = 10, defaultDistance = 4 })
+        { style = "sae", name = "Rabona Nutmeg Distance Increase", animIds = { "73266865968554" }, delay = 0.05, duration = 0.25, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(SaeSection,
-        { name = "Magical Turn Distance Increase", animIds = { "72549924871994" }, delay = 0.3, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
+        { style = "sae", name = "Magical Turn Distance Increase", animIds = { "72549924871994" }, delay = 0.3, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
     MoveBuff.Create(SaeSection,
-        { name = "Counter Distance Increase", animIds = { "88690614253524" }, delay = 1.0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { style = "sae", name = "Counter Distance Increase", animIds = { "88690614253524" }, delay = 1.0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
 
     local SaeInstantSkills = {
         { name = "Instant Drive Shot Variant", style = "sae", skillName = "skill3", playAnimId = "76587445975710", blockAnimIds = { "83477287588669" }, requireLastAwaken = true, kickPower = 24, kickVector = Vector3.new(0, 1, 0), key = Enum.KeyCode.V },
@@ -14387,18 +14431,18 @@ do
 
     AzlLife.Spawn(function()
         local shown = false
+        local lastKey, lastActive, lastWindow
         while true do
             local isSae = SaeAutoVolley.isSupported(Player:GetAttribute("style"))
             local kbw, kb = Library.KeybindsWindow, SaeAutoVolley.Keybind
             if kbw and kb then
-                if isSae and not shown then
-                    kbw:UpdateKeybind("Sae Auto Volley", kb.Key and kb.Key.Name or "None", kb.Active)
-                    shown = true
+                local keyName = kb.Key and kb.Key.Name or "None"
+                if isSae and (not shown or lastKey ~= keyName or lastActive ~= kb.Active or lastWindow ~= kbw) then
+                    kbw:UpdateKeybind("Sae Auto Volley", keyName, kb.Active)
+                    shown, lastKey, lastActive, lastWindow = true, keyName, kb.Active, kbw
                 elseif not isSae and shown then
                     if kbw.RemoveKeybind then kbw:RemoveKeybind("Sae Auto Volley") end
-                    shown = false
-                elseif isSae and shown then
-                    kbw:UpdateKeybind("Sae Auto Volley", kb.Key and kb.Key.Name or "None", kb.Active)
+                    shown, lastKey, lastActive, lastWindow = false, nil, nil, nil
                 end
             end
             task.wait(0.25)
@@ -14429,13 +14473,13 @@ do
     local ReoInstantSection = Library:CreateSection(ReoCat, "Instant Skills", "right")
 
     MoveBuff.Create(ReoSection,
-        { name = "Twin Steps Distance Increase", animIds = { "106299517516303" }, delay = 1.75, duration = 0.15, maxDistance = 10, defaultDistance = 5, useMovement = true })
+        { style = "reo", name = "Twin Steps Distance Increase", animIds = { "106299517516303" }, delay = 1.75, duration = 0.15, maxDistance = 10, defaultDistance = 5, useMovement = true })
     MoveBuff.Create(ReoSection,
-        { name = "Doberman Press Distance Increase", animIds = { "131986477806061" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { style = "reo", name = "Doberman Press Distance Increase", animIds = { "131986477806061" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(ReoSection,
-        { name = "Counter Distance Increase", animIds = { "91010279634862" }, delay = 1.6, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { style = "reo", name = "Counter Distance Increase", animIds = { "91010279634862" }, delay = 1.6, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(ReoSection,
-        { name = "Metavision Run Distance Increase", animIds = { "98607356585505" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { style = "reo", name = "Metavision Run Distance Increase", animIds = { "98607356585505" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
 
     local ReoInstantSkills = {
         { name = "Instant Chameleon Volley", style = "reo", skillName = "skill5", toolSlot = "skill5", toolText = "Chameleon Volley", enemyRadius = 50, playAnimId = "76587445975710", blockAnimIds = { "127577513196952" }, kickPower = 24, kickVector = Vector3.new(0, 1, 0), key = Enum.KeyCode.V },
@@ -14453,9 +14497,9 @@ do
     TrapHelper.Create(DonLorenzoTrapSection, { name = "Don Lorenzo", animId = "90734196141468" })
 
     MoveBuff.Create(DonLorenzoSection,
-        { name = "Zombie Dribble Distance Increase", animIds = { "102294508090597" }, delay = 0.15, duration = 1.7, maxDistance = 15, defaultDistance = 6 })
+        { style = "donlorenzo", name = "Zombie Dribble Distance Increase", animIds = { "102294508090597" }, delay = 0.15, duration = 1.7, maxDistance = 15, defaultDistance = 6 })
     MoveBuff.Create(DonLorenzoSection,
-        { name = "Defensive Stance Distance Increase", animIds = { "79800224209188", "89915301440000" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
+        { style = "donlorenzo", name = "Defensive Stance Distance Increase", animIds = { "79800224209188", "89915301440000" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
 
     local HorrificInterceptHeight = { value = 7, minBallHeight = 15 }
     Library:CreateSlider(DonLorenzoSection, {
@@ -14468,7 +14512,7 @@ do
         Callback = function(v) HorrificInterceptHeight.value = v end
     })
 
-    MoveBuff.Create(DonLorenzoSection, {
+    MoveBuff.Create(DonLorenzoSection, { style = "donlorenzo",
         name = "Horrific Intercept Distance Increase",
         animIds = { "90734196141468" },
         delay = 0,
@@ -14487,11 +14531,11 @@ do
     })
 
     MoveBuff.Create(DonLorenzoSection,
-        { name = "Zombie Walk Distance Increase", animIds = { "133733511838098" }, delay = 0.7, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { style = "donlorenzo", name = "Zombie Walk Distance Increase", animIds = { "133733511838098" }, delay = 0.7, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(DonLorenzoSection,
-        { name = "Dribble Land Distance Increase", animIds = { "77512595429495" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { style = "donlorenzo", name = "Dribble Land Distance Increase", animIds = { "77512595429495" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(DonLorenzoSection,
-        { name = "Counter Distance Increase", animIds = { "126033682871844" }, delay = 0.8, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { style = "donlorenzo", name = "Counter Distance Increase", animIds = { "126033682871844" }, delay = 0.8, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
 
     local AutoDefense
     AutoDefense = {
@@ -14805,6 +14849,7 @@ do
 
     AzlLife.Spawn(function()
         local shown = false
+        local lastKey, lastActive, lastWindow
         while true do
             local isDL = AutoDefense.isSupported(Player:GetAttribute("style"))
             if not isDL and AutoDefense.enabled then
@@ -14815,14 +14860,13 @@ do
             local kbw = Library.KeybindsWindow
             local kb = AutoDefense.Keybind
             if kbw and kb then
-                if isDL and not shown then
-                    kbw:UpdateKeybind("Auto Defense", kb.Key and kb.Key.Name or "None", kb.Active)
-                    shown = true
+                local keyName = kb.Key and kb.Key.Name or "None"
+                if isDL and (not shown or lastKey ~= keyName or lastActive ~= kb.Active or lastWindow ~= kbw) then
+                    kbw:UpdateKeybind("Auto Defense", keyName, kb.Active)
+                    shown, lastKey, lastActive, lastWindow = true, keyName, kb.Active, kbw
                 elseif not isDL and shown then
                     if kbw.RemoveKeybind then kbw:RemoveKeybind("Auto Defense") end
-                    shown = false
-                elseif isDL and shown then
-                    kbw:UpdateKeybind("Auto Defense", kb.Key and kb.Key.Name or "None", kb.Active)
+                    shown, lastKey, lastActive, lastWindow = false, nil, nil, nil
                 end
             end
             task.wait(0.25)
@@ -14836,9 +14880,9 @@ do
     local RinInstantSection = Library:CreateSection(RinCat, "Instant Skills", "right")
 
     MoveBuff.Create(RinSection,
-        { name = "Occlusion Break Distance Increase", animIds = { "116181317759538" }, delay = 0.2, duration = 1.0, maxDistance = 15, defaultDistance = 6 })
+        { style = "rin", name = "Occlusion Break Distance Increase", animIds = { "116181317759538" }, delay = 0.2, duration = 1.0, maxDistance = 15, defaultDistance = 6 })
     MoveBuff.Create(RinSection,
-        { name = "Fake Shot Distance Increase", animIds = { "116367146157633" }, delay = 0.8, duration = 0.4, maxDistance = 10, defaultDistance = 4, stopAnimIds = { "72384842123850" } })
+        { style = "rin", name = "Fake Shot Distance Increase", animIds = { "116367146157633" }, delay = 0.8, duration = 0.4, maxDistance = 10, defaultDistance = 4, stopAnimIds = { "72384842123850" } })
 
     local RinInstantSkills = {
         { name = "Instant Curve Shot Variant", style = "rin", skillName = "skill3", playAnimId = "76587445975710", enemyRadius = 50, kickPower = 24, kickVector = Vector3.new(0, 1, 0), key = Enum.KeyCode.V },
@@ -15016,11 +15060,11 @@ do
     local KaiserSection = Library:CreateSection(KaiserCat, "Distance Increase", "left")
 
     MoveBuff.Create(KaiserSection,
-        { name = "Emperors Path Distance Increase", animIds = { "110660551661470", "95710141714520" }, delay = 0.15, duration = 0.55, maxDistance = 10, defaultDistance = 5, useMovement = true })
+        { style = "kaiser", name = "Emperors Path Distance Increase", animIds = { "110660551661470", "95710141714520" }, delay = 0.15, duration = 0.55, maxDistance = 10, defaultDistance = 5, useMovement = true })
     MoveBuff.Create(KaiserSection,
-        { name = "Imperial Break Distance Increase", animIds = { "98170073378390" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { style = "kaiser", name = "Imperial Break Distance Increase", animIds = { "98170073378390" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(KaiserSection,
-        { name = "Restriction Charge Distance Increase", animIds = { "87538177157625", "77001258605541" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
+        { style = "kaiser", name = "Restriction Charge Distance Increase", animIds = { "87538177157625", "77001258605541" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
 
     local KaiserVolleySection = Library:CreateSection(KaiserCat, "Auto Volley", "right")
     local KaiserAutoVolley
@@ -15198,7 +15242,7 @@ do
     local GagamaruSection = Library:CreateSection(GagamaruCat, "Distance Increase", "left")
     local GagamaruFlowSection = Library:CreateSection(GagamaruCat, "Auto Flow Moves", "right")
 
-    MoveBuff.Create(GagamaruSection, {
+    MoveBuff.Create(GagamaruSection, { style = "gagamaru",
         name = "Scorpion Distance Increase",
         animIds = { "126121761510176" },
         delay = 0.1,
@@ -15208,7 +15252,7 @@ do
         useMovement = true,
     })
 
-    MoveBuff.Create(GagamaruSection, {
+    MoveBuff.Create(GagamaruSection, { style = "gagamaru",
         name = "Diving Header Distance Increase",
         animIds = { "91506202951715" },
         delay = 0.1,
@@ -15281,10 +15325,10 @@ do
     local NelIsagiTrapSection = Library:CreateSection(NelIsagiCat, "Trap Helper", "left")
     TrapHelper.Create(NelIsagiTrapSection, { name = "Nel Isagi", animId = "111091327490255" })
     MoveBuff.Create(NelIsagiSection,
-        { name = "Raumdeuter Distance Increase", animIds = { "81582265162782" }, delay = 0.1, duration = 0.55, maxDistance = 10, defaultDistance = 5 })
+        { style = "nelisagi", name = "Raumdeuter Distance Increase", animIds = { "81582265162782" }, delay = 0.1, duration = 0.55, maxDistance = 10, defaultDistance = 5 })
 
     MoveBuff.Create(NelIsagiSection,
-        { name = "Meta-Burst-Point Steal Distance Increase", animIds = { "107502555664359" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { style = "nelisagi", name = "Meta-Burst-Point Steal Distance Increase", animIds = { "107502555664359" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
 
     local MetaBurstTrapHeight = { value = 5, minBallHeight = 15 }
     Library:CreateSlider(NelIsagiSection, {
@@ -15297,7 +15341,7 @@ do
         Callback = function(v) MetaBurstTrapHeight.value = v end
     })
 
-    MoveBuff.Create(NelIsagiSection, {
+    MoveBuff.Create(NelIsagiSection, { style = "nelisagi",
         name = "Meta-Burst-Point Trap Distance Increase",
         animIds = { "111091327490255" },
         delay = 0,
@@ -15316,7 +15360,7 @@ do
     })
 
     MoveBuff.Create(NelIsagiSection,
-        { name = "Counter Distance Increase", animIds = { "127318371971354" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { style = "nelisagi", name = "Counter Distance Increase", animIds = { "127318371971354" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
 
     local NelIsagiInstantSkills = {
         { name = "Instant Two Gun Volley", style = "nelisagi", skillName = "skill5", playAnimId = "76587445975710", blockAnimIds = { "116783590202845" }, enemyRadius = 40, kickPower = 24, kickVector = Vector3.new(0, 1, 0), key = Enum.KeyCode.V },
@@ -15544,18 +15588,18 @@ do
 
     AzlLife.Spawn(function()
         local shown = false
+        local lastKey, lastActive, lastWindow
         while true do
             local isNel = AutoVolley.isSupported(Player:GetAttribute("style"))
             local kbw, kb = Library.KeybindsWindow, AutoVolley.Keybind
             if kbw and kb then
-                if isNel and not shown then
-                    kbw:UpdateKeybind("Auto Volley", kb.Key and kb.Key.Name or "None", kb.Active)
-                    shown = true
+                local keyName = kb.Key and kb.Key.Name or "None"
+                if isNel and (not shown or lastKey ~= keyName or lastActive ~= kb.Active or lastWindow ~= kbw) then
+                    kbw:UpdateKeybind("Auto Volley", keyName, kb.Active)
+                    shown, lastKey, lastActive, lastWindow = true, keyName, kb.Active, kbw
                 elseif not isNel and shown then
                     if kbw.RemoveKeybind then kbw:RemoveKeybind("Auto Volley") end
-                    shown = false
-                elseif isNel and shown then
-                    kbw:UpdateKeybind("Auto Volley", kb.Key and kb.Key.Name or "None", kb.Active)
+                    shown, lastKey, lastActive, lastWindow = false, nil, nil, nil
                 end
             end
             task.wait(0.25)
@@ -15767,11 +15811,11 @@ do
     local HioriPredictSection = Library:CreateSection(HioriCat, "Animation Predict", "right")
 
     MoveBuff.Create(HioriSection,
-        { name = "Glacial Cut Distance Increase", animIds = { "116769918041530" }, delay = 0.425, duration = 0.5, maxDistance = 10, defaultDistance = 5 })
+        { style = "hiori", name = "Glacial Cut Distance Increase", animIds = { "116769918041530" }, delay = 0.425, duration = 0.5, maxDistance = 10, defaultDistance = 5 })
     MoveBuff.Create(HioriSection,
-        { name = "Glacial Cut Directional Distance Increase", animIds = { "126660944970058", "80537494389388" }, delay = 0.425, duration = 0.5, maxDistance = 10, defaultDistance = 5, useMovement = true })
+        { style = "hiori", name = "Glacial Cut Directional Distance Increase", animIds = { "126660944970058", "80537494389388" }, delay = 0.425, duration = 0.5, maxDistance = 10, defaultDistance = 5, useMovement = true })
     MoveBuff.Create(HioriSection,
-        { name = "Counter Distance Increase", animIds = { "130243864962113" }, delay = 0.4, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
+        { style = "hiori", name = "Counter Distance Increase", animIds = { "130243864962113" }, delay = 0.4, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
 
     local FrostGuard
     FrostGuard = {
@@ -15962,6 +16006,7 @@ do
 
     AzlLife.Spawn(function()
         local shown = false
+        local lastKey, lastActive, lastWindow
         while true do
             local isHiori = FrostGuard.isSupported(Player:GetAttribute("style"))
             if not isHiori and FrostGuard.enabled then
@@ -15971,14 +16016,13 @@ do
             end
             local kbw, kb = Library.KeybindsWindow, FrostGuard.Keybind
             if kbw and kb then
-                if isHiori and not shown then
-                    kbw:UpdateKeybind("Auto Frost Guard", kb.Key and kb.Key.Name or "None", kb.Active)
-                    shown = true
+                local keyName = kb.Key and kb.Key.Name or "None"
+                if isHiori and (not shown or lastKey ~= keyName or lastActive ~= kb.Active or lastWindow ~= kbw) then
+                    kbw:UpdateKeybind("Auto Frost Guard", keyName, kb.Active)
+                    shown, lastKey, lastActive, lastWindow = true, keyName, kb.Active, kbw
                 elseif not isHiori and shown then
                     if kbw.RemoveKeybind then kbw:RemoveKeybind("Auto Frost Guard") end
-                    shown = false
-                elseif isHiori and shown then
-                    kbw:UpdateKeybind("Auto Frost Guard", kb.Key and kb.Key.Name or "None", kb.Active)
+                    shown, lastKey, lastActive, lastWindow = false, nil, nil, nil
                 end
             end
             task.wait(0.25)
@@ -16449,14 +16493,13 @@ do
         table.insert(StyleIndicator.Connections, AzlLife.Connect(Players.PlayerRemoving, function(plr)
             StyleIndicator.RemovePlayer(plr)
         end))
-        local lastEspTick = 0
+        local lastEspTick = -math.huge
         table.insert(StyleIndicator.Connections, AzlLife.Connect(RunService.Heartbeat, function()
             if not ESPCamera or not StyleIndicator.Enabled then return end
-            if _G._EvoLagFixActive then
-                local now = os.clock()
-                if (now - lastEspTick) < 0.033 then return end
-                lastEspTick = now
-            end
+            local now = os.clock()
+            local interval = _G._EvoLagFixActive and 0.05 or (1 / 30)
+            if (now - lastEspTick) < interval then return end
+            lastEspTick = now
             local camPos = ESPCamera.CFrame.Position
             for _, cache in pairs(StyleIndicator.Cache) do
                 StyleIndicator.UpdatePlayer(cache, camPos)
@@ -17724,456 +17767,8 @@ if IS_MOBILE then
 end
 
 
-local Crosshair = {
-    Enabled       = false,
-    Style         = "Cross",
-    Color         = Color3.fromRGB(149, 138, 204),
-    DotColor      = Color3.fromRGB(149, 138, 204),
-    Outline       = true,
-    OutlineColor  = Color3.fromRGB(0, 0, 0),
-    ShowText      = true,
-    Width         = 2,
-    Length        = 12,
-    Gap           = 4,
-    DotSize       = 2,
-    CircleRadius  = 12,
-    CircleSides   = 16,
-    Spin          = true,
-    SpinSpeed     = 180,
-    Pulse         = true,
-    PulseSpeed    = 1.6,
-    PulseMin      = 6,
-    PulseMax      = 13,
-    SilentAimSnap = true,
-    drawings      = nil,
-    connection    = nil,
-}
-
-local function getSilentAimTarget()
-    return nil
-end
-
-local function chMakeDrawing(class, props)
-    local d = AzlLife.Draw(class)
-    for k, v in pairs(props) do d[k] = v end
-    return d
-end
-
-function Crosshair.Destroy()
-    if Crosshair.connection then
-        Crosshair.connection:Disconnect(); Crosshair.connection = nil
-    end
-    if not Crosshair.drawings then return end
-    for _, d in ipairs(Crosshair.drawings.lines or {}) do AzlLife.RemoveDrawing(d) end
-    for _, d in ipairs(Crosshair.drawings.outlineLines or {}) do AzlLife.RemoveDrawing(d) end
-    for _, d in ipairs(Crosshair.drawings.circleSegs or {}) do AzlLife.RemoveDrawing(d) end
-    for _, d in ipairs(Crosshair.drawings.circleOutlineSegs or {}) do AzlLife.RemoveDrawing(d) end
-    if Crosshair.drawings.dot then AzlLife.RemoveDrawing(Crosshair.drawings.dot) end
-    if Crosshair.drawings.dotOutline then AzlLife.RemoveDrawing(Crosshair.drawings.dotOutline) end
-    if Crosshair.drawings.textEvo then AzlLife.RemoveDrawing(Crosshair.drawings.textEvo) end
-    if Crosshair.drawings.textHub then AzlLife.RemoveDrawing(Crosshair.drawings.textHub) end
-    Crosshair.drawings = nil
-end
-
-function Crosshair.Initialize()
-    if not ExecutorCaps.Drawing then return end
-    Crosshair.Destroy()
-    Crosshair.drawings = { lines = {}, outlineLines = {}, circleSegs = {}, circleOutlineSegs = {} }
-    for i = 1, 4 do
-        Crosshair.drawings.outlineLines[i] = chMakeDrawing("Line", {
-            Visible = false, Thickness = Crosshair.Width + 2, Color = Crosshair.OutlineColor, Transparency = 1,
-        })
-        Crosshair.drawings.lines[i] = chMakeDrawing("Line", {
-            Visible = false, Thickness = Crosshair.Width, Color = Crosshair.Color, Transparency = 1,
-        })
-    end
-    for i = 1, Crosshair.CircleSides do
-        Crosshair.drawings.circleOutlineSegs[i] = chMakeDrawing("Line", {
-            Visible = false, Thickness = Crosshair.Width + 2, Color = Crosshair.OutlineColor, Transparency = 1,
-        })
-        Crosshair.drawings.circleSegs[i] = chMakeDrawing("Line", {
-            Visible = false, Thickness = Crosshair.Width, Color = Crosshair.Color, Transparency = 1,
-        })
-    end
-    Crosshair.drawings.dotOutline = chMakeDrawing("Circle", {
-        Visible = false,
-        Radius = Crosshair.DotSize + 1,
-        Color = Crosshair.OutlineColor,
-        Filled = true,
-        NumSides = 16,
-        Transparency = 1,
-        Thickness = 1,
-    })
-    Crosshair.drawings.dot = chMakeDrawing("Circle", {
-        Visible = false,
-        Radius = Crosshair.DotSize,
-        Color = Crosshair.DotColor,
-        Filled = true,
-        NumSides = 16,
-        Transparency = 1,
-        Thickness = 1,
-    })
-    Crosshair.drawings.textEvo = chMakeDrawing("Text", {
-        Visible = false,
-        Text = "Evo",
-        Size = 14,
-        Font = 2,
-        Outline = true,
-        Color = Color3.fromRGB(149, 138, 204),
-        Center = true,
-        Transparency = 1,
-    })
-    Crosshair.drawings.textHub = chMakeDrawing("Text", {
-        Visible = false,
-        Text = "Hub",
-        Size = 14,
-        Font = 2,
-        Outline = true,
-        Color = Color3.fromRGB(255, 255, 255),
-        Center = true,
-        Transparency = 1,
-    })
-    Crosshair.StartRender()
-end
-
-local function hideAllCrosshair(d)
-    for i = 1, 4 do
-        if d.lines[i] then d.lines[i].Visible = false end
-        if d.outlineLines[i] then d.outlineLines[i].Visible = false end
-    end
-    if d.circleSegs then
-        for _, s in ipairs(d.circleSegs) do s.Visible = false end
-        for _, s in ipairs(d.circleOutlineSegs) do s.Visible = false end
-    end
-    if d.dot then d.dot.Visible = false end
-    if d.dotOutline then d.dotOutline.Visible = false end
-    if d.textEvo then d.textEvo.Visible = false end
-    if d.textHub then d.textHub.Visible = false end
-end
-
-local STYLE_LINES = {
-    ["Cross"]      = { true, true, true, true },
-    ["Plus + Dot"] = { true, true, true, true },
-    ["T-Shape"]    = { false, true, true, true },
-    ["Dot Only"]   = { false, false, false, false },
-    ["Circle"]     = { false, false, false, false },
-}
-local STYLE_DOT = {
-    ["Cross"]      = false,
-    ["Plus + Dot"] = true,
-    ["T-Shape"]    = false,
-    ["Dot Only"]   = true,
-    ["Circle"]     = true,
-}
-local STYLE_CIRCLE = {
-    ["Cross"]      = false,
-    ["Plus + Dot"] = false,
-    ["T-Shape"]    = false,
-    ["Dot Only"]   = false,
-    ["Circle"]     = true,
-}
-
-function Crosshair.StartRender()
-    if Crosshair.connection then Crosshair.connection:Disconnect() end
-    Crosshair.connection = AzlLife.Connect(RunService.RenderStepped, function()
-        local d = Crosshair.drawings
-        if not d then return end
-        if not Crosshair.Enabled then
-            hideAllCrosshair(d); return
-        end
-
-        local pos
-        if Crosshair.SilentAimSnap then
-            local target = getSilentAimTarget()
-            if target then
-                local part = target:FindFirstChild("HumanoidRootPart") or target:FindFirstChild("Head")
-                local cam = workspace.CurrentCamera
-                if part and cam then
-                    local sp, onScreen = cam:WorldToViewportPoint(part.Position)
-                    if onScreen then pos = Vector2.new(sp.X, sp.Y) end
-                end
-            end
-        end
-        if not pos then pos = UserInputService:GetMouseLocation() end
-
-        local length = Crosshair.Length
-        if Crosshair.Pulse then
-            local t = math.abs(math.sin(tick() * Crosshair.PulseSpeed))
-            length = Crosshair.PulseMin + t * (Crosshair.PulseMax - Crosshair.PulseMin)
-        end
-
-        local spinAngle = 0
-        if Crosshair.Spin then
-            spinAngle = math.rad((tick() * Crosshair.SpinSpeed) % 360)
-        end
-
-        local linesShown  = STYLE_LINES[Crosshair.Style] or STYLE_LINES["Cross"]
-        local dotShown    = STYLE_DOT[Crosshair.Style] or false
-        local circleShown = STYLE_CIRCLE[Crosshair.Style] or false
-
-        local directions  = { { 0, -1 }, { 0, 1 }, { -1, 0 }, { 1, 0 } }
-        local cosA, sinA  = math.cos(spinAngle), math.sin(spinAngle)
-        for i = 1, 4 do
-            local line = d.lines[i]
-            local outline = d.outlineLines[i]
-            if linesShown[i] then
-                local dx, dy = directions[i][1], directions[i][2]
-                if Crosshair.Spin then
-                    dx, dy = dx * cosA - dy * sinA, dx * sinA + dy * cosA
-                end
-                local sx = pos.X + dx * Crosshair.Gap
-                local sy = pos.Y + dy * Crosshair.Gap
-                local ex = pos.X + dx * (Crosshair.Gap + length)
-                local ey = pos.Y + dy * (Crosshair.Gap + length)
-                local from, to = Vector2.new(sx, sy), Vector2.new(ex, ey)
-
-                if Crosshair.Outline then
-                    outline.From = from; outline.To = to
-                    outline.Color = Crosshair.OutlineColor
-                    outline.Thickness = Crosshair.Width + 2
-                    outline.Visible = true
-                else
-                    outline.Visible = false
-                end
-
-                line.From = from; line.To = to
-                line.Color = Crosshair.Color
-                line.Thickness = Crosshair.Width
-                line.Visible = true
-            else
-                line.Visible = false
-                outline.Visible = false
-            end
-        end
-
-        if dotShown then
-            if Crosshair.Outline then
-                d.dotOutline.Position = pos
-                d.dotOutline.Radius = Crosshair.DotSize + 1
-                d.dotOutline.Color = Crosshair.OutlineColor
-                d.dotOutline.Visible = true
-            else
-                d.dotOutline.Visible = false
-            end
-            d.dot.Position = pos
-            d.dot.Radius = Crosshair.DotSize
-            d.dot.Color = Crosshair.DotColor
-            d.dot.Visible = true
-        else
-            d.dot.Visible = false
-            d.dotOutline.Visible = false
-        end
-
-        if circleShown then
-            local sides = Crosshair.CircleSides
-            local r = Crosshair.CircleRadius
-            local twoPi = math.pi * 2
-            for i = 1, sides do
-                local a1   = spinAngle + (i - 1) / sides * twoPi
-                local a2   = spinAngle + i / sides * twoPi
-                local from = Vector2.new(pos.X + math.cos(a1) * r, pos.Y + math.sin(a1) * r)
-                local to   = Vector2.new(pos.X + math.cos(a2) * r, pos.Y + math.sin(a2) * r)
-                local seg  = d.circleSegs[i]
-                local oseg = d.circleOutlineSegs[i]
-                if Crosshair.Outline then
-                    oseg.From = from; oseg.To = to
-                    oseg.Color = Crosshair.OutlineColor
-                    oseg.Thickness = Crosshair.Width + 2
-                    oseg.Visible = true
-                else
-                    oseg.Visible = false
-                end
-                seg.From = from; seg.To = to
-                seg.Color = Crosshair.Color
-                seg.Thickness = Crosshair.Width
-                seg.Visible = true
-            end
-        else
-            for _, s in ipairs(d.circleSegs) do s.Visible = false end
-            for _, s in ipairs(d.circleOutlineSegs) do s.Visible = false end
-        end
-
-        if Crosshair.ShowText then
-            local t1, t2 = d.textEvo, d.textHub
-            local totalW = t1.TextBounds.X + t2.TextBounds.X
-            local textY = pos.Y + Crosshair.Gap + length + 6
-            t1.Position = Vector2.new(pos.X - totalW * 0.5 + t1.TextBounds.X * 0.5, textY)
-            t2.Position = Vector2.new(pos.X - totalW * 0.5 + t1.TextBounds.X + t2.TextBounds.X * 0.5, textY)
-            t1.Visible = true; t2.Visible = true
-        else
-            d.textEvo.Visible = false; d.textHub.Visible = false
-        end
-    end)
-end
-
-function Crosshair.Start()
-    if not ExecutorCaps.Drawing then return end
-    Crosshair.Enabled = true
-    Crosshair.Initialize()
-    SafeNotify("Crosshair Enabled", 2, "Enable")
-end
-
-AzlLife.RegisterStop(function() if Crosshair.Enabled or Crosshair.enabled then Crosshair.Stop() end end)
-function Crosshair.Stop()
-    Crosshair.Enabled = false
-    if Crosshair.drawings then hideAllCrosshair(Crosshair.drawings) end
-    SafeNotify("Crosshair Disabled", 2, "Disable")
-end
-
-Library:CreateToggle(CrosshairMainSection, {
-    Name = "Enabled",
-    Default = not IS_MOBILE,
-    Callback = function(v) if v then Crosshair.Start() else Crosshair.Stop() end end
-})
-Library:CreateToggle(CrosshairMainSection, {
-    Name = "Outline",
-    Default = true,
-    Callback = function(v) Crosshair.Outline = v end
-})
-Library:CreateToggle(CrosshairMainSection, {
-    Name = "EvoHub Label",
-    Default = true,
-    Callback = function(v) Crosshair.ShowText = v end
-})
-Library:CreateToggle(CrosshairMainSection, {
-    Name = "Silent Aim Snap",
-    Default = true,
-    Callback = function(v) Crosshair.SilentAimSnap = v end
-})
-
-Library:CreateDropdown(CrosshairStyleSection, {
-    Name = "Style",
-    Options = { "Cross", "Plus + Dot", "T-Shape", "Dot Only", "Circle" },
-    Default = "Cross",
-    Callback = function(v) Crosshair.Style = v end
-})
-Library:CreateSlider(CrosshairStyleSection, {
-    Name = "Width",
-    Min = 1,
-    Max = 6,
-    Default = 2,
-    Step = 1,
-    Suffix = "px",
-    Callback = function(v) Crosshair.Width = v end
-})
-Library:CreateSlider(CrosshairStyleSection, {
-    Name = "Length",
-    Min = 0,
-    Max = 30,
-    Default = 12,
-    Step = 1,
-    Suffix = "px",
-    Callback = function(v) Crosshair.Length = v end
-})
-Library:CreateSlider(CrosshairStyleSection, {
-    Name = "Gap",
-    Min = 0,
-    Max = 20,
-    Default = 4,
-    Step = 1,
-    Suffix = "px",
-    Callback = function(v) Crosshair.Gap = v end
-})
-Library:CreateSlider(CrosshairStyleSection, {
-    Name = "Dot Size",
-    Min = 1,
-    Max = 8,
-    Default = 2,
-    Step = 1,
-    Suffix = "px",
-    Callback = function(v) Crosshair.DotSize = v end
-})
-Library:CreateSlider(CrosshairStyleSection, {
-    Name = "Circle Radius",
-    Min = 4,
-    Max = 40,
-    Default = 12,
-    Step = 1,
-    Suffix = "px",
-    Callback = function(v) Crosshair.CircleRadius = v end
-})
-Library:CreateSlider(CrosshairStyleSection, {
-    Name = "Circle Sides",
-    Min = 3,
-    Max = 32,
-    Default = 16,
-    Step = 1,
-    Suffix = "",
-    Callback = function(v)
-        Crosshair.CircleSides = v
-        if Crosshair.Enabled then Crosshair.Initialize() end
-    end
-})
-
-Library:CreateToggle(CrosshairAnimSection, {
-    Name = "Spin",
-    Default = true,
-    Callback = function(v) Crosshair.Spin = v end
-})
-Library:CreateSlider(CrosshairAnimSection, {
-    Name = "Spin Speed",
-    Min = 0,
-    Max = 720,
-    Default = 180,
-    Step = 5,
-    Suffix = "В°/s",
-    Callback = function(v) Crosshair.SpinSpeed = v end
-})
-Library:CreateToggle(CrosshairAnimSection, {
-    Name = "Pulse",
-    Default = true,
-    Callback = function(v) Crosshair.Pulse = v end
-})
-Library:CreateSlider(CrosshairAnimSection, {
-    Name = "Pulse Speed",
-    Min = 0.5,
-    Max = 10,
-    Default = 1.6,
-    Step = 0.1,
-    Suffix = "Hz",
-    Callback = function(v) Crosshair.PulseSpeed = v end
-})
-Library:CreateSlider(CrosshairAnimSection, {
-    Name = "Pulse Min",
-    Min = 0,
-    Max = 30,
-    Default = 6,
-    Step = 1,
-    Suffix = "px",
-    Callback = function(v) Crosshair.PulseMin = v end
-})
-Library:CreateSlider(CrosshairAnimSection, {
-    Name = "Pulse Max",
-    Min = 1,
-    Max = 40,
-    Default = 13,
-    Step = 1,
-    Suffix = "px",
-    Callback = function(v) Crosshair.PulseMax = v end
-})
-
-Library:CreateColorPicker(CrosshairColorSection, {
-    Name = "Line Color",
-    Default = Color3.fromRGB(149, 138, 204),
-    Callback = function(c) Crosshair.Color = c end
-})
-Library:CreateColorPicker(CrosshairColorSection, {
-    Name = "Dot Color",
-    Default = Color3.fromRGB(149, 138, 204),
-    Callback = function(c) Crosshair.DotColor = c end
-})
-Library:CreateColorPicker(CrosshairColorSection, {
-    Name = "Outline Color",
-    Default = Color3.fromRGB(0, 0, 0),
-    Callback = function(c) Crosshair.OutlineColor = c end
-})
-
 if Library.CreateKeybinds then
     pcall(function() Library:CreateKeybinds() end)
-end
-
-if not IS_MOBILE then
-    pcall(function() Crosshair.Start() end)
 end
 
 AzlLife.Spawn(function()
