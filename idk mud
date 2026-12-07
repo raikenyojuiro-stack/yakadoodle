@@ -6500,8 +6500,8 @@ CeleronLife.Spawn(function()
         pingSampleInterval = 0.25,
         trackingLead = 0.20,
         fastTrackingLead = 0.30,
-        jumpLead = 0.20,
-        fastJumpLead = 0.36,
+        jumpLead = 0.12,
+        fastJumpLead = 0.16,
         fastClosingSpeed = 90,
         fastTackleLead = 0.29,
         aerialTackleLead = 0.17,
@@ -6788,6 +6788,12 @@ CeleronLife.Spawn(function()
         return Vector3.new(delta.X, 0, delta.Z).Magnitude
     end
 
+    -- Jump range is a live 3D gate, not a projected corridor entry.
+    local function liveJumpInRange(pos, root, radius, groundReach, jumpRise)
+        local delta = pos - root
+        return delta.Magnitude <= radius and delta.Y <= groundReach + jumpRise
+    end
+
     local function fastInboundBall(pos, vel, root, radius, threshold)
         local offset = Vector3.new(pos.X - root.X, 0, pos.Z - root.Z)
         local speed = horizontalDistance(vel)
@@ -6803,10 +6809,11 @@ CeleronLife.Spawn(function()
         local flatOffset = Vector3.new(liveDelta.X, 0, liveDelta.Z)
         local receding = flatOffset.Magnitude > 0.05 and vel:Dot(flatOffset.Unit) > 5
         local aerialAllowed = ready and not receding and canJumpForLiveBall(pos, root, groundReach, margin)
+            and liveJumpInRange(pos, root, radius, groundReach, jumpRise)
         local closeAerial = aerialAllowed and horizontalDistance(liveDelta) <= radius
             and liveDelta.Y <= groundReach + jumpRise
         local fastApproach = aerialAllowed and fastInboundBall(pos, vel, root, radius, fastClosingSpeed)
-        local aerialLead = fastApproach and (fastJumpLead + (pingLead or 0)) or jumpLead
+        local aerialLead = fastApproach and math.min(0.18, fastJumpLead + (pingLead or 0)) or jumpLead
         local closeWindow = math.max(tackleLead, jumpLead + 0.08)
         -- Finer samples for fast balls; no additional persistent update loop.
         local steps = ready and math.ceil(horizon * (fastApproach and 120 or 60)) or 0
@@ -6831,10 +6838,10 @@ CeleronLife.Spawn(function()
                         -- First imminent high entry, including live contact at t=0.
                         fastHigh = candidate
                     end
-                    if closeAerial and t >= 0.06 and t <= jumpLead + 0.05 then
+                    if closeAerial and t >= 0.06 and t <= jumpLead then
                         closeHigh = closeHigh or candidate
                     end
-                    if t >= jumpLead * 0.6 and t <= aerialLead + 0.05 then
+                    if t >= jumpLead * 0.6 and t <= aerialLead then
                         if not high or math.abs(t - aerialLead) < math.abs(high.time - aerialLead) then high = candidate end
                     end
                 end
@@ -6940,9 +6947,11 @@ CeleronLife.Spawn(function()
             end
             local highConfirmed = physicalHigh and confirmedHighBall(pos, hrp.Position, gkState.groundReach,
                 gkState.aerialHeightMargin, previous, ball, now)
+            local liveJumpReady = liveJumpInRange(ball.Position, hrp.Position, gkState.tackle_radius,
+                gkState.groundReach, jumpRise)
             if not grounded then
                 gkState.autoJumpPending = false
-            elseif decision ~= "jump" or not highConfirmed then
+            elseif decision ~= "jump" or not highConfirmed or not liveJumpReady then
                 cancelPendingJump()
             end
             -- Keep the decision's contact window separate from facing direction.
@@ -6964,7 +6973,7 @@ CeleronLife.Spawn(function()
             -- Fast high shots use a single update for facing, jump and tackle.
             -- The live pitch and root height checks still gate this path.
             local fastClose = closeAerial and fastEligible
-            local fastJumpNow = grounded and decision == "jump" and highConfirmed
+            local fastJumpNow = grounded and decision == "jump" and highConfirmed and liveJumpReady
                 and (fastApproach or fastClose or fastEligible) and ball.Parent
                 and canJumpForLiveBall(ball.Position, hrp.Position, gkState.groundReach, gkState.aerialHeightMargin)
                 and now - (gkState.lastAerialJump or -math.huge) >= 0.2
@@ -6988,8 +6997,9 @@ CeleronLife.Spawn(function()
             elseif decision == "tackle" then
                 attemptTackle("predicted intercept", true)
                 gkState.aerialAt, gkState.aerialUntil, gkState.fastAerialBall = nil, nil, nil
-            elseif decision == "jump" and grounded and highConfirmed
-                and ball.Parent and canJumpForLiveBall(ball.Position, hrp.Position,
+            elseif decision == "jump" and grounded and highConfirmed and liveJumpReady
+                and ball.Parent and liveJumpInRange(ball.Position, hrp.Position, gkState.tackle_radius,
+                    gkState.groundReach, jumpRise) and canJumpForLiveBall(ball.Position, hrp.Position,
                     gkState.groundReach, gkState.aerialHeightMargin) then
                 if now - (gkState.lastAerialJump or -math.huge) >= 0.2 then
                     gkState.lastAerialJump = now
