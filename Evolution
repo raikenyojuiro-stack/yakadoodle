@@ -1019,6 +1019,14 @@ local AutoCounter = {
     Enabled = false,
     Mode = "New",
     ActionMode = "counter",
+    CounterMove = "Auto",
+    CounterMoves = {
+        ["Skill 1"] = "skill1",
+        ["Skill 2"] = "skill2",
+        ["Skill 3"] = "skill3",
+        ["Skill 4"] = "skill4",
+        ["Skill 5"] = "skill5",
+    },
     Connection = nil,
     PreferDribble = false,
     UseDash = false,
@@ -1583,6 +1591,15 @@ Library:CreateDropdown(AutoCounterSection, {
     Callback = function(v) AutoCounter.Mode = v end
 })
 
+Library:CreateDropdown(AutoCounterSection, {
+    Name = "Counter Move",
+    Options = { "Auto", "Skill 1", "Skill 2", "Skill 3", "Skill 4", "Skill 5" },
+    Default = "Auto",
+    Callback = function(v)
+        AutoCounter.CounterMove = AutoCounter.CounterMoves[v] and v or "Auto"
+    end
+})
+
 AutoCounter.Keybind = Library:CreateKeybind(AutoCounterSection, {
     Name = "Auto Counter",
     Default = Enum.KeyCode.X,
@@ -1965,6 +1982,17 @@ function AutoCounter.PerformCounter()
     AutoCounter.LastPerformTime = now
     shared.CancelAutoLineUps = true
     local style = Player:GetAttribute("style")
+
+    -- Use the chosen current hotbar slot before automatic style selection.
+    -- Explicit dribble mode still bypasses this override. If a slot is absent
+    -- or cooling down, preserve the original style-specific fallback.
+    if AutoCounter.ActionMode == "counter" then
+        local chosen = AutoCounter.CounterMoves[AutoCounter.CounterMove]
+        if chosen and not IsSkillOnCooldown(chosen) then
+            FireUse(chosen)
+            return true
+        end
+    end
 
     if style == "hiori" and IsHioriSpecialAnimPlaying() then
         if not IsSkillOnCooldown("Tspecialer") then
