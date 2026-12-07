@@ -1027,8 +1027,14 @@ local AutoCounter = {
     Cooldowns = {},
     HookedHRPs = {},
     ActiveTargets = {},
-    ActiveWindow = 5,
+    ActiveWindow = 0.85,
+    SpecialSoundWindow = 0.75,
+    NormalSoundWindow = 0.60,
+    ThreatLookahead = 0.35,
+    MaxVerticalSeparation = 6,
+    ApproachTolerance = 3,
     CounterCooldown = 0.1,
+    GlobalCounterCooldown = 0.15,
     ActivationDistance = 60,
     CloseDistance = 11,
     MaxAngleDeg = 15,
@@ -1148,23 +1154,16 @@ function AutoCounter.AttemptForSound(sound)
     end
     AutoCounter.SoundCooldowns[key] = now
 
-    local window = isSpecial and math.max(AutoCounter.ActiveWindow, 3) or AutoCounter.ActiveWindow
-    if AutoCounter.ActiveTargets[key] then
-        AutoCounter.ActiveTargets[key].expiry = now + window
-        AutoCounter.ActiveTargets[key].sound = sound
-        AutoCounter.ActiveTargets[key].hrp = theirHRP
-        AutoCounter.ActiveTargets[key].startTime = now
-    else
-        AutoCounter.ActiveTargets[key] = {
-            charName = char.Name,
-            hrp = theirHRP,
-            expiry = now + window,
-            startTime = now,
-            special = isSpecial or false,
-            id = id,
-            sound = sound,
-        }
-    end
+    local window = isSpecial and AutoCounter.SpecialSoundWindow or AutoCounter.NormalSoundWindow
+    AutoCounter.ActiveTargets[key] = {
+        charName = char.Name,
+        hrp = theirHRP,
+        expiry = now + window,
+        startTime = now,
+        special = isSpecial or false,
+        id = id,
+        sound = sound,
+    }
 
     AutoCounter.TryCounter()
 end
@@ -1184,188 +1183,119 @@ function AutoCounter.AttemptForTackleAnim(char, hrp, track)
     end
 
     local key = char.Name .. "_tackle"
-    if AutoCounter.ActiveTargets[key] then
-        AutoCounter.ActiveTargets[key].expiry = tick() + AutoCounter.ActiveWindow
-        AutoCounter.ActiveTargets[key].track = track
-        AutoCounter.ActiveTargets[key].hrp = hrp
-        AutoCounter.ActiveTargets[key].startTime = tick()
-    else
-        AutoCounter.ActiveTargets[key] = {
-            charName = char.Name,
-            hrp = hrp,
-            expiry = tick() + AutoCounter.ActiveWindow,
-            special = true,
-            track = track,
-            startTime = tick(),
-        }
-    end
+    local existing = AutoCounter.ActiveTargets[key]
+    if existing and existing.track == track then return end
+    local now = tick()
+    AutoCounter.ActiveTargets[key] = {
+        charName = char.Name,
+        hrp = hrp,
+        expiry = now + AutoCounter.ActiveWindow,
+        special = true,
+        track = track,
+        startTime = now,
+    }
 
     AutoCounter.TryCounter()
 end
 
+-- Re-evaluate the current threat each update; do not latch a previous facing angle.
+function AutoCounter.IsFreshThreat(data, now)
+    if now > data.expiry then return false end
+    local age = now - data.startTime
+    if data.track then
+        if not data.track.IsPlaying then return false end
+        if AutoCounter.FixMisses and (data.track.TimePosition > 0.5 or age > 0.5) then return false end
+    end
+    if data.sound then
+        if not data.sound.Parent then return false end
+        if not data.sound.IsPlaying and age > 0.25 then return false end
+        if AutoCounter.FixMisses and not data.special and data.sound.TimePosition > 0.5 then return false end
+    end
+    return true
+end
+
+function AutoCounter.ThreatDistance(myHRP, hrp, enemyPos, maxDist)
+    local delta = myHRP.Position - enemyPos
+    if math.abs(delta.Y) > AutoCounter.MaxVerticalSeparation then return nil end
+    local flat = Vector3.new(delta.X, 0, delta.Z)
+    local dist = flat.Magnitude
+    local rangeDist = AutoCounter.Mode == "Old" and delta.Magnitude or dist
+    if rangeDist > maxDist then return nil end
+    local close = dist <= AutoCounter.CloseDistance
+    local look = hrp.CFrame.LookVector
+    local aim = AutoCounter.Mode == "Old" and (myHRP.Position - hrp.Position) or flat
+    if AutoCounter.Mode ~= "Old" then look = Vector3.new(look.X, 0, look.Z) end
+    if not close then
+        if look.Magnitude < 0.001 or aim.Magnitude < 0.001 then return nil end
+        if look.Unit:Dot(aim.Unit) < math.cos(math.rad(AutoCounter.MaxAngleDeg)) then return nil end
+    end
+    local relative = hrp.AssemblyLinearVelocity - myHRP.AssemblyLinearVelocity
+    relative = Vector3.new(relative.X, 0, relative.Z)
+    local closing = dist > 0.001 and relative:Dot(flat.Unit) or 0
+    -- Reject clearly retreating targets, even inside the close-range angle bypass.
+    if closing < -AutoCounter.ApproachTolerance then return nil end
+    if not close then
+        if closing <= AutoCounter.ApproachTolerance then return nil end
+        local speedSq = relative:Dot(relative)
+        if speedSq < 0.001 then return nil end
+        local t = math.clamp(flat:Dot(relative) / speedSq, 0, AutoCounter.ThreatLookahead)
+        local closest = (flat - relative * t).Magnitude
+        if closest > AutoCounter.CloseDistance + 3 then return nil end
+    end
+    return dist
+end
+
 function AutoCounter.TryCounter()
-    if not AutoCounter.Enabled then return end
-    if not next(AutoCounter.ActiveTargets) then return end
-
+    if not AutoCounter.Enabled or not next(AutoCounter.ActiveTargets) then return end
     local now = tick()
-    local logNow = (now - (AutoCounter._lastLog or 0)) >= 0.3
-    if logNow then AutoCounter._lastLog = now end
-
-    local ball = HasBall()
-    if not ball then
-        return
+    -- Expire records even while possession or cooldown prevents execution.
+    for key, data in pairs(AutoCounter.ActiveTargets) do
+        if not AutoCounter.IsFreshThreat(data, now) then AutoCounter.ActiveTargets[key] = nil end
     end
-
-    if HasMyIFrame() and not ShouldIgnoreIFrameForCounter() then
-        return
-    end
-
+    if not next(AutoCounter.ActiveTargets) then return end
+    if not HasBall() or (HasMyIFrame() and not ShouldIgnoreIFrameForCounter()) then return end
     local myChar = Player.Character
     local myHRP = myChar and myChar:FindFirstChild("HumanoidRootPart")
-    if not myHRP then
-        return
-    end
-
+    if not myHRP then return end
     local mine = GetTeam(Player.Name)
-    if not mine or mine == "lobby" then
-        return
-    end
-
-    if AutoCounter.Mode == "Old" then
-        for key, data in pairs(AutoCounter.ActiveTargets) do
-            if now > data.expiry then
-                AutoCounter.ActiveTargets[key] = nil
-            else
-                if not data.special and data.sound and not data.sound.IsPlaying and (now - (data.startTime or now)) > 0.6 then
-                    AutoCounter.ActiveTargets[key] = nil
-                    continue
-                end
-                if AutoCounter.FixMisses and (data.id == "71212694698006" or data.id == "124780743838383") and data.sound and data.sound.TimePosition > 0.5 then
-                    AutoCounter.ActiveTargets[key] = nil
-                    continue
-                end
-                local hrp = data.hrp
-                if not hrp or not hrp.Parent then
-                    local chars = Workspace:FindFirstChild("characters")
-                    local c = chars and chars:FindFirstChild(data.charName)
-                    hrp = c and c:FindFirstChild("HumanoidRootPart")
-                    data.hrp = hrp
-                end
-
-                if hrp and hrp.Parent then
-                    local theirs = GetTeam(data.charName)
-                    local enemyPos = GetHitboxPosition(hrp.Parent, hrp)
-                    local dist = (myHRP.Position - enemyPos).Magnitude
-                    local close = dist <= (AutoCounter.CloseDistance or 11)
-                    local maxDist = data.special and (AutoCounter.SpecialDistance or AutoCounter.ActivationDistance) or
-                        AutoCounter.ActivationDistance
-                    local inRange = close or dist <= maxDist
-                    local angleOk = close
-                    if not close then
-                        local toMe = (myHRP.Position - hrp.Position).Unit
-                        local dot = hrp.CFrame.LookVector:Dot(toMe)
-                        local angle = math.acos(math.clamp(dot, -1, 1))
-                        angleOk = angle <= math.rad(AutoCounter.MaxAngleDeg or 15)
-                    end
-                    local iframe = HasIFrame(data.charName)
-
-                    local teamOk = theirs and theirs ~= "lobby" and theirs ~= mine
-
-                    if teamOk and inRange and angleOk and (data.special or iframe) then
-                        local last = AutoCounter.Cooldowns[data.charName] or 0
-                        if now - last >= AutoCounter.CounterCooldown then
-                            AutoCounter.Cooldowns[data.charName] = now
-                            AutoCounter.ActiveTargets[key] = nil
-
-                            if AutoCounter.UseDelay and AutoCounter.DelayAmount > 0 then
-                                AzlLife.Delay(AutoCounter.DelayAmount, function() AutoCounter.PerformCounter() end)
-                            else
-                                AutoCounter.PerformCounter()
-                            end
-                            return
-                        end
-                    end
-                end
-            end
-        end
-        return
-    end
-
-
+    if not mine or mine == "lobby" then return end
+    local globalReady = not AutoCounter.LastPerformTime or now - AutoCounter.LastPerformTime >= AutoCounter.GlobalCounterCooldown
+    local bestKey, bestData, bestDistance
     for key, data in pairs(AutoCounter.ActiveTargets) do
-        if now > data.expiry then
+        local hrp = data.hrp
+        if not hrp or not hrp.Parent then
+            -- Do not transfer a stale attack to a respawned character.
             AutoCounter.ActiveTargets[key] = nil
         else
-            if data.track and not data.track.IsPlaying then
-                AutoCounter.ActiveTargets[key] = nil
-                continue
-            end
-            if AutoCounter.FixMisses and data.track and (data.track.TimePosition > 0.5 or (data.startTime and (now - data.startTime) > 0.5)) then
-                AutoCounter.ActiveTargets[key] = nil
-                continue
-            end
-            if not data.special and data.sound and not data.sound.IsPlaying and (now - (data.startTime or now)) > 0.6 then
-                AutoCounter.ActiveTargets[key] = nil
-                continue
-            end
-            local hrp = data.hrp
-            if not hrp or not hrp.Parent then
-                local chars = Workspace:FindFirstChild("characters")
-                local c = chars and chars:FindFirstChild(data.charName)
-                hrp = c and c:FindFirstChild("HumanoidRootPart")
-                data.hrp = hrp
-            end
-
-            if hrp and hrp.Parent then
-                local theirs = GetTeam(data.charName)
-                local enemyPos = GetHitboxPosition(hrp.Parent, hrp)
-                local toMe3D = myHRP.Position - enemyPos
-                local toMeFlat = Vector3.new(toMe3D.X, 0, toMe3D.Z)
-                local dist = toMeFlat.Magnitude
-                local maxDist = data.special and (AutoCounter.SpecialDistance or AutoCounter.ActivationDistance) or
-                    AutoCounter.ActivationDistance
-                local inRange = dist <= maxDist
-                local angleDeg = 180
-                local angleOk = data.angleWasValid or false
-
-                if inRange and not angleOk then
-                    if dist <= (AutoCounter.CloseDistance or 11) then
-                        angleOk = true
-                        data.angleWasValid = true
-                    else
-                        local enemyLookFlat = Vector3.new(hrp.CFrame.LookVector.X, 0, hrp.CFrame.LookVector.Z)
-                        if enemyLookFlat.Magnitude > 0.001 and dist > 0.001 then
-                            local dot = enemyLookFlat.Unit:Dot(toMeFlat.Unit)
-                            local angle = math.acos(math.clamp(dot, -1, 1))
-                            angleDeg = math.deg(angle)
-                            angleOk = angleDeg <= (AutoCounter.MaxAngleDeg or 15)
-                            if angleOk then
-                                data.angleWasValid = true
-                            end
-                        end
-                    end
+            local theirs = GetTeam(data.charName)
+            local maxDist = data.special and AutoCounter.SpecialDistance or AutoCounter.ActivationDistance
+            local pos = GetHitboxPosition(hrp.Parent, hrp)
+            local dist = theirs and theirs ~= "lobby" and theirs ~= mine and pos
+                and AutoCounter.ThreatDistance(myHRP, hrp, pos, maxDist)
+            local valid = dist ~= nil and dist ~= false and (data.special or HasIFrame(data.charName))
+            if valid then
+                if AutoCounter.UseDelay and AutoCounter.DelayAmount > 0 then
+                    data.dueAt = data.dueAt or (now + AutoCounter.DelayAmount)
+                else
+                    data.dueAt = now
                 end
-                local iframe = HasIFrame(data.charName)
-
-                local teamOk = theirs and theirs ~= "lobby" and theirs ~= mine
-
-                if teamOk and inRange and angleOk and (data.special or iframe) then
-                    local last = AutoCounter.Cooldowns[data.charName] or 0
-                    if now - last >= AutoCounter.CounterCooldown then
-                        AutoCounter.Cooldowns[data.charName] = now
-                        AutoCounter.ActiveTargets[key] = nil
-
-                        if AutoCounter.UseDelay and AutoCounter.DelayAmount > 0 then
-                            AzlLife.Delay(AutoCounter.DelayAmount, function() AutoCounter.PerformCounter() end)
-                        else
-                            AutoCounter.PerformCounter()
-                        end
-                        return
+                local last = AutoCounter.Cooldowns[data.charName] or -math.huge
+                if globalReady and now >= data.dueAt and now - last >= AutoCounter.CounterCooldown then
+                    if not bestDistance or dist < bestDistance then
+                        bestKey, bestData, bestDistance = key, data, dist
                     end
                 end
             else
-
+                -- A delayed counter is valid only while the threat remains valid.
+                data.dueAt = nil
             end
+        end
+    end
+    if bestData and AutoCounter.PerformCounter() then
+        AutoCounter.Cooldowns[bestData.charName] = now
+        -- Consume only the accepted event, never a newer replacement.
+        if AutoCounter.ActiveTargets[bestKey] == bestData then
+            AutoCounter.ActiveTargets[bestKey] = nil
         end
     end
 end
@@ -2026,17 +1956,14 @@ function AutoCounter.GetRandomTeammate()
 end
 
 function AutoCounter.PerformCounter()
-    shared.CancelAutoLineUps = true
-
+    if not AutoCounter.Enabled or not HasBall() then return false end
+    if HasMyIFrame() and not ShouldIgnoreIFrameForCounter() then return false end
     local now = tick()
-    if AutoCounter.LastPerformTime and (now - AutoCounter.LastPerformTime) < 0.15 then
-        return
+    if AutoCounter.LastPerformTime and (now - AutoCounter.LastPerformTime) < AutoCounter.GlobalCounterCooldown then
+        return false
     end
     AutoCounter.LastPerformTime = now
-
-    if HasMyIFrame() and not ShouldIgnoreIFrameForCounter() then
-        return
-    end
+    shared.CancelAutoLineUps = true
     local style = Player:GetAttribute("style")
 
     if style == "hiori" and IsHioriSpecialAnimPlaying() then
@@ -2045,18 +1972,18 @@ function AutoCounter.PerformCounter()
         else
             FireDribble(AutoCounter.UseDash)
         end
-        return
+        return true
     end
 
     if AutoCounter.ActionMode == "dribble" then
         FireDribble(AutoCounter.UseDash)
-        return
+        return true
     end
 
     if AutoCounter.ActionMode == "counter" and AutoCounter.PreferDribble then
         if not IsDribbleOnCooldown() then
             FireDribble(false)
-            return
+            return true
         end
     end
 
@@ -2074,7 +2001,7 @@ function AutoCounter.PerformCounter()
         end
         if isAnimPlaying then
             FireUse("Tspecialer")
-            return
+            return true
         end
     end
 
@@ -2091,7 +2018,7 @@ function AutoCounter.PerformCounter()
         else
             FireUse("skill2")
         end
-        return
+        return true
     end
 
     if style == "reo" then
@@ -2133,7 +2060,7 @@ function AutoCounter.PerformCounter()
                 FireDribble(AutoCounter.UseDash)
             end
         end
-        return
+        return true
     end
 
     if style == "masterylorenzo" then
@@ -2141,12 +2068,12 @@ function AutoCounter.PerformCounter()
             FireUse("skill2")
             pcall(function() NET:FireServer(buffer.fromstring(buffers["base"]), { { "skill2" } }) end)
             pcall(function() NET:FireServer(buffer.fromstring(buffers["base"]), { { "skill2", true } }) end)
-            return
+            return true
         end
 
         if IsSkillOnCooldown("skill2") then
             FireDribble(AutoCounter.UseDash)
-            return
+            return true
         end
 
         local teammate = AutoCounter.GetRandomTeammate()
@@ -2160,7 +2087,7 @@ function AutoCounter.PerformCounter()
         else
             FireDribble(AutoCounter.UseDash)
         end
-        return
+        return true
     end
 
     local swap = SkillSwap[style]
@@ -2171,7 +2098,7 @@ function AutoCounter.PerformCounter()
         else
             FireDribble(AutoCounter.UseDash)
         end
-        return
+        return true
     end
 
     local skill = AutoCounter.StyleSkills[style]
@@ -2180,6 +2107,7 @@ function AutoCounter.PerformCounter()
     else
         FireDribble(AutoCounter.UseDash)
     end
+    return true
 end
 
 do
