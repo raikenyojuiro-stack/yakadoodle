@@ -6445,14 +6445,16 @@ CeleronLife.Spawn(function()
         aerialUntil = nil,
         fastAerialBall = nil,
         airborneSince = nil,
-        map = Workspace:WaitForChild("map"),
         -- Short-horizon interception model. These are seconds / studs.
         predictionHorizon = 0.8,
-        tackleLead = 0.12,
+        tackleLead = 0.15,
+        trackingLead = 0.10,
+        fastTrackingLead = 0.14,
         jumpLead = 0.20,
         fastJumpLead = 0.36,
         fastClosingSpeed = 90,
-        fastTackleLead = 0.18,
+        fastTackleLead = 0.21,
+        aerialTackleLead = 0.09,
         minimumAirTime = 0.06,
         groundReach = 4,
         aerialHeightMargin = 0.75, -- Require a genuinely elevated live ball.
@@ -6579,28 +6581,6 @@ CeleronLife.Spawn(function()
         gkState.aerialAt, gkState.aerialUntil, gkState.fastAerialBall = nil, nil, nil
     end)
 
-    local function predictgoalimpact(pos, vel, accel, goal)
-        if not goal then return nil end
-        local cf = goal.CFrame
-        local normal = cf.LookVector
-        local goalPos = cf.Position
-        local rel = pos - goalPos
-        local a = 0.5 * accel:Dot(normal)
-        local b = vel:Dot(normal)
-        local c = rel:Dot(normal)
-        if math.abs(a) < 1e-6 then
-            if math.abs(b) < 1e-6 then return nil end
-            local t = -c / b
-            return t > 0 and t
-        end
-        local disc = b*b - 4*a*c
-        if disc < 0 then return nil end
-        local sd = math.sqrt(disc)
-        local t1 = (-b - sd) / (2*a)
-        local t2 = (-b + sd) / (2*a)
-        return (t1 > 0 and t1) or (t2 > 0 and t2)
-    end
-
     -- Use observed displacement for CFrame-driven balls (physics velocity can be zero).
     -- Reset rather than extrapolate across possession changes, teleports or stale samples.
     local function sampleBallMotion(ball, now)
@@ -6649,6 +6629,24 @@ CeleronLife.Spawn(function()
         -- Do not predict the ball underground; re-sample after actual bounces.
         if floorY and p.Y < floorY then p = Vector3.new(p.X, floorY, p.Z) end
         return p
+    end
+
+    -- Face a small distance ahead of the real ball, not a far-off goal-plane
+    -- prediction or a point that has already crossed the keeper. Keep this
+    -- independent of the interception decision and its live-height guards.
+    local function trackingPoint(pos, vel, accel, root, floorY, ready, lead, fastLead, speedThreshold)
+        if not ready then return pos end
+        local flatVel = Vector3.new(vel.X, 0, vel.Z)
+        local distance = Vector3.new(pos.X - root.X, 0, pos.Z - root.Z).Magnitude
+        if distance <= 0.05 or flatVel.Magnitude < 2 then return pos end
+        local t = flatVel.Magnitude >= speedThreshold and fastLead or lead
+        local forecast = projectedPoint(pos, vel, accel, t, floorY)
+        local shift = Vector3.new(forecast.X - pos.X, 0, forecast.Z - pos.Z)
+        -- At close range, never lead farther than 65% of the live horizontal
+        -- separation. This prevents the predicted aim from flipping behind us.
+        local limit = distance * 0.65
+        if shift.Magnitude > limit then shift = shift.Unit * limit end
+        return pos + shift
     end
 
     -- Prefer a ground-reachable intercept anywhere in the short approach window.
@@ -6755,22 +6753,17 @@ CeleronLife.Spawn(function()
                 gkState.floorY, gkState.tackle_radius, gkState.predictionHorizon,
                 gkState.tackleLead, gkState.jumpLead, gkState.groundReach, jumpRise, ready, gkState.aerialHeightMargin,
                 gkState.fastJumpLead, gkState.fastClosingSpeed)
-            local goal = (plr.Team == game.Teams.B and gkState.map.Bgoal) or (plr.Team == game.Teams.A and gkState.map.Agoal)
-            -- Keep original goal-direction tracking when the ball is outside the approach window.
-            local delta = target - hrp.Position
-            if decision == "wait" and Vector3.new(delta.X, 0, delta.Z).Magnitude > gkState.tackle_radius + 2 then
-                local tImpact = predictgoalimpact(pos, vel, accel, goal)
-                target = projectedPoint(pos, vel, accel, math.clamp(tImpact or 0.25, 0, gkState.predictionHorizon), gkState.floorY)
-            end
+            -- Keep the decision's contact window separate from facing direction.
+            local aimTarget = trackingPoint(pos, vel, accel, hrp.Position, gkState.floorY,
+                ready, gkState.trackingLead, gkState.fastTrackingLead, gkState.fastClosingSpeed)
             local fastAerialActive = not grounded and gkState.fastAerialBall == ball
                 and gkState.aerialAt and gkState.aerialUntil and now <= gkState.aerialUntil
             local fastTarget
             if fastAerialActive then
                 fastTarget = fastAerialTarget(pos, vel, accel, hrp.Position, gkState.floorY,
                     gkState.tackle_radius, gkState.groundReach, gkState.fastTackleLead, ready)
-                if fastTarget then target = fastTarget end
             end
-            local aim = Vector3.new(target.X, hrp.Position.Y, target.Z)
+            local aim = Vector3.new(aimTarget.X, hrp.Position.Y, aimTarget.Z)
             local canAim = (aim - hrp.Position).Magnitude > 0.05
             gkState.look.Enabled = canAim
             if canAim then gkState.look.CFrame = CFrame.lookAt(hrp.Position, aim) end
@@ -6810,7 +6803,7 @@ CeleronLife.Spawn(function()
                 end
             elseif not grounded and gkState.aerialAt and gkState.aerialUntil
                 and now >= gkState.aerialAt and now <= gkState.aerialUntil then
-                local near = projectedPoint(pos, vel, accel, ready and 0.06 or 0, gkState.floorY) - hrp.Position
+                local near = projectedPoint(pos, vel, accel, ready and gkState.aerialTackleLead or 0, gkState.floorY) - hrp.Position
                 if near.Magnitude <= gkState.tackle_radius
                     and near.Y <= gkState.groundReach + 2 then
                     attemptTackle("aerial intercept", true)
