@@ -4044,6 +4044,8 @@ end
 local ShotPredictorSection = Library:CreateSection(MainCat, "Shot Predictor", "left")
 
 do
+    -- Separate function frame: predictor locals must not share the outer chunk registers.
+    local function initShotPredictor()
     local STYLES_CONFIG = {
         ["yukimiya"] = {
             UseExactPhysics = true,
@@ -6804,6 +6806,8 @@ do
         Default = false,
         Callback = function(v) ShotPredictor.OnlyNearEnemyGoalBox = v end
     })
+    end
+    initShotPredictor()
 end
 
 
