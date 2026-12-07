@@ -27,12 +27,308 @@ local active = true
 local heartbeat, inputConnection, respawnConnection
 local life = {}
 
+-- Cosmetic Mob Psycho-inspired buildup. Five boost presses = 100%.
+-- This never changes movement speed or the original three keybinds.
+local BOOSTS_PER_BURST = 5
+local TRIGGER_SOUND_ID = "rbxassetid://12221990" -- quiet Roblox ping; replace with your permitted audio ID
+local TRIGGER_VOLUME = 0.12
+local TweenService = game:GetService("TweenService")
+local fx = {count=0, generation=0}
+local mobMode = false
+local REST_POSITION = UDim2.fromScale(0.035, 0.94)
+local HIDDEN_POSITION = UDim2.fromScale(0.015, 1.06)
+local APPEAR_TIME = 0.16
+local FADE_TIME = 0.20
+local DISPLAY_TIME = 1.0
+
+local function cancelFX()
+    fx.generation = fx.generation + 1
+    if fx.hideTask then pcall(task.cancel, fx.hideTask); fx.hideTask = nil end
+    if fx.countTween then fx.countTween:Cancel(); fx.countTween = nil end
+    if fx.pulseTween then fx.pulseTween:Cancel(); fx.pulseTween = nil end
+    if fx.finishTask then pcall(task.cancel, fx.finishTask); fx.finishTask = nil end
+    if fx.positionTween then fx.positionTween:Cancel(); fx.positionTween = nil end
+    if fx.opacityTween then fx.opacityTween:Cancel(); fx.opacityTween = nil end
+end
+
+local function clearActivationNotice()
+    if fx.noticeTask then
+        pcall(task.cancel, fx.noticeTask)
+        fx.noticeTask = nil
+    end
+    if fx.noticeTween then fx.noticeTween:Cancel(); fx.noticeTween = nil end
+    if fx.noticeGui then fx.noticeGui:Destroy(); fx.noticeGui = nil end
+end
+
+local function resetFX()
+    clearActivationNotice()
+    cancelFX()
+    fx.count = 0
+    if fx.sound then fx.sound:Stop() end
+    if fx.gui then
+        fx.gui.Enabled = false
+        fx.value.Value = 0
+        fx.scale.Scale = 1
+        fx.panel.Position = HIDDEN_POSITION
+        fx.number.TextTransparency = 1
+        fx.number.TextStrokeTransparency = 1
+    end
+end
+
+local function initFX()
+    local parent = player:FindFirstChildOfClass("PlayerGui")
+    if not parent then return end
+    local gui = Instance.new("ScreenGui")
+    fx.gui = gui
+    gui.Name = "TPWalk_PsychicMeter"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 50
+    gui.Enabled = false
+
+    local panel = Instance.new("Frame")
+    panel.Name = "Meter"
+    panel.AnchorPoint = Vector2.new(0, 1)
+    panel.Position = HIDDEN_POSITION
+    panel.Size = UDim2.fromScale(0.22, 0.15)
+    panel.BackgroundTransparency = 1
+    panel.Active = false
+    panel.Parent = gui
+    fx.panel = panel
+
+    local scale = Instance.new("UIScale")
+    scale.Parent = panel
+    fx.scale = scale
+
+    local number = Instance.new("TextLabel")
+    number.Name = "Percentage"
+    number.BackgroundTransparency = 1
+    number.Size = UDim2.fromScale(1, 1)
+    number.Font = Enum.Font.GothamBlack
+    number.Text = "0%"
+    number.TextScaled = true
+    number.Rotation = -6
+    number.TextColor3 = Color3.fromRGB(235, 255, 255)
+    number.TextStrokeColor3 = Color3.fromRGB(12, 10, 20)
+    number.TextTransparency = 1
+    number.TextStrokeTransparency = 1
+    number.TextXAlignment = Enum.TextXAlignment.Left
+    number.Parent = panel
+    fx.number = number
+
+    local limit = Instance.new("UITextSizeConstraint")
+    limit.MinTextSize = 12
+    limit.MaxTextSize = 110
+    limit.Parent = number
+
+    -- Palette from the reference: ice, cyan, green, lime, gold, orange, red.
+    local stops = {
+        {0, Color3.fromRGB(235, 255, 255)},
+        {10, Color3.fromRGB(115, 250, 255)},
+        {33, Color3.fromRGB(0, 255, 95)},
+        {55, Color3.fromRGB(150, 255, 0)},
+        {78, Color3.fromRGB(255, 190, 0)},
+        {96, Color3.fromRGB(255, 90, 0)},
+        {100, Color3.fromRGB(255, 35, 20)},
+    }
+    local function meterColor(percent)
+        for i = 2, #stops do
+            local a, b = stops[i-1], stops[i]
+            if percent <= b[1] then
+                return a[2]:Lerp(b[2], math.clamp((percent-a[1])/(b[1]-a[1]), 0, 1))
+            end
+        end
+        return stops[#stops][2]
+    end
+
+    local value = Instance.new("NumberValue")
+    value.Parent = gui
+    fx.value = value
+    fx.valueConnection = value:GetPropertyChangedSignal("Value"):Connect(function()
+        local percent = math.clamp(math.floor(value.Value + 0.5), 0, 100)
+        fx.number.Text = tostring(percent) .. "%"
+        fx.number.TextColor3 = meterColor(percent)
+    end)
+
+    local sound = Instance.new("Sound")
+    sound.Name = "QuietTrigger"
+    sound.SoundId = TRIGGER_SOUND_ID
+    sound.Volume = TRIGGER_VOLUME
+    sound.Looped = false
+    sound.Parent = gui
+    fx.sound = sound
+    gui.Parent = parent
+end
+
+local function destroyFX()
+    resetFX()
+    if fx.valueConnection then fx.valueConnection:Disconnect() end
+    if fx.gui then fx.gui:Destroy() end
+    fx = {count=0, generation=fx.generation}
+end
+
+local function enableFX()
+    local ok, err = pcall(initFX)
+    if not ok or not fx.gui or not fx.gui.Parent then
+        warn("[TP Walk] Cosmetic HUD unavailable: " .. tostring(err or "PlayerGui missing"))
+        -- A partial initialization can be missing individual HUD components.
+        cancelFX()
+        if fx.valueConnection then fx.valueConnection:Disconnect() end
+        if fx.gui then fx.gui:Destroy() end
+        fx = {count=0, generation=fx.generation}
+        return false
+    end
+    return true
+end
+
+-- Regular mode starts without allocating any cosmetic GUI or sound.
+local function showActivationNotice()
+    clearActivationNotice()
+    local parent = player:FindFirstChildOfClass("PlayerGui")
+    if not parent then return end
+    local gui = Instance.new("ScreenGui")
+    fx.noticeGui = gui
+    gui.Name = "TPWalk_MobActivation"
+    gui.IgnoreGuiInset = true
+    gui.ResetOnSpawn = false
+    gui.DisplayOrder = 51
+
+    local label = Instance.new("TextLabel")
+    label.AnchorPoint = Vector2.new(0, 1)
+    label.Position = UDim2.new(0.035, 0, 0.94, 0)
+    label.Size = UDim2.new(0.55, 0, 0, 30)
+    label.BackgroundTransparency = 1
+    label.Font = Enum.Font.Code
+    label.TextSize = 20
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.TextColor3 = Color3.fromRGB(85, 255, 128)
+    label.TextStrokeColor3 = Color3.fromRGB(0, 24, 8)
+    label.TextStrokeTransparency = 0.25
+    label.Text = "M0B M0D3 // 0N"
+    label.Parent = gui
+    gui.Parent = parent
+
+    -- A short, finite glitch sequence, with no render or heartbeat listener.
+    local owner = fx
+    owner.noticeTask = task.defer(function()
+        local frames = {
+            {"M0B M0D3 // 0N", -5, 2, 0.15},
+            {"MOB_M#DE > ACTIVE", 4, -2, 0},
+            {"MOB MODE // ACTIVATED", -2, 0, 0.12},
+            {"MOB MODE ACTIVATED", 0, 0, 0},
+        }
+        for _, frame in ipairs(frames) do
+            if not active or not mobMode or fx ~= owner or owner.noticeGui ~= gui then return end
+            label.Text = frame[1]
+            label.Position = UDim2.new(0.035, frame[2], 0.94, frame[3])
+            label.TextTransparency = frame[4]
+            task.wait(0.055)
+        end
+        task.wait(0.58)
+        if not active or not mobMode or fx ~= owner or owner.noticeGui ~= gui then return end
+        owner.noticeTween = TweenService:Create(label,
+            TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.In),
+            {TextTransparency = 1, TextStrokeTransparency = 1,
+             Position = UDim2.new(0.035, -5, 0.94, 6)})
+        owner.noticeTween:Play()
+        task.wait(0.2)
+        if fx ~= owner or owner.noticeGui ~= gui then return end
+        owner.noticeTask = nil
+        owner.noticeTween = nil
+        owner.noticeGui = nil
+        gui:Destroy()
+    end)
+end
+
+local function toggleMobMode()
+    if mobMode then
+        mobMode = false
+        destroyFX()
+        print("[TP Walk] Regular mode. Speed unchanged. Keypad 5 restores Mob mode.")
+    else
+        mobMode = enableFX()
+        if mobMode then
+            local ok, err = pcall(showActivationNotice)
+            if not ok then
+                clearActivationNotice()
+                warn("[TP Walk] Activation notice: " .. tostring(err))
+            end
+            print("[TP Walk] Mob mode enabled. Speed unchanged.")
+        end
+    end
+end
+
+local function showBoost()
+    if not mobMode or not fx.gui or not fx.gui.Parent then return end
+    clearActivationNotice()
+    cancelFX()
+    if fx.count >= BOOSTS_PER_BURST then
+        fx.count = 0
+        fx.value.Value = 0
+    end
+    fx.count = fx.count + 1
+    local percent = math.min(100, math.floor(fx.count * 100 / BOOSTS_PER_BURST))
+    local burst = percent == 100
+    -- Repeated boosts refresh the animation without leaving stale hide tasks.
+    if not fx.gui.Enabled then
+        fx.panel.Position = HIDDEN_POSITION
+        fx.number.TextTransparency = 1
+        fx.number.TextStrokeTransparency = 1
+    end
+    fx.gui.Enabled = true
+    fx.positionTween = TweenService:Create(fx.panel,
+        TweenInfo.new(APPEAR_TIME, Enum.EasingStyle.Quart, Enum.EasingDirection.Out),
+        {Position = REST_POSITION})
+    fx.opacityTween = TweenService:Create(fx.number,
+        TweenInfo.new(APPEAR_TIME, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+        {TextTransparency = 0, TextStrokeTransparency = 0.15})
+    fx.positionTween:Play()
+    fx.opacityTween:Play()
+    fx.scale.Scale = burst and 1.18 or 1
+    fx.countTween = TweenService:Create(fx.value, TweenInfo.new(0.20, Enum.EasingStyle.Linear), {Value=percent})
+    fx.countTween:Play()
+    if burst then
+        fx.pulseTween = TweenService:Create(fx.scale, TweenInfo.new(0.34, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {Scale=1})
+        fx.pulseTween:Play()
+        if fx.sound and TRIGGER_SOUND_ID ~= "" then
+            pcall(function()
+                fx.sound:Stop()
+                fx.sound.TimePosition = 0
+                fx.sound:Play()
+            end)
+        end
+    end
+    local generation = fx.generation
+    fx.hideTask = task.delay(DISPLAY_TIME - FADE_TIME, function()
+        if fx.generation ~= generation or not fx.gui or not fx.gui.Parent then return end
+        fx.hideTask = nil
+        if fx.positionTween then fx.positionTween:Cancel() end
+        if fx.opacityTween then fx.opacityTween:Cancel() end
+        fx.positionTween = TweenService:Create(fx.panel,
+            TweenInfo.new(FADE_TIME, Enum.EasingStyle.Quad, Enum.EasingDirection.In),
+            {Position = HIDDEN_POSITION})
+        fx.opacityTween = TweenService:Create(fx.number,
+            TweenInfo.new(FADE_TIME, Enum.EasingStyle.Quad, Enum.EasingDirection.In),
+            {TextTransparency = 1, TextStrokeTransparency = 1})
+        fx.positionTween:Play()
+        fx.opacityTween:Play()
+        fx.finishTask = task.delay(FADE_TIME, function()
+            if fx.generation ~= generation or not fx.gui or not fx.gui.Parent then return end
+            fx.finishTask = nil
+            fx.gui.Enabled = false
+            if fx.sound then fx.sound:Stop() end
+        end)
+    end)
+end
+
+
 local function stop()
     if heartbeat then
         heartbeat:Disconnect()
         heartbeat = nil
     end
     speed = 0
+    resetFX()
 end
 
 function life.Unload()
@@ -40,6 +336,7 @@ function life.Unload()
     stop()
     if inputConnection then inputConnection:Disconnect(); inputConnection = nil end
     if respawnConnection then respawnConnection:Disconnect(); respawnConnection = nil end
+    destroyFX()
     if env.TPWalkKeypadLifecycle == life then env.TPWalkKeypadLifecycle = nil end
 end
 
@@ -68,14 +365,23 @@ end
 inputConnection = UserInputService.InputBegan:Connect(function(input, gp)
     if gp or not active or UserInputService:GetFocusedTextBox() then return end
     local key = input.KeyCode
-    if key == Enum.KeyCode.KeypadTwo then
+    if key == Enum.KeyCode.KeypadZero then
+        life.Unload()
+        print("[TP Walk] Unloaded. You can now load the regular version.")
+    elseif key == Enum.KeyCode.KeypadFive then
+        toggleMobMode()
+    elseif key == Enum.KeyCode.KeypadTwo then
         stop()
         print("[TP Walk] Speed reset")
     elseif changes[key] then
         speed = math.max(0, speed + changes[key])
         if speed < 0.000001 then stop() else start() end
+        if speed > 0 and mobMode then
+            local ok, err = pcall(showBoost)
+            if not ok then warn("[TP Walk] Meter: " .. tostring(err)) end
+        end
         print(string.format("[TP Walk] Added speed: %.2f (+%.2f studs/s)", speed, speed * 10))
     end
 end)
 respawnConnection = player.CharacterAdded:Connect(stop)
-print("[TP Walk] Ready. Keypad 1: +0.28; Keypad 2: reset; Keypad 3: +2.")
+print("[TP Walk] Regular mode ready. Keypad 1: +0.28; Keypad 2: reset; Keypad 3: +2; Keypad 5: regular/Mob mode; Keypad 0: unload.")
