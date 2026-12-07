@@ -6447,14 +6447,14 @@ CeleronLife.Spawn(function()
         airborneSince = nil,
         -- Short-horizon interception model. These are seconds / studs.
         predictionHorizon = 0.8,
-        tackleLead = 0.19,
+        tackleLead = 0.23,
         trackingLead = 0.10,
         fastTrackingLead = 0.14,
         jumpLead = 0.20,
         fastJumpLead = 0.36,
         fastClosingSpeed = 90,
-        fastTackleLead = 0.25,
-        aerialTackleLead = 0.13,
+        fastTackleLead = 0.29,
+        aerialTackleLead = 0.17,
         minimumAirTime = 0.06,
         groundReach = 4,
         aerialHeightMargin = 0.75, -- Require a genuinely elevated live ball.
