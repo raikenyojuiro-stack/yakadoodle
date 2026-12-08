@@ -2053,6 +2053,27 @@ function AutoCounter.PerformCounter()
         end
     end
 
+    -- NEL Isagi: Skill 1 in Flow; retain the original selection outside Flow.
+    if style == "nelisagi" and IsInFlow() then
+        if not IsSkillOnCooldown("skill1") then
+            FireUse("skill1")
+        else
+            FireDribble(AutoCounter.UseDash)
+        end
+        return
+    end
+
+    -- Regular Isagi: use the Flow-specific counter when awakened.
+    if style == "isagi" then
+        local skill = IsInFlow() and "skill1" or "skill2"
+        if not IsSkillOnCooldown(skill) then
+            FireUse(skill)
+        else
+            FireDribble(AutoCounter.UseDash)
+        end
+        return
+    end
+
     if style == "barou" then
         local char = Player.Character
         local hum = char and char:FindFirstChildOfClass("Humanoid")
