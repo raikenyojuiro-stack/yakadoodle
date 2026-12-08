@@ -10863,42 +10863,12 @@ end
 
 MoveBuff = {
     ActiveBuffs = {},
-    EligibleBuffs = {},
     ActiveDashes = {},
     RenderConn = nil,
-    AnimConn = nil,
-    StyleEpoch = 0,
-    CharacterEpoch = 0,
-    StyleAliases = {aiku2 = "aiku", masterykaiser = "kaiser", masterylorenzo = "donlorenzo"},
+    AnimConn = nil
 }
 
-function MoveBuff.StyleKey()
-    local style = Player:GetAttribute("style")
-    if type(style) ~= "string" then return nil end
-    style = style:lower()
-    return MoveBuff.StyleAliases[style] or style
-end
-
-function MoveBuff.IsEligible(buff)
-    return buff.enabled and (not buff.style or buff.style == MoveBuff.StyleKey())
-end
-
-function MoveBuff.RefreshEligible()
-    local style = MoveBuff.StyleKey()
-    table.clear(MoveBuff.EligibleBuffs)
-    for _, buff in ipairs(MoveBuff.ActiveBuffs) do
-        if buff.enabled and (not buff.style or buff.style == style) then
-            table.insert(MoveBuff.EligibleBuffs, buff)
-        end
-    end
-end
-
-AzlLife.RegisterStop(function()
-    MoveBuff.StyleEpoch = MoveBuff.StyleEpoch + 1
-    MoveBuff.CharacterEpoch = MoveBuff.CharacterEpoch + 1
-    MoveBuff.StopAll()
-    if MoveBuff.AnimConn then MoveBuff.AnimConn:Disconnect(); MoveBuff.AnimConn = nil end
-end)
+AzlLife.RegisterStop(function() MoveBuff.StopAll() end)
 function MoveBuff.StopAll()
     table.clear(MoveBuff.ActiveDashes)
     if MoveBuff.RenderConn then
@@ -10955,7 +10925,7 @@ local function updateDashes(dt)
     for i = #MoveBuff.ActiveDashes, 1, -1 do
         local dash = MoveBuff.ActiveDashes[i]
         local hrp = dash.hrp
-        if not hrp or hrp.Parent ~= Player.Character or not MoveBuff.IsEligible(dash.buff) then
+        if not hrp or not hrp.Parent then
             table.remove(MoveBuff.ActiveDashes, i)
             continue
         end
@@ -11008,19 +10978,16 @@ end
 
 local function startDash(hrp, buff, track, directionName)
     local rawDist = buff.distance or 0
-    if not MoveBuff.IsEligible(buff) or rawDist <= 0 then return end
+    if not buff.enabled or rawDist <= 0 then return end
     if AutoLineUps and (AutoLineUps.IsExecuting or AutoLineUps.Frozen) then return end
 
     local now = tick()
     if buff.lastTrigger and (now - buff.lastTrigger) < (buff.cooldown or 0.15) then return end
     buff.lastTrigger = now
 
-    local styleEpoch, characterEpoch, toggleEpoch = MoveBuff.StyleEpoch, MoveBuff.CharacterEpoch, buff.toggleEpoch
     AzlLife.Delay(buff.delay or 0, function()
-        if not hrp or hrp.Parent ~= Player.Character then return end
-        if characterEpoch ~= MoveBuff.CharacterEpoch or toggleEpoch ~= buff.toggleEpoch then return end
-        if buff.style and styleEpoch ~= MoveBuff.StyleEpoch then return end
-        if not MoveBuff.IsEligible(buff) then return end
+        if not hrp or not hrp.Parent then return end
+        if not buff.enabled then return end
         if AutoLineUps and (AutoLineUps.IsExecuting or AutoLineUps.Frozen) then return end
 
         if buff.requiresBall then
@@ -11088,8 +11055,8 @@ function MoveBuff.OnAnimationPlayed(track)
         end
     end
 
-    for _, buff in ipairs(MoveBuff.EligibleBuffs) do
-        if MoveBuff.IsEligible(buff) and (buff.distance or 0) > 0 then
+    for _, buff in ipairs(MoveBuff.ActiveBuffs) do
+        if buff.enabled and (buff.distance or 0) > 0 then
             local match = false
             local directionName = nil
 
@@ -11117,9 +11084,6 @@ function MoveBuff.OnAnimationPlayed(track)
 end
 
 function MoveBuff.SetupCharacter(char)
-    MoveBuff.CharacterEpoch = MoveBuff.CharacterEpoch + 1
-    local epoch = MoveBuff.CharacterEpoch
-    MoveBuff.StopAll()
     if MoveBuff.AnimConn then
         MoveBuff.AnimConn:Disconnect()
         MoveBuff.AnimConn = nil
@@ -11127,19 +11091,8 @@ function MoveBuff.SetupCharacter(char)
     local hum = char:WaitForChild("Humanoid", 5)
     if not hum then return end
     local animator = hum:WaitForChild("Animator", 5) or hum
-    if epoch ~= MoveBuff.CharacterEpoch or Player.Character ~= char then return end
     MoveBuff.AnimConn = AzlLife.Connect(animator.AnimationPlayed, MoveBuff.OnAnimationPlayed)
 end
-
-AzlLife.Connect(Player:GetAttributeChangedSignal("style"), function()
-    MoveBuff.StyleEpoch = MoveBuff.StyleEpoch + 1
-    -- Stop only style-specific dashes; base movement remains available.
-    for i = #MoveBuff.ActiveDashes, 1, -1 do
-        if MoveBuff.ActiveDashes[i].buff.style then table.remove(MoveBuff.ActiveDashes, i) end
-    end
-    if #MoveBuff.ActiveDashes == 0 then MoveBuff.StopAll() end
-    MoveBuff.RefreshEligible()
-end)
 
 if Player.Character then AzlLife.Spawn(MoveBuff.SetupCharacter, Player.Character) end
 AzlLife.Connect(Player.CharacterAdded, MoveBuff.SetupCharacter)
@@ -11153,8 +11106,6 @@ function MoveBuff.Create(section, config)
 
     local buff = {
         name = config.name or "Move Buff",
-        style = config.style,
-        toggleEpoch = 0,
         animIds = config.animIds or (config.animId and { config.animId } or {}),
         animId = config.animId,
         delay = config.delay or config.wait or 0,
@@ -11177,9 +11128,7 @@ function MoveBuff.Create(section, config)
         Name = buff.name,
         Default = false,
         Callback = function(v)
-            if buff.enabled ~= v then buff.toggleEpoch = buff.toggleEpoch + 1 end
             buff.enabled = v
-            MoveBuff.RefreshEligible()
             SafeNotify(buff.name .. (v and " Enabled" or " Disabled"), 2, v and "Enable" or "Disable")
         end
     })
@@ -11814,9 +11763,9 @@ do
     local IsagiSection = Library:CreateSection(IsagiCat, "Distance Increase", "left")
 
     MoveBuff.Create(IsagiSection,
-        { style = "isagi", name = "Naruhaya Footwork", animIds = { "82240286756891" }, delay = 0.33, duration = 0.45, maxDistance = 10, defaultDistance = 6 })
+        { name = "Naruhaya Footwork", animIds = { "82240286756891" }, delay = 0.33, duration = 0.45, maxDistance = 10, defaultDistance = 6 })
     MoveBuff.Create(IsagiSection,
-        { style = "isagi", name = "Reflex Shot Run Distance Increase", animIds = { "106307629508344" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { name = "Reflex Shot Run Distance Increase", animIds = { "106307629508344" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
 end
 
 do
@@ -11824,13 +11773,13 @@ do
     local ChigiriSection = Library:CreateSection(ChigiriCat, "Distance Increase", "left")
 
     MoveBuff.Create(ChigiriSection,
-        { style = "chigiri", name = "Self Pass", animIds = { "84083782378049" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { name = "Self Pass", animIds = { "84083782378049" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(ChigiriSection,
-        { style = "chigiri", name = "Non-Stop Dribble", animIds = { "105707565952027" }, delay = 0, duration = 0.5, maxDistance = 10, defaultDistance = 4 })
+        { name = "Non-Stop Dribble", animIds = { "105707565952027" }, delay = 0, duration = 0.5, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(ChigiriSection,
-        { style = "chigiri", name = "Mach Cut-In Dash", animIds = { "133945265328817", "88448030655006" }, delay = 0.625, duration = 0.15, maxDistance = 10, defaultDistance = 6, useMovement = true })
+        { name = "Mach Cut-In Dash", animIds = { "133945265328817", "88448030655006" }, delay = 0.625, duration = 0.15, maxDistance = 10, defaultDistance = 6, useMovement = true })
     MoveBuff.Create(ChigiriSection,
-        { style = "chigiri", name = "Blitz", animIds = { "87517087691471" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { name = "Blitz", animIds = { "87517087691471" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
 end
 
 do
@@ -11839,11 +11788,11 @@ do
     local BachiraInstantSection = Library:CreateSection(BachiraCat, "Instant Skills", "right")
 
     MoveBuff.Create(BachiraSection,
-        { style = "bachira", name = "Step Overs Distance Increase", animIds = { "84063609284472" }, delay = 1.275, duration = 0.15, maxDistance = 10, defaultDistance = 6, useMovement = true })
+        { name = "Step Overs Distance Increase", animIds = { "84063609284472" }, delay = 1.275, duration = 0.15, maxDistance = 10, defaultDistance = 6, useMovement = true })
     MoveBuff.Create(BachiraSection,
-        { style = "bachira", name = "Monster Trance Distance Increase", animIds = { "97921174307159" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { name = "Monster Trance Distance Increase", animIds = { "97921174307159" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(BachiraSection,
-        { style = "bachira", name = "Counter Distance Increase", animIds = { "139469489709120" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { name = "Counter Distance Increase", animIds = { "139469489709120" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
 
     local BachiraInstantSkills = {
         { name = "Instant Monster Leap", style = "bachira", skillName = "Tspecialer", playAnimId = "76587445975710", requireFlowDrop = false, kickPower = 29, kickFromLook = true, key = Enum.KeyCode.Y },
@@ -11872,7 +11821,7 @@ do
     local NagiInstantSection = Library:CreateSection(NagiCat, "Instant Skills", "right")
 
     MoveBuff.Create(NagiSection,
-        { style = "nagi", name = "Control Ground Distance Increase", animIds = { "77370115011368" }, delay = 0.1, duration = 0.3, maxDistance = 10, defaultDistance = 4 })
+        { name = "Control Ground Distance Increase", animIds = { "77370115011368" }, delay = 0.1, duration = 0.3, maxDistance = 10, defaultDistance = 4 })
 
     local NagiInstantSkills = {
         { name = "Instant Heavy Variant", style = "nagi", skillName = "Tspecialer", playAnimId = "76587445975710", blockAnimIds = { "130372168910538" }, kickPower = 24, kickVector = Vector3.new(0, 1, 0), key = Enum.KeyCode.V },
@@ -11889,7 +11838,7 @@ do
     local ShidouMacroSection = Library:CreateSection(ShidouCat, "Formless Macro", "right")
 
     MoveBuff.Create(ShidouSection,
-        { style = "shidou", name = "Draconic Rush Distance Increase", animIds = { "95359966795185" }, delay = 0.175, duration = 0.625, maxDistance = 10, defaultDistance = 5 })
+        { name = "Draconic Rush Distance Increase", animIds = { "95359966795185" }, delay = 0.175, duration = 0.625, maxDistance = 10, defaultDistance = 5 })
 
     local ShidouInstantSkills = {
         { name = "Instant Big Bang Drive", style = "shidou", skillName = "skill4", playAnimId = "76587445975710", blockAnimIds = { "132876424584395" }, kickPower = 24, kickVector = Vector3.new(0, 1, 0), key = Enum.KeyCode.V },
@@ -12078,15 +12027,15 @@ do
     local KuronaSection = Library:CreateSection(KuronaCat, "Distance Increase", "left")
 
     MoveBuff.Create(KuronaSection,
-        { style = "kurona", name = "Close Quarter Dribble Distance Increase", animIds = { "94171465685487" }, delay = 0.18, duration = 2.25, maxDistance = 10, defaultDistance = 5, useMovement = true })
+        { name = "Close Quarter Dribble Distance Increase", animIds = { "94171465685487" }, delay = 0.18, duration = 2.25, maxDistance = 10, defaultDistance = 5, useMovement = true })
     MoveBuff.Create(KuronaSection,
-        { style = "kurona", name = "Go-Go! Distance Increase", animIds = { "111297568709238" }, delay = 0.55, duration = 0.35, maxDistance = 10, defaultDistance = 4 })
+        { name = "Go-Go! Distance Increase", animIds = { "111297568709238" }, delay = 0.55, duration = 0.35, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(KuronaSection,
-        { style = "kurona", name = "Fetch Distance Increase", animIds = { "110734304480469" }, delay = 0.125, duration = 0.525, maxDistance = 10, defaultDistance = 4 })
+        { name = "Fetch Distance Increase", animIds = { "110734304480469" }, delay = 0.125, duration = 0.525, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(KuronaSection,
-        { style = "kurona", name = "Guard Dog Distance Increase", animIds = { "111439544531399" }, delay = 0.1, duration = 0.35, maxDistance = 10, defaultDistance = 4 })
+        { name = "Guard Dog Distance Increase", animIds = { "111439544531399" }, delay = 0.1, duration = 0.35, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(KuronaSection,
-        { style = "kurona", name = "Speedy Turn Distance Increase", animIds = { "109145068926350" }, delay = 0.05, duration = 0.7, maxDistance = 10, defaultDistance = 5 })
+        { name = "Speedy Turn Distance Increase", animIds = { "109145068926350" }, delay = 0.05, duration = 0.7, maxDistance = 10, defaultDistance = 5 })
 end
 
 do
@@ -12105,9 +12054,9 @@ do
     })
 
     MoveBuff.Create(KiyoraSection,
-        { style = "kiyora", name = "Dance Battle Distance Increase", animIds = { "95483906118039" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { name = "Dance Battle Distance Increase", animIds = { "95483906118039" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(KiyoraSection,
-        { style = "kiyora", name = "Twister Pass Steal Distance Increase", animIds = { "80730958176662" }, delay = 0.4, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { name = "Twister Pass Steal Distance Increase", animIds = { "80730958176662" }, delay = 0.4, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
 
     TrapHelper.Create(KiyoraTrapSection, { name = "Kiyora", animId = "101043441232233" })
 end
@@ -12118,11 +12067,11 @@ do
     local OtoyaInstantSection = Library:CreateSection(OtoyaCat, "Instant Skills", "right")
 
     MoveBuff.Create(OtoyaSection,
-        { style = "otoya", name = "Kusarigama Slash Distance Increase", animIds = { "84772583028665" }, delay = 0, duration = 0.55, maxDistance = 10, defaultDistance = 4 })
+        { name = "Kusarigama Slash Distance Increase", animIds = { "84772583028665" }, delay = 0, duration = 0.55, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(OtoyaSection,
-        { style = "otoya", name = "Stealthy Steps Distance Increase", animIds = { "83067604549127" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { name = "Stealthy Steps Distance Increase", animIds = { "83067604549127" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(OtoyaSection,
-        { style = "otoya", name = "Shadow Step Distance Increase", animIds = { "133810381664491", "139230259021390" }, delay = 0, duration = 0.3, maxDistance = 10, defaultDistance = 4 })
+        { name = "Shadow Step Distance Increase", animIds = { "133810381664491", "139230259021390" }, delay = 0, duration = 0.3, maxDistance = 10, defaultDistance = 4 })
 
     for _, cfg in ipairs({
         { name = "Instant Center Of The World", style = "otoya", skillName = "skill5", playAnimId = "76587445975710", playerRadius = 40, blockOnce = false, kickPower = 24, kickVector = Vector3.new(0, 1, 0), key = Enum.KeyCode.V },
@@ -12229,9 +12178,9 @@ do
     local KunigamiInstantSection = Library:CreateSection(KunigamiCat, "Instant Skills", "right")
 
     MoveBuff.Create(KunigamiSection,
-        { style = "kunigami", name = "Hero's Instinct Distance Increase", animIds = { "82417661349987" }, delay = 0.33, duration = 1.25, maxDistance = 15, defaultDistance = 6 })
+        { name = "Hero's Instinct Distance Increase", animIds = { "82417661349987" }, delay = 0.33, duration = 1.25, maxDistance = 15, defaultDistance = 6 })
     MoveBuff.Create(KunigamiSection,
-        { style = "kunigami", name = "Heroic Clash Distance Increase", animIds = { "101568232677122" }, delay = 0, duration = 0.5, maxDistance = 10, defaultDistance = 4, useMovement = true })
+        { name = "Heroic Clash Distance Increase", animIds = { "101568232677122" }, delay = 0, duration = 0.5, maxDistance = 10, defaultDistance = 4, useMovement = true })
 
     local KunigamiInstantSkills = {
         { name = "Instant Demon's Contract", style = "kunigami", skillName = "skill5", playAnimId = "76587445975710", enemyRadius = 50, blockOnce = false, kickPower = 24, kickVector = Vector3.new(0, 1, 0), key = Enum.KeyCode.V },
@@ -12594,7 +12543,7 @@ do
     local YukimiyaCat = Window:CreateCategory(PlayerTab, "Yukimiya")
     local YukimiyaSection = Library:CreateSection(YukimiyaCat, "Distance Increase", "left")
 
-    MoveBuff.Create(YukimiyaSection, { style = "yukimiya",
+    MoveBuff.Create(YukimiyaSection, {
         name = "Razor Break Distance Increase",
         animIds = {
             ["131681055843039"] = "Front",
@@ -12615,13 +12564,13 @@ do
         isDirectional = true
     })
     MoveBuff.Create(YukimiyaSection,
-        { style = "yukimiya", name = "Drag Scissors Distance Increase", animIds = { "87853371514282", "71217538180364" }, delay = 0.2, duration = 1.0, maxDistance = 10, defaultDistance = 4, useMovement = true })
+        { name = "Drag Scissors Distance Increase", animIds = { "87853371514282", "71217538180364" }, delay = 0.2, duration = 1.0, maxDistance = 10, defaultDistance = 4, useMovement = true })
     MoveBuff.Create(YukimiyaSection,
-        { style = "yukimiya", name = "Counter Distance Increase", animIds = { "93881520867340", "133198924811958" }, delay = 0.4, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
+        { name = "Counter Distance Increase", animIds = { "93881520867340", "133198924811958" }, delay = 0.4, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
     MoveBuff.Create(YukimiyaSection,
-        { style = "yukimiya", name = "Lane Splitter Distance Increase", animIds = { "126021811944208" }, delay = 0.4, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
+        { name = "Lane Splitter Distance Increase", animIds = { "126021811944208" }, delay = 0.4, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
     MoveBuff.Create(YukimiyaSection,
-        { style = "yukimiya", name = "Full Breakthrough Distance Increase", animIds = { "96872849167773", "97563821982092", "105545130257223", "134599636818066" }, delay = 0.4, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
+        { name = "Full Breakthrough Distance Increase", animIds = { "96872849167773", "97563821982092", "105545130257223", "134599636818066" }, delay = 0.4, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
 
     local YukimiyaChainSection = Library:CreateSection(YukimiyaCat, "Awakening Chain", "right")
     local YukiChain = {
@@ -12961,11 +12910,11 @@ do
     local BarouSection = Library:CreateSection(BarouCat, "Distance Increase", "left")
 
     MoveBuff.Create(BarouSection,
-        { style = "barou", name = "King's Path Distance Increase", animIds = { "73560885704292" }, delay = 0.4, duration = 1.175, maxDistance = 15, defaultDistance = 6 })
+        { name = "King's Path Distance Increase", animIds = { "73560885704292" }, delay = 0.4, duration = 1.175, maxDistance = 15, defaultDistance = 6 })
     MoveBuff.Create(BarouSection,
-        { style = "barou", name = "Chop Dribble Distance Increase", animIds = { "78306683522961", "108343574100752" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
+        { name = "Chop Dribble Distance Increase", animIds = { "78306683522961", "108343574100752" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
     MoveBuff.Create(BarouSection,
-        { style = "barou", name = "Devour Distance Increase", animIds = { "117921992582675" }, delay = 0.2, maxDistance = 10, defaultDistance = 4, isUnlimited = true, speed = 150 })
+        { name = "Devour Distance Increase", animIds = { "117921992582675" }, delay = 0.2, maxDistance = 10, defaultDistance = 4, isUnlimited = true, speed = 150 })
 end
 
 do
@@ -12975,13 +12924,13 @@ do
     local KarasuAimbotSection = Library:CreateSection(KarasuCat, "Aimbots", "right")
 
     MoveBuff.Create(KarasuSection,
-        { style = "karasu", name = "Corvine Feint Distance Increase", animIds = { "79459013513539" }, delay = 1.1, duration = 0.4, maxDistance = 10, defaultDistance = 5 })
+        { name = "Corvine Feint Distance Increase", animIds = { "79459013513539" }, delay = 1.1, duration = 0.4, maxDistance = 10, defaultDistance = 5 })
     MoveBuff.Create(KarasuSection,
-        { style = "karasu", name = "Corvine Feint Clash Distance Increase", animIds = { "114866946968143" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { name = "Corvine Feint Clash Distance Increase", animIds = { "114866946968143" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(KarasuSection,
-        { style = "karasu", name = "Silent Steal Distance Increase", animIds = { "89782964116671" }, delay = 0.1, duration = 0.55, maxDistance = 10, defaultDistance = 4 })
+        { name = "Silent Steal Distance Increase", animIds = { "89782964116671" }, delay = 0.1, duration = 0.55, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(KarasuSection,
-        { style = "karasu", name = "Wing Arm Block Land Distance Increase", animIds = { "123994829903056" }, delay = 0.8, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { name = "Wing Arm Block Land Distance Increase", animIds = { "123994829903056" }, delay = 0.8, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
 
     for _, cfg in ipairs({
         { name = "Instant Dive-Bomb Assault", style = "karasu", skillName = "skill3", playAnimId = "76587445975710", blockOnce = false, kickPower = 24, kickVector = Vector3.new(0, 1, 0), key = Enum.KeyCode.V },
@@ -13501,11 +13450,11 @@ do
     TrapHelper.Create(AikuTrapSection, { name = "Aiku", animId = "116422938520670" })
 
     MoveBuff.Create(AikuSection,
-        { style = "aiku", name = "Reflex Tackle Distance Increase", animIds = { "113088324958896" }, delay = 0, duration = 0.2, maxDistance = 10, defaultDistance = 4 })
+        { name = "Reflex Tackle Distance Increase", animIds = { "113088324958896" }, delay = 0, duration = 0.2, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(AikuSection,
-        { style = "aiku", name = "Serpent's Sway Off Ball Distance Increase", animIds = { "112312116169687" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { name = "Serpent's Sway Off Ball Distance Increase", animIds = { "112312116169687" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(AikuSection,
-        { style = "aiku", name = "Snake's Grasp Distance Increase", animIds = { "130345228612384" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { name = "Snake's Grasp Distance Increase", animIds = { "130345228612384" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
 
     local VenomTrapHeight = { value = 5, minBallHeight = 15 }
     Library:CreateSlider(AikuSection, {
@@ -13517,7 +13466,7 @@ do
         Suffix = "",
         Callback = function(v) VenomTrapHeight.value = v end
     })
-    MoveBuff.Create(AikuSection, { style = "aiku",
+    MoveBuff.Create(AikuSection, {
         name = "Venom Trap Distance Increase",
         animIds = { "116422938520670" },
         delay = 0,
@@ -13535,9 +13484,9 @@ do
         end
     })
     MoveBuff.Create(AikuSection,
-        { style = "aiku", name = "Serpent's Sway Distance Increase", animIds = { "93382093981195", "71920366343806" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
+        { name = "Serpent's Sway Distance Increase", animIds = { "93382093981195", "71920366343806" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
     MoveBuff.Create(AikuSection,
-        { style = "aiku", name = "Aiku Run Flow Distance Increase", animIds = { "119774966094217" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { name = "Aiku Run Flow Distance Increase", animIds = { "119774966094217" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
 
 
     local VenomTrap
@@ -14034,15 +13983,15 @@ do
     local SaeOSTSection = Library:CreateSection(SaeCat, "OST", "right")
 
     MoveBuff.Create(SaeSection,
-        { style = "sae", name = "Beautiful Destruction Forward", animIds = { "83467654630220", "132788854309681", "138985718053619" }, delay = 0, duration = 0.3, maxDistance = 10, defaultDistance = 4 })
+        { name = "Beautiful Destruction Forward", animIds = { "83467654630220", "132788854309681", "138985718053619" }, delay = 0, duration = 0.3, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(SaeSection,
-        { style = "sae", name = "Beautiful Destruction Side", animIds = { "77926234700416" }, delay = 0.85, duration = 0.2, maxDistance = 10, defaultDistance = 4 })
+        { name = "Beautiful Destruction Side", animIds = { "77926234700416" }, delay = 0.85, duration = 0.2, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(SaeSection,
-        { style = "sae", name = "Rabona Nutmeg Distance Increase", animIds = { "73266865968554" }, delay = 0.05, duration = 0.25, maxDistance = 10, defaultDistance = 4 })
+        { name = "Rabona Nutmeg Distance Increase", animIds = { "73266865968554" }, delay = 0.05, duration = 0.25, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(SaeSection,
-        { style = "sae", name = "Magical Turn Distance Increase", animIds = { "72549924871994" }, delay = 0.3, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
+        { name = "Magical Turn Distance Increase", animIds = { "72549924871994" }, delay = 0.3, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
     MoveBuff.Create(SaeSection,
-        { style = "sae", name = "Counter Distance Increase", animIds = { "88690614253524" }, delay = 1.0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { name = "Counter Distance Increase", animIds = { "88690614253524" }, delay = 1.0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
 
     local SaeInstantSkills = {
         { name = "Instant Drive Shot Variant", style = "sae", skillName = "skill3", playAnimId = "76587445975710", blockAnimIds = { "83477287588669" }, requireLastAwaken = true, kickPower = 24, kickVector = Vector3.new(0, 1, 0), key = Enum.KeyCode.V },
@@ -14473,13 +14422,13 @@ do
     local ReoInstantSection = Library:CreateSection(ReoCat, "Instant Skills", "right")
 
     MoveBuff.Create(ReoSection,
-        { style = "reo", name = "Twin Steps Distance Increase", animIds = { "106299517516303" }, delay = 1.75, duration = 0.15, maxDistance = 10, defaultDistance = 5, useMovement = true })
+        { name = "Twin Steps Distance Increase", animIds = { "106299517516303" }, delay = 1.75, duration = 0.15, maxDistance = 10, defaultDistance = 5, useMovement = true })
     MoveBuff.Create(ReoSection,
-        { style = "reo", name = "Doberman Press Distance Increase", animIds = { "131986477806061" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { name = "Doberman Press Distance Increase", animIds = { "131986477806061" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(ReoSection,
-        { style = "reo", name = "Counter Distance Increase", animIds = { "91010279634862" }, delay = 1.6, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { name = "Counter Distance Increase", animIds = { "91010279634862" }, delay = 1.6, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(ReoSection,
-        { style = "reo", name = "Metavision Run Distance Increase", animIds = { "98607356585505" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { name = "Metavision Run Distance Increase", animIds = { "98607356585505" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
 
     local ReoInstantSkills = {
         { name = "Instant Chameleon Volley", style = "reo", skillName = "skill5", toolSlot = "skill5", toolText = "Chameleon Volley", enemyRadius = 50, playAnimId = "76587445975710", blockAnimIds = { "127577513196952" }, kickPower = 24, kickVector = Vector3.new(0, 1, 0), key = Enum.KeyCode.V },
@@ -14497,9 +14446,9 @@ do
     TrapHelper.Create(DonLorenzoTrapSection, { name = "Don Lorenzo", animId = "90734196141468" })
 
     MoveBuff.Create(DonLorenzoSection,
-        { style = "donlorenzo", name = "Zombie Dribble Distance Increase", animIds = { "102294508090597" }, delay = 0.15, duration = 1.7, maxDistance = 15, defaultDistance = 6 })
+        { name = "Zombie Dribble Distance Increase", animIds = { "102294508090597" }, delay = 0.15, duration = 1.7, maxDistance = 15, defaultDistance = 6 })
     MoveBuff.Create(DonLorenzoSection,
-        { style = "donlorenzo", name = "Defensive Stance Distance Increase", animIds = { "79800224209188", "89915301440000" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
+        { name = "Defensive Stance Distance Increase", animIds = { "79800224209188", "89915301440000" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
 
     local HorrificInterceptHeight = { value = 7, minBallHeight = 15 }
     Library:CreateSlider(DonLorenzoSection, {
@@ -14512,7 +14461,7 @@ do
         Callback = function(v) HorrificInterceptHeight.value = v end
     })
 
-    MoveBuff.Create(DonLorenzoSection, { style = "donlorenzo",
+    MoveBuff.Create(DonLorenzoSection, {
         name = "Horrific Intercept Distance Increase",
         animIds = { "90734196141468" },
         delay = 0,
@@ -14531,11 +14480,11 @@ do
     })
 
     MoveBuff.Create(DonLorenzoSection,
-        { style = "donlorenzo", name = "Zombie Walk Distance Increase", animIds = { "133733511838098" }, delay = 0.7, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { name = "Zombie Walk Distance Increase", animIds = { "133733511838098" }, delay = 0.7, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(DonLorenzoSection,
-        { style = "donlorenzo", name = "Dribble Land Distance Increase", animIds = { "77512595429495" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { name = "Dribble Land Distance Increase", animIds = { "77512595429495" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(DonLorenzoSection,
-        { style = "donlorenzo", name = "Counter Distance Increase", animIds = { "126033682871844" }, delay = 0.8, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { name = "Counter Distance Increase", animIds = { "126033682871844" }, delay = 0.8, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
 
     local AutoDefense
     AutoDefense = {
@@ -14880,9 +14829,9 @@ do
     local RinInstantSection = Library:CreateSection(RinCat, "Instant Skills", "right")
 
     MoveBuff.Create(RinSection,
-        { style = "rin", name = "Occlusion Break Distance Increase", animIds = { "116181317759538" }, delay = 0.2, duration = 1.0, maxDistance = 15, defaultDistance = 6 })
+        { name = "Occlusion Break Distance Increase", animIds = { "116181317759538" }, delay = 0.2, duration = 1.0, maxDistance = 15, defaultDistance = 6 })
     MoveBuff.Create(RinSection,
-        { style = "rin", name = "Fake Shot Distance Increase", animIds = { "116367146157633" }, delay = 0.8, duration = 0.4, maxDistance = 10, defaultDistance = 4, stopAnimIds = { "72384842123850" } })
+        { name = "Fake Shot Distance Increase", animIds = { "116367146157633" }, delay = 0.8, duration = 0.4, maxDistance = 10, defaultDistance = 4, stopAnimIds = { "72384842123850" } })
 
     local RinInstantSkills = {
         { name = "Instant Curve Shot Variant", style = "rin", skillName = "skill3", playAnimId = "76587445975710", enemyRadius = 50, kickPower = 24, kickVector = Vector3.new(0, 1, 0), key = Enum.KeyCode.V },
@@ -15060,11 +15009,11 @@ do
     local KaiserSection = Library:CreateSection(KaiserCat, "Distance Increase", "left")
 
     MoveBuff.Create(KaiserSection,
-        { style = "kaiser", name = "Emperors Path Distance Increase", animIds = { "110660551661470", "95710141714520" }, delay = 0.15, duration = 0.55, maxDistance = 10, defaultDistance = 5, useMovement = true })
+        { name = "Emperors Path Distance Increase", animIds = { "110660551661470", "95710141714520" }, delay = 0.15, duration = 0.55, maxDistance = 10, defaultDistance = 5, useMovement = true })
     MoveBuff.Create(KaiserSection,
-        { style = "kaiser", name = "Imperial Break Distance Increase", animIds = { "98170073378390" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { name = "Imperial Break Distance Increase", animIds = { "98170073378390" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(KaiserSection,
-        { style = "kaiser", name = "Restriction Charge Distance Increase", animIds = { "87538177157625", "77001258605541" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
+        { name = "Restriction Charge Distance Increase", animIds = { "87538177157625", "77001258605541" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
 
     local KaiserVolleySection = Library:CreateSection(KaiserCat, "Auto Volley", "right")
     local KaiserAutoVolley
@@ -15242,7 +15191,7 @@ do
     local GagamaruSection = Library:CreateSection(GagamaruCat, "Distance Increase", "left")
     local GagamaruFlowSection = Library:CreateSection(GagamaruCat, "Auto Flow Moves", "right")
 
-    MoveBuff.Create(GagamaruSection, { style = "gagamaru",
+    MoveBuff.Create(GagamaruSection, {
         name = "Scorpion Distance Increase",
         animIds = { "126121761510176" },
         delay = 0.1,
@@ -15252,7 +15201,7 @@ do
         useMovement = true,
     })
 
-    MoveBuff.Create(GagamaruSection, { style = "gagamaru",
+    MoveBuff.Create(GagamaruSection, {
         name = "Diving Header Distance Increase",
         animIds = { "91506202951715" },
         delay = 0.1,
@@ -15325,10 +15274,10 @@ do
     local NelIsagiTrapSection = Library:CreateSection(NelIsagiCat, "Trap Helper", "left")
     TrapHelper.Create(NelIsagiTrapSection, { name = "Nel Isagi", animId = "111091327490255" })
     MoveBuff.Create(NelIsagiSection,
-        { style = "nelisagi", name = "Raumdeuter Distance Increase", animIds = { "81582265162782" }, delay = 0.1, duration = 0.55, maxDistance = 10, defaultDistance = 5 })
+        { name = "Raumdeuter Distance Increase", animIds = { "81582265162782" }, delay = 0.1, duration = 0.55, maxDistance = 10, defaultDistance = 5 })
 
     MoveBuff.Create(NelIsagiSection,
-        { style = "nelisagi", name = "Meta-Burst-Point Steal Distance Increase", animIds = { "107502555664359" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { name = "Meta-Burst-Point Steal Distance Increase", animIds = { "107502555664359" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
 
     local MetaBurstTrapHeight = { value = 5, minBallHeight = 15 }
     Library:CreateSlider(NelIsagiSection, {
@@ -15341,7 +15290,7 @@ do
         Callback = function(v) MetaBurstTrapHeight.value = v end
     })
 
-    MoveBuff.Create(NelIsagiSection, { style = "nelisagi",
+    MoveBuff.Create(NelIsagiSection, {
         name = "Meta-Burst-Point Trap Distance Increase",
         animIds = { "111091327490255" },
         delay = 0,
@@ -15360,7 +15309,7 @@ do
     })
 
     MoveBuff.Create(NelIsagiSection,
-        { style = "nelisagi", name = "Counter Distance Increase", animIds = { "127318371971354" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+        { name = "Counter Distance Increase", animIds = { "127318371971354" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
 
     local NelIsagiInstantSkills = {
         { name = "Instant Two Gun Volley", style = "nelisagi", skillName = "skill5", playAnimId = "76587445975710", blockAnimIds = { "116783590202845" }, enemyRadius = 40, kickPower = 24, kickVector = Vector3.new(0, 1, 0), key = Enum.KeyCode.V },
@@ -15811,11 +15760,11 @@ do
     local HioriPredictSection = Library:CreateSection(HioriCat, "Animation Predict", "right")
 
     MoveBuff.Create(HioriSection,
-        { style = "hiori", name = "Glacial Cut Distance Increase", animIds = { "116769918041530" }, delay = 0.425, duration = 0.5, maxDistance = 10, defaultDistance = 5 })
+        { name = "Glacial Cut Distance Increase", animIds = { "116769918041530" }, delay = 0.425, duration = 0.5, maxDistance = 10, defaultDistance = 5 })
     MoveBuff.Create(HioriSection,
-        { style = "hiori", name = "Glacial Cut Directional Distance Increase", animIds = { "126660944970058", "80537494389388" }, delay = 0.425, duration = 0.5, maxDistance = 10, defaultDistance = 5, useMovement = true })
+        { name = "Glacial Cut Directional Distance Increase", animIds = { "126660944970058", "80537494389388" }, delay = 0.425, duration = 0.5, maxDistance = 10, defaultDistance = 5, useMovement = true })
     MoveBuff.Create(HioriSection,
-        { style = "hiori", name = "Counter Distance Increase", animIds = { "130243864962113" }, delay = 0.4, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
+        { name = "Counter Distance Increase", animIds = { "130243864962113" }, delay = 0.4, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
 
     local FrostGuard
     FrostGuard = {
