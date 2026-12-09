@@ -140,6 +140,7 @@ local AzlLife = (function()
             if not ok then failures += 1; warn("[Azl] Cleanup: " .. tostring(err)) end
         end
         pcall(function() game:GetService("RunService"):UnbindFromRenderStep("AzlLineupCamera") end)
+        pcall(function() game:GetService("RunService"):UnbindFromRenderStep("AzlTackleAim") end)
         pcall(function() game:GetService("ContextActionService"):UnbindAction("AzlLineupBodyShift") end)
         for _, hook in ipairs(life.Hooks) do pcall(hook) end
         for track in pairs(life.Tracks) do pcall(function() track:Stop(0); track:Destroy() end) end
@@ -10502,6 +10503,86 @@ Library:CreateToggle(NameProtectSection, {
 local SkillAimbot = {}
 SkillAimbot.Instances = {}
 
+-- Body aiming owns only the local humanoid rotation setting while active.
+function SkillAimbot.ReleaseBody(data)
+    local hum = data.bodyHumanoid
+    if hum and hum.Parent then
+        if AutoLineUps and AutoLineUps.Frozen and AutoLineUps.BodyHumanoid == hum then
+            -- Transfer the original setting to the lineup's existing cleanup.
+            if AutoLineUps.OriginalAutoRotate == false then
+                AutoLineUps.OriginalAutoRotate = data.bodyAutoRotate
+            end
+        else
+            hum.AutoRotate = data.bodyAutoRotate
+        end
+    end
+    data.bodyHumanoid, data.bodyAutoRotate, data.bodyFacing = nil, nil, nil
+end
+
+function SkillAimbot.FaceBody(data, targetPos, alpha)
+    local char = Player.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not hum or not root or hum.Health <= 0 or root.Anchored or (AutoLineUps and AutoLineUps.Frozen) then
+        SkillAimbot.ReleaseBody(data)
+        return
+    end
+    if data.bodyHumanoid ~= hum then
+        SkillAimbot.ReleaseBody(data)
+        -- Shift lock may already own rotation. Save the exact setting and
+        -- restore it when tackle aiming ends, even if it was false.
+        data.bodyHumanoid, data.bodyAutoRotate = hum, hum.AutoRotate
+    end
+    local pos = root.Position
+    local flat = Vector3.new(targetPos.X - pos.X, 0, targetPos.Z - pos.Z)
+    if flat.Magnitude < 0.001 then SkillAimbot.ReleaseBody(data); return end
+    hum.AutoRotate = false
+    local goal = CFrame.lookAt(pos, pos + flat)
+    -- Do not restart interpolation from the camera-facing pose if shift lock
+    -- overwrites it between renders. Preserve only yaw, never old position.
+    local from = data.bodyFacing and CFrame.lookAt(pos, pos + data.bodyFacing) or root.CFrame
+    local pose = alpha and from:Lerp(goal, alpha) or goal
+    root.CFrame = pose
+    data.bodyFacing = pose.LookVector
+end
+
+do
+    local function asPart(obj)
+        if not obj or not obj.Parent then return nil end
+        if obj:IsA("BasePart") then return obj end
+        if obj:IsA("Model") then
+            return obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart", true)
+        end
+        return nil
+    end
+    function SkillAimbot.GetBallPart()
+        local rs = ReplicatedStorage:FindFirstChild("workspace")
+        local h = rs and rs:FindFirstChild("ballHolder")
+        local holder = h and h:IsA("ObjectValue") and h.Value
+        if holder then
+            if holder:IsA("Player") then holder = holder.Character end
+            if holder == Player.Character or (holder and holder.Name == Player.Name) then return nil end
+            if holder then
+                local part = asPart(holder:FindFirstChild("Ball")) or asPart(holder:FindFirstChild("AlternateBallRig"))
+                    or asPart(holder:FindFirstChild("HumanoidRootPart"))
+                if part then return part end
+            end
+        end
+        local terrain = Workspace:FindFirstChild("Terrain")
+        local free = asPart(terrain and terrain:FindFirstChild("Ball")) or asPart(Workspace:FindFirstChild("Ball"))
+        if free then return free end
+        local chars = Workspace:FindFirstChild("characters")
+        if chars then
+            for _, model in ipairs(chars:GetChildren()) do
+                if model.Name ~= Player.Name then
+                    local part = asPart(model:FindFirstChild("Ball")) or asPart(model:FindFirstChild("AlternateBallRig"))
+                    if part then return part end
+                end
+            end
+        end
+    end
+end
+
 function SkillAimbot.GetClosestEnemy(maxDist, requireBall)
     local localRoot = Player.Character and Player.Character:FindFirstChild("HumanoidRootPart")
     if not localRoot then return nil end
@@ -10538,6 +10619,8 @@ function SkillAimbot.Create(section, config)
         requireBall = config.requireBall or false,
         delay = config.delay or 0,
         hasPrediction = config.hasPrediction or false,
+        aimMode = config.bodyMode and "Body" or "Camera",
+        targetMode = "Ball Carrier",
         usePrediction = true,
         prediction = 0.5,
         smoothness = 0.5,
@@ -10558,6 +10641,16 @@ function SkillAimbot.Create(section, config)
         return false
     end
 
+    local function UpdateBallTarget()
+        local target = not HasBall(Player.Name) and SkillAimbot.GetBallPart() or nil
+        if target ~= data.ballTarget then
+            data.ballTarget = target
+            data.oldPos = target and target.Position or Vector3.zero
+            data.velocity = Vector3.zero
+        end
+        return target
+    end
+
     local function AimTick()
         if not data.aiming then
             if data.connections.aim then
@@ -10566,7 +10659,24 @@ function SkillAimbot.Create(section, config)
             end
             return
         end
-        if not data.currentTarget or not data.currentTarget.Character or (data.requireBall and not HasBall(data.currentTarget.Name)) then
+        local ballMode = config.bodyMode and data.targetMode == "Ball"
+        local directBallLock = ballMode and data.aimMode == "Body"
+        if config.bodyMode and (not Player.Character or (AutoLineUps and (AutoLineUps.Frozen or AutoLineUps.LateShot or (not directBallLock and AutoLineUps.CurrentPoint)))) then
+            SkillAimbot.ReleaseBody(data)
+            return
+        end
+        -- Match the original Follow Ball: rigidly face the actual ball, not a
+        -- predicted position. Only this tackle's active render binding calls it.
+        if directBallLock then
+            local target = data.ballTarget
+            if target and target.Parent and not HasBall(Player.Name) then
+                SkillAimbot.FaceBody(data, target.Position)
+            else
+                SkillAimbot.ReleaseBody(data)
+            end
+            return
+        end
+        if not ballMode and (not data.currentTarget or not data.currentTarget.Character or (data.requireBall and not HasBall(data.currentTarget.Name))) then
             data.currentTarget = SkillAimbot.GetClosestEnemy(data.maxDistance, data.requireBall)
             if data.currentTarget and data.currentTarget.Character then
                 local root = data.currentTarget.Character:FindFirstChild("HumanoidRootPart") or
@@ -10574,8 +10684,23 @@ function SkillAimbot.Create(section, config)
                 if root then data.oldPos = root.Position end
             end
         end
-        local targetPart = data.currentTarget and data.currentTarget.Character and
-            (data.currentTarget.Character:FindFirstChild("HumanoidRootPart") or data.currentTarget.Character.PrimaryPart)
+        local targetPart
+        if ballMode then
+            targetPart = data.ballTarget
+            if targetPart and not targetPart.Parent then targetPart = nil end
+        else
+            targetPart = data.currentTarget and data.currentTarget.Character and
+                (data.currentTarget.Character:FindFirstChild("HumanoidRootPart") or data.currentTarget.Character.PrimaryPart)
+        end
+        if targetPart and config.bodyMode and data.aimMode == "Body" then
+            local targetPos = targetPart.Position
+            if data.hasPrediction and data.usePrediction then
+                targetPos = targetPos + data.velocity * data.prediction
+            end
+            SkillAimbot.FaceBody(data, targetPos, data.hasPrediction and data.usePrediction and data.smoothness or nil)
+            return
+        end
+        if config.bodyMode then SkillAimbot.ReleaseBody(data) end
         if targetPart then
             local cam = Workspace.CurrentCamera
             if cam then
@@ -10594,6 +10719,19 @@ function SkillAimbot.Create(section, config)
     end
 
     local function HeartbeatUpdate(dt)
+        if config.bodyMode and data.targetMode == "Ball" then
+            if not data.aiming then return end
+            local target = UpdateBallTarget()
+            -- Direct body lock has no use for a velocity estimate.
+            if data.aimMode == "Body" then return end
+            if target and dt > 0 then
+                local pos = target.Position
+                local vel = (pos - data.oldPos) / dt
+                data.velocity = data.velocity:Lerp(vel, 0.4)
+                data.oldPos = pos
+            end
+            return
+        end
         if data.aiming and data.currentTarget and data.currentTarget.Character then
             local root = data.currentTarget.Character:FindFirstChild("HumanoidRootPart") or
                 data.currentTarget.Character.PrimaryPart
@@ -10612,22 +10750,40 @@ function SkillAimbot.Create(section, config)
     local function StartAiming()
         if data.aiming then return end
         data.aiming = true
-        data.currentTarget = SkillAimbot.GetClosestEnemy(data.maxDistance, data.requireBall)
-        if data.currentTarget and data.currentTarget.Character then
-            local root = data.currentTarget.Character:FindFirstChild("HumanoidRootPart") or
-                data.currentTarget.Character.PrimaryPart
-            if root then data.oldPos = root.Position end
+        if config.bodyMode and data.targetMode == "Ball" then
+            UpdateBallTarget()
+        else
+            data.currentTarget = SkillAimbot.GetClosestEnemy(data.maxDistance, data.requireBall)
+            if data.currentTarget and data.currentTarget.Character then
+                local root = data.currentTarget.Character:FindFirstChild("HumanoidRootPart") or
+                    data.currentTarget.Character.PrimaryPart
+                if root then data.oldPos = root.Position end
+            end
         end
         data.velocity = Vector3.new(0, 0, 0)
         if data.connections.aim then data.connections.aim:Disconnect() end
-        data.connections.aim = AzlLife.Connect(RunService.RenderStepped, AimTick)
+        if config.bodyMode then
+            -- After default camera AND character callbacks, including shift lock.
+            RunService:BindToRenderStep("AzlTackleAim", Enum.RenderPriority.Character.Value + 1, function()
+                if AzlLife.Active and data.aiming then AimTick() end
+            end)
+            data.renderBound = true
+        else
+            data.connections.aim = AzlLife.Connect(RunService.RenderStepped, AimTick)
+        end
         if data.connections.hb then data.connections.hb:Disconnect() end
         data.connections.hb = AzlLife.Connect(RunService.Heartbeat, HeartbeatUpdate)
     end
 
     local function StopAiming()
         data.aiming = false
+        if data.renderBound then
+            RunService:UnbindFromRenderStep("AzlTackleAim")
+            data.renderBound = nil
+        end
+        if config.bodyMode then SkillAimbot.ReleaseBody(data) end
         data.currentTarget = nil
+        data.ballTarget = nil
         if data.connections.aim then
             data.connections.aim:Disconnect()
             data.connections.aim = nil
@@ -10639,7 +10795,10 @@ function SkillAimbot.Create(section, config)
     end
 
     local function AnimatorUpdate()
-        if not data.enabled or not checkStyle() or not data.animator then return end
+        if not data.enabled or not checkStyle() or not data.animator or (config.bodyMode and (not Player.Character or data.character ~= Player.Character or not data.animator.Parent or data.animator.Parent.Health <= 0)) then
+            if config.bodyMode and data.aiming then StopAiming() end
+            return
+        end
         local found = false
         for _, track in ipairs(data.animator:GetPlayingAnimationTracks()) do
             if track.Animation and tostring(track.Animation.AnimationId):find(data.animId) then
@@ -10658,9 +10817,15 @@ function SkillAimbot.Create(section, config)
 
     local function SetupCharacter(char)
         if not data.enabled then return end
+        if config.bodyMode then
+            StopAiming()
+            data.character = char
+        end
         local hum = char:WaitForChild("Humanoid", 5)
         if hum then
-            data.animator = hum:WaitForChild("Animator", 5)
+            local animator = hum:WaitForChild("Animator", 5)
+            if config.bodyMode and (not data.enabled or Player.Character ~= char) then return end
+            data.animator = animator
             if data.connections.animator then data.connections.animator:Disconnect() end
             data.connections.animator = AzlLife.Connect(RunService.Heartbeat, AnimatorUpdate)
         end
@@ -10694,6 +10859,35 @@ function SkillAimbot.Create(section, config)
         Default = false,
         Callback = function(v) if v then Start() else Stop() end end
     })
+
+    if config.bodyMode then
+        Library:CreateDropdown(section, {
+            Name = "Tackle Aim Target",
+            Options = {"Ball Carrier", "Ball"},
+            Default = "Ball Carrier",
+            Callback = function(v)
+                if v ~= "Ball Carrier" and v ~= "Ball" then return end
+                if data.targetMode ~= v then
+                    StopAiming()
+                    data.targetMode = v
+                end
+            end
+        })
+        Library:CreateDropdown(section, {
+            Name = "Tackle Aim Mode",
+            Options = {"Body", "Camera"},
+            Default = "Body",
+            Callback = function(v)
+                if v ~= "Body" and v ~= "Camera" then return end
+                SkillAimbot.ReleaseBody(data)
+                if data.targetMode == "Ball" then
+                    data.velocity = Vector3.zero
+                    data.oldPos = data.ballTarget and data.ballTarget.Parent and data.ballTarget.Position or Vector3.zero
+                end
+                data.aimMode = v
+            end
+        })
+    end
 
     if config.defaultKey then
         data.keybind = Library:CreateKeybind(section, {
@@ -10730,6 +10924,7 @@ function SkillAimbot.Create(section, config)
     table.insert(SkillAimbot.Instances, data)
     return data
 end
+
 
 local TrapHelper = {}
 do
@@ -11534,6 +11729,7 @@ do
         requireBall = true,
         delay = 0,
         hasPrediction = true,
+        bodyMode = true,
         defaultKey = Enum.KeyCode.H
     })
 end
