@@ -6456,8 +6456,9 @@ CeleronLife.Spawn(function()
         tackleLead = 0.40, -- Ground contact forecast: 400 ms normal, 460 ms fast.
         trackingLead = 0.20,
         fastTrackingLead = 0.30,
-        jumpLead = 0.20,
-        fastJumpLead = 0.24, -- Allow normal jump ascent, still require live tackle range.
+        jumpLead = 0.30,
+        fastJumpLead = 0.36, -- Plan aerial contact before the ball reaches the live radius.
+        jumpRequestGrace = 0.10,
         fastClosingSpeed = 90,
         fastTackleLead = 0.29,
         aerialTackleLead = 0.17,
@@ -6722,51 +6723,94 @@ CeleronLife.Spawn(function()
         return pos + shift
     end
 
-    -- Evaluate a ground contact and a jump contact independently. The jump
-    -- trajectory uses the humanoid's normal launch speed, not a height boost.
+    -- Sweep a line segment through a reach sphere, clipped by height limits.
+    -- This catches contacts between trajectory samples, including sideways shots.
+    local function sweptContact(a, b, radius, maxY, rawA, rawB, minRawY)
+        local lo, hi = 0, 1
+        local function clipUpper(v0, v1, limit)
+            local dv = v1 - v0
+            if math.abs(dv) < 1e-8 then return v0 <= limit end
+            local t = (limit - v0) / dv
+            if dv > 0 then hi = math.min(hi, t) else lo = math.max(lo, t) end
+            return lo <= hi
+        end
+        if not clipUpper(a.Y, b.Y, maxY) then return nil end
+        if minRawY and not clipUpper(-rawA, -rawB, -minRawY) then return nil end
+        local d = b - a
+        local aa = d:Dot(d)
+        local bb = 2 * a:Dot(d)
+        local cc = a:Dot(a) - radius * radius
+        if aa < 1e-10 then
+            if cc > 0 then return nil end
+        else
+            local disc = bb * bb - 4 * aa * cc
+            if disc < 0 then return nil end
+            local rootDisc = math.sqrt(disc)
+            lo = math.max(lo, (-bb - rootDisc) / (2 * aa))
+            hi = math.min(hi, (-bb + rootDisc) / (2 * aa))
+        end
+        if lo <= hi and lo >= 0 and lo <= 1 then return lo end
+        return nil
+    end
+
+    -- Predict contact with two separate reach corridors: a stationary ground
+    -- reach volume and the same volume following a normal jump arc. The
+    -- current distance is not a gate for future aerial contacts.
     local function chooseIntercept(pos, vel, accel, root, floorY, radius, horizon, tackleLead, jumpLead, groundReach, jumpRise, ready, margin, fastJumpLead, fastClosingSpeed, gravity, jumpVelocity, pitchY, grounded, turn)
         local offset = pos - root
         local flatOffset = Vector3.new(offset.X, 0, offset.Z)
         local closing = flatOffset.Magnitude > 0.05 and -vel:Dot(flatOffset.Unit) or 0
         local fast = closing >= fastClosingSpeed or Vector3.new(vel.X, 0, vel.Z).Magnitude >= fastClosingSpeed
-        local groundLead = fast and (tackleLead + 0.06) or tackleLead
-        local airLead = fast and fastJumpLead or jumpLead
+        local groundLead = math.min(horizon, fast and (tackleLead + 0.06) or tackleLead)
+        local airLead = math.min(horizon, fast and fastJumpLead or jumpLead)
         local cutoff = groundReach + margin
         local liveHigh = offset.Y > cutoff and pitchY ~= nil and pos.Y - pitchY > 6
-        local allowJump = grounded and ready and liveHigh and offset.Magnitude <= radius
-            and jumpVelocity > 0
+        local allowJump = grounded and ready and liveHigh and jumpVelocity > 0 and jumpRise > 0
         if offset.Magnitude <= radius and offset.Y <= cutoff then
             return "tackle", pos, 0, fast
         end
-        if not ready then return "wait", pos end
+        if not ready then return "wait", pos, nil, fast end
         local lowTime, lowPoint, highTime, highPoint
-        local span = math.min(horizon, math.max(groundLead, airLead + 0.04))
+        local span = math.max(groundLead, allowJump and airLead or 0)
+        if span <= 0 then return "wait", pos, nil, fast end
         local steps = math.max(1, math.ceil(span * 120))
+        local function raised(delta, t)
+            local rise = math.clamp(jumpVelocity*t - 0.5*gravity*t*t, 0, jumpRise)
+            return delta - Vector3.new(0, rise, 0)
+        end
+        local prevGround, prevAir = offset, offset
+        local prevGroundT, prevAirT = 0, 0
         for i = 1, steps do
             local t = i * span / steps
-            local point = projectedPoint(pos, vel, accel, t, floorY, turn)
-            local delta = point - root
-            if not lowTime and delta.Y <= cutoff and delta.Magnitude <= radius then
-                lowTime, lowPoint = t, point
-            end
-            if allowJump and not highTime and t <= airLead then
-                local rise = math.clamp(jumpVelocity * t - 0.5 * gravity * t * t, 0, jumpRise)
-                local raisedDelta = delta - Vector3.new(0, rise, 0)
-                local future = projectedPoint(pos, vel, accel, t + 0.035, floorY, turn)
-                if delta.Y > cutoff and future.Y - root.Y > cutoff
-                    and point.Y - pitchY > 6 and future.Y - pitchY > 6
-                    and raisedDelta.Y <= groundReach and raisedDelta.Magnitude <= radius then
-                    highTime, highPoint = t, point
+            if not lowTime and prevGroundT < groundLead then
+                local sampleT = math.min(t, groundLead)
+                local delta = projectedPoint(pos, vel, accel, sampleT, floorY, turn) - root
+                local alpha = sweptContact(prevGround, delta, radius, cutoff)
+                if alpha then
+                    lowTime = prevGroundT + (sampleT-prevGroundT)*alpha
+                    lowPoint = root + prevGround:Lerp(delta,alpha)
                 end
+                prevGround, prevGroundT = delta, sampleT
             end
+            if allowJump and not highTime and prevAirT < airLead then
+                local sampleT = math.min(t, airLead)
+                local delta = projectedPoint(pos, vel, accel, sampleT, floorY, turn) - root
+                local minY = math.max(cutoff, pitchY+6-root.Y) + 0.001
+                local alpha = sweptContact(raised(prevAir,prevAirT),raised(delta,sampleT),radius,cutoff,prevAir.Y,delta.Y,minY)
+                if alpha then
+                    highTime = prevAirT+(sampleT-prevAirT)*alpha
+                    highPoint = root+prevAir:Lerp(delta,alpha)
+                end
+                prevAir,prevAirT = delta,sampleT
+            end
+            if (lowTime or prevGroundT >= groundLead) and (not allowJump or highTime or prevAirT >= airLead) then break end
         end
-        -- A descending ball that becomes reachable at essentially the same
-        -- time is a ground tackle, not a reason to jump.
-        if lowTime and lowTime <= groundLead and (not highTime or lowTime <= highTime + 0.035) then
+        -- Prefer ground only if it is actually available at almost the same
+        -- instant; do not wait for a much later descending contact.
+        if lowTime and (not highTime or lowTime <= highTime + 0.035) then
             return "tackle", lowPoint, lowTime, fast
         end
         if highTime then return "jump", highPoint, highTime, fast end
-        if lowTime and lowTime <= groundLead then return "tackle", lowPoint, lowTime, fast end
         return "wait", pos, nil, fast
     end
 
@@ -6945,7 +6989,8 @@ CeleronLife.Spawn(function()
             end
             if not grounded then
                 gkState.autoJumpPending = false
-            elseif decision ~= "jump" or not highConfirmed then
+            elseif (decision ~= "jump" or not highConfirmed)
+                and (not gkState.autoJumpPending or now - (gkState.lastAerialJump or -math.huge) >= gkState.jumpRequestGrace) then
                 cancelPendingJump()
             end
             -- Keep the decision's contact window separate from facing direction.
@@ -7003,7 +7048,6 @@ CeleronLife.Spawn(function()
                 attemptTackle("predicted intercept", true)
                 gkState.aerialAt, gkState.aerialUntil, gkState.fastAerialBall = nil, nil, nil
             elseif decision == "jump" and grounded and highConfirmed and ball.Parent
-                and (ball.Position - hrp.Position).Magnitude <= gkState.tackle_radius
                 and ball.Position.Y - hrp.Position.Y > 6 then
                 if now - (gkState.lastAerialJump or -math.huge) >= 0.2 then
                     gkState.lastAerialJump = now
@@ -7015,7 +7059,7 @@ CeleronLife.Spawn(function()
                     -- Request jump and tackle together, without a fixed takeoff delay.
                     gkState.fastAerialBall = ball
                     gkState.aerialAt = now
-                    gkState.aerialUntil = now + math.min(0.35, (interceptTime or 0.16) + 0.12)
+                    gkState.aerialUntil = now + math.min(0.50, (interceptTime or 0.16) + 0.12)
                     attemptTackle("velocity-planned jump tackle", true)
                 end
             elseif not grounded and gkState.aerialAt and gkState.aerialUntil
