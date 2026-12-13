@@ -1387,7 +1387,7 @@ function Library:Create(config)
 			return update
 		end
 
-		function ElementHandler:Slider(text, default, min, max, increments, callback)
+		function ElementHandler:Slider(text, default, min, max, increments, callback, eventDriven)
 			text = text or "Slider"
 			min = min or 0
 			max = max or 100
@@ -1469,6 +1469,7 @@ function Library:Create(config)
 
 			local dragging = false
 			local currentValue = initialValue
+			local dragInput, moveConn
 
 			local function setValueFromX(x)
 				local rawPercent = math.clamp((x - bar.AbsolutePosition.X) / bar.AbsoluteSize.X, 0, 1)
@@ -1492,7 +1493,7 @@ function Library:Create(config)
 			end
 
 			local function setValueFromNumber(n)
-				if not n then
+				if not n or n ~= n or n == math.huge or n == -math.huge then
 					valueLabel.Text = string.format("%." .. DECIMALS .. "f", currentValue)
 					return
 				end
@@ -1521,6 +1522,15 @@ function Library:Create(config)
 				if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 					dragging = true
 					setValueFromX(input.Position.X)
+					if eventDriven then
+						dragInput = input
+						if moveConn then moveConn:Disconnect() end
+						moveConn = CeleronLife.Connect(UIS.InputChanged, function(movement)
+							if dragging and (movement == dragInput or (dragInput.UserInputType == Enum.UserInputType.MouseButton1 and movement.UserInputType == Enum.UserInputType.MouseMovement)) then
+								setValueFromX(movement.Position.X)
+							end
+						end)
+					end
 				end
 			end)
 
@@ -1528,16 +1538,21 @@ function Library:Create(config)
 				setValueFromNumber(tonumber(valueLabel.Text))
 			end)
 
-			CeleronLife.Connect(RunService.RenderStepped, function()
-				if dragging then
-					local mousePos = UIS:GetMouseLocation()
-					setValueFromX(mousePos.X)
-				end
-			end)
+			if not eventDriven then
+				CeleronLife.Connect(RunService.RenderStepped, function()
+					if dragging then
+						local mousePos = UIS:GetMouseLocation()
+						setValueFromX(mousePos.X)
+					end
+				end)
+			end
 
 			CeleronLife.Connect(UIS.InputEnded, function(input)
 				if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+					if eventDriven and input ~= dragInput then return end
 					dragging = false
+					dragInput = nil
+					if moveConn then moveConn:Disconnect(); moveConn = nil end
 				end
 			end)
 
@@ -1545,7 +1560,7 @@ function Library:Create(config)
 				pcall(callback, currentValue)
 			end
 
-			return slider
+			return slider, setValueFromNumber
 		end
 
 
@@ -1806,10 +1821,10 @@ function Library:Create(config)
 					local _oldHolder, _oldFolder = holder, currentFolder
 					holder = content
 					currentFolder = folderName
-					local result = ElementHandler[methodName](self, ...)
+					local result, setter = ElementHandler[methodName](self, ...)
 					holder = _oldHolder
 					currentFolder = _oldFolder
-					return result
+					return result, setter
 				end
 			end
 
@@ -6412,6 +6427,81 @@ local lateralGKToggle = autogk:Toggle("Disable GK Lateral Assist", "Turn off goa
     gkSettings.enhancedLateralAssist = not disabled
 end)
 
+-- Experimental GK: defaults reproduce the existing swept-interception model.
+local gkTune = {}
+do
+    local resetters = {}
+    local function control(folder, key, label, default, min, max, step, scale)
+        gkTune[key] = default * scale
+        local _, setter = folder:Slider(label, default, min, max, step, function(v)
+            gkTune[key] = v * scale
+        end, true)
+        resetters[#resetters+1] = function() setter(default) end
+    end
+    local function option(folder, key, label, description)
+        gkTune[key] = false
+        local toggle = folder:Toggle(label, description, function(v) gkTune[key] = v end)
+        resetters[#resetters+1] = function() toggle.Set(false) end
+    end
+    local section1 = maintab2:Folder("GK Experimental: Ground and Aerial Timing", Color3.fromRGB(255, 175, 65), false)
+    control(section1, "predictionHorizon", "Prediction horizon (ms)", 800, 50, 1500, 10, 0.001)
+    control(section1, "tackleLead", "Ground tackle lead (ms)", 400, 0, 1000, 5, 0.001)
+    control(section1, "fastGroundExtra", "Fast ground extra lead (ms)", 60, 0, 400, 5, 0.001)
+    control(section1, "jumpLead", "Normal jump lead (ms)", 300, 0, 800, 5, 0.001)
+    control(section1, "fastJumpLead", "Fast jump lead (ms)", 360, 0, 1000, 5, 0.001)
+    control(section1, "fastClosingSpeed", "Fast shot speed (stud/s)", 90, 5, 500, 1, 1)
+    control(section1, "groundPriority", "Ground preference (ms)", 35, 0, 300, 5, 0.001)
+    control(section1, "jumpRequestGrace", "Jump request grace (ms)", 100, 0, 500, 5, 0.001)
+    control(section1, "jumpRetry", "Jump retry interval (ms)", 200, 50, 1000, 5, 0.001)
+    control(section1, "fastTackleLead", "Fast airborne lead (ms)", 290, 0, 800, 5, 0.001)
+    control(section1, "aerialTackleLead", "Normal airborne lead (ms)", 170, 0, 800, 5, 0.001)
+    control(section1, "aerialWindow", "Aerial follow-up cap (ms)", 500, 0, 1200, 10, 0.001)
+    control(section1, "aerialExtra", "Aerial follow-up extra (ms)", 120, 0, 500, 5, 0.001)
+    control(section1, "jumpTackleDelay", "Jump tackle delay (ms)", 0, 0, 300, 5, 0.001)
+    local section2 = maintab2:Folder("GK Experimental: Reach and Facing", Color3.fromRGB(255, 175, 65), false)
+    control(section2, "groundReach", "Base vertical reach (studs)", 4, 0, 16, 0.25, 1)
+    control(section2, "aerialHeightMargin", "Extra vertical reach (studs)", 2, 0, 12, 0.25, 1)
+    control(section2, "minPitchHeight", "Min jump pitch height", 6, 0, 24, 0.25, 1)
+    control(section2, "minRootHeight", "Min jump above root", 6, 0, 24, 0.25, 1)
+    control(section2, "maxJumpRise", "Modeled jump rise cap", 14, 1, 30, 0.5, 1)
+    control(section2, "trackingLead", "Facing lead (ms)", 200, 0, 700, 5, 0.001)
+    control(section2, "fastTrackingLead", "Fast facing lead (ms)", 300, 0, 1000, 5, 0.001)
+    control(section2, "trackingCap", "Facing lead cap (%)", 65, 0, 100, 1, 0.01)
+    control(section2, "aimResponsiveness", "Body responsiveness", 1200, 5, 1200, 5, 1)
+    local section3 = maintab2:Folder("GK Experimental: Ball Motion and Sampling", Color3.fromRGB(255, 175, 65), false)
+    control(section3, "sampleHz", "Swept sample rate (Hz)", 120, 15, 240, 5, 1)
+    control(section3, "followHz", "Follow-up sample rate (Hz)", 60, 15, 240, 5, 1)
+    control(section3, "minSpeed", "Moving ball threshold", 2, 0, 30, 0.25, 1)
+    control(section3, "sampleMaxAge", "Motion history age (ms)", 150, 20, 500, 5, 0.001)
+    control(section3, "sampleMinInterval", "Min sample interval (ms)", 8, 1, 40, 1, 0.001)
+    control(section3, "duplicateGrace", "Duplicate sample grace (ms)", 55, 0, 200, 5, 0.001)
+    control(section3, "curveThreshold", "Curve threshold (rad/s)", 0.25, 0.05, 3, 0.05, 1)
+    control(section3, "curveLimit", "Max curve rate (rad/s)", 14, 1, 30, 0.5, 1)
+    control(section3, "curveWeight", "Curve response (%)", 65, 0, 100, 1, 0.01)
+    control(section3, "accelResponse", "Acceleration response", 25, 0, 100, 1, 1)
+    local section4 = maintab2:Folder("GK Experimental: Lateral and Recovery", Color3.fromRGB(255, 175, 65), false)
+    control(section4, "lateralHorizon", "Goal path horizon (ms)", 1050, 100, 2000, 10, 0.001)
+    control(section4, "lateralDeadzone", "Lateral deadzone (studs)", 1.25, 0, 15, 0.25, 1)
+    control(section4, "lateralSpeed", "Lateral movement (%)", 100, 0, 100, 5, 0.01)
+    control(section4, "goalNearDepth", "Behind goal limit (studs)", 18, 0, 60, 1, 1)
+    control(section4, "goalFarDepth", "Ahead of goal limit (studs)", 80, 0, 150, 1, 1)
+    control(section4, "releasePause", "After releasing ball (ms)", 2600, 0, 5000, 50, 0.001)
+    control(section4, "tackleInterval", "Tackle retry interval (ms)", 60, 60, 1000, 5, 0.001)
+    control(section4, "burstDuration", "Collection window (ms)", 897, 0, 1500, 1, 0.001)
+    control(section4, "burstInterval", "Collection interval (ms)", 125, 125, 1000, 5, 0.001)
+    local modes = maintab2:Folder("GK Experimental: Modes and Reset", Color3.fromRGB(255, 175, 65), false)
+    option(modes, "noAutoJump", "Disable automatic jump", "Manual jumps still work.")
+    option(modes, "noPrediction", "Disable interception prediction", "Only current reachable ball contacts.")
+    option(modes, "noCurve", "Disable curve prediction", "Use straight acceleration forecast.")
+    option(modes, "noAirborne", "Disable airborne prediction", "Keep live contact checks.")
+    option(modes, "noFacing", "Disable automatic facing", "Keep manual body control.")
+    option(modes, "debug", "GK decision log", "F9: distance, height, forecast and decision, max 4 lines/sec.")
+    modes:Button("Reset experimental GK", "Restore original values and save them.", function()
+        for _, reset in ipairs(resetters) do reset() end
+        print("[Celeron GK] Experimental defaults restored")
+    end)
+end
+
 autogk:Button("Celeron's Auto GK Enhanced", "Use Configured Key To Toggle (Default V), Reset To Disable.", function()
 CeleronLife.Spawn(function()
     if gkSettings.enhancedCleanup then gkSettings.enhancedCleanup() end
@@ -6452,19 +6542,6 @@ CeleronLife.Spawn(function()
         fastAerialBall = nil,
         airborneSince = nil,
         -- Short-horizon interception model. These are seconds / studs.
-        predictionHorizon = 0.8,
-        tackleLead = 0.40, -- Ground contact forecast: 400 ms normal, 460 ms fast.
-        trackingLead = 0.20,
-        fastTrackingLead = 0.30,
-        jumpLead = 0.30,
-        fastJumpLead = 0.36, -- Plan aerial contact before the ball reaches the live radius.
-        jumpRequestGrace = 0.10,
-        fastClosingSpeed = 90,
-        fastTackleLead = 0.29,
-        aerialTackleLead = 0.17,
-        minimumAirTime = 0.06,
-        groundReach = 4,
-        aerialHeightMargin = 2, -- Never jump at a ball at or below 6 studs above root.
         autoJumpPending = false,
         motion = nil,
         floorY = nil,
@@ -6515,7 +6592,7 @@ CeleronLife.Spawn(function()
         -- Do not run a stale free-ball decision after anyone takes possession.
         if freeBall and holder ~= nil then return end
         local now = os.clock()
-        if now - gkState.lastTackleAttempt < 0.06 then return end
+        if now - gkState.lastTackleAttempt < gkTune.tackleInterval then return end
         gkState.lastTackleAttempt = now
         gkState.tackleAttempts += 1
         local ok, err = sendGKPacket("use", {"tackle"})
@@ -6527,18 +6604,18 @@ CeleronLife.Spawn(function()
                 warn("[Celeron GK] Tackle dispatch failed: " .. tostring(err))
             end
         end
-        if ok and freeBall and not gkState.magnetBurstActive then
+        if ok and freeBall and gkTune.burstDuration > 0 and not gkState.magnetBurstActive then
             gkState.magnetBurstActive = true
             CeleronLife.Spawn(function()
                 local started = os.clock()
-                while os.clock() - started < 0.897 and gkState.enabled and not gkState.pause
+                while os.clock() - started < gkTune.burstDuration and gkState.enabled and not gkState.pause
                     and gkState.ballHolder.Value == nil do
                     local grabOK, grabErr = sendGKPacket("findBall")
                     if not grabOK then
                         warn("[Celeron GK] findBall failed: " .. tostring(grabErr))
                         break
                     end
-                    task.wait(0.125)
+                    task.wait(gkTune.burstInterval)
                 end
                 gkState.magnetBurstActive = false
             end)
@@ -6554,7 +6631,8 @@ CeleronLife.Spawn(function()
     gkState.look.Name = "AutoGKLook"
     gkState.look.Mode = Enum.OrientationAlignmentMode.OneAttachment
     gkState.look.Attachment0 = hrp:WaitForChild("RootAttachment")
-    gkState.look.Responsiveness = 1200
+    gkState.look.Responsiveness = gkTune.aimResponsiveness
+    local appliedResponsiveness = gkTune.aimResponsiveness
     gkState.look.MaxTorque = math.huge
     gkState.look.Enabled = false
     gkState.look.Parent = hrp
@@ -6605,7 +6683,7 @@ CeleronLife.Spawn(function()
         stopLateral()
         if gkState.lastHolder == char and cur == nil then
             gkState.pause = true
-            CeleronLife.Delay(2.6, function()
+            CeleronLife.Delay(gkTune.releasePause, function()
                 gkState.pause = false
             end)
         end
@@ -6624,39 +6702,40 @@ CeleronLife.Spawn(function()
         local prev = gkState.motion
         local elapsed = prev and now - prev.time or 0
         local vel, accel = raw, Vector3.zero
-        local ready = raw.Magnitude >= 2
+        local ready = raw.Magnitude >= gkTune.minSpeed
         local observed, measured, turn = false, nil, 0
         local sampleTime, samplePos = now, pos
-        if prev and prev.ball == ball and elapsed >= 0 and elapsed <= 0.15 then
+        if prev and prev.ball == ball and elapsed >= 0 and elapsed <= gkTune.sampleMaxAge then
             local delta = pos - prev.pos
             -- Retain the last distinct-position observation through short duplicate
             -- frames instead of turning a replicated moving ball into a stopped ball.
-            if elapsed < 0.008 or (delta.Magnitude < 0.025 and elapsed < 0.055) then
+            if elapsed < gkTune.sampleMinInterval or (delta.Magnitude < 0.025 and elapsed < gkTune.duplicateGrace) then
                 return pos, prev.vel, prev.accel, prev.ready, prev.turn or 0
             end
             if elapsed > 0 and delta.Magnitude <= math.max(12, 750 * elapsed) then
                 measured = delta / elapsed
                 ready = true
-                if measured.Magnitude >= 2 then
+                if measured.Magnitude >= gkTune.minSpeed then
                     local oldMeasured = prev.measured
                     if oldMeasured then
                         local a = Vector3.new(oldMeasured.X, 0, oldMeasured.Z)
                         local b = Vector3.new(measured.X, 0, measured.Z)
                         if a.Magnitude >= 8 and b.Magnitude >= 8 then
                             local angle = math.atan2(a.X*b.Z-a.Z*b.X, a:Dot(b))
-                            local dt = math.max(0.008, (elapsed + (prev.sampleDt or elapsed))*0.5)
+                            local dt = math.max(gkTune.sampleMinInterval, (elapsed + (prev.sampleDt or elapsed))*0.5)
                             local rate = angle / dt
                             -- Ignore abrupt reversal/bounce as a curve. Use a short
                             -- responsive filter rather than averaging over the whole shot.
-                            if math.abs(angle) < 0.9 and math.abs(rate) <= 14 then
+                            if math.abs(angle) < 0.9 and math.abs(rate) <= gkTune.curveLimit then
                                 local oldTurn = prev.turn or 0
                                 if oldTurn * rate < 0 then oldTurn = 0 end
-                                turn = oldTurn * 0.35 + rate * 0.65
+                                turn = oldTurn * (1-gkTune.curveWeight) + rate * gkTune.curveWeight
                             end
                         end
                     end
                     local mismatch = (raw - measured).Magnitude > math.max(8, measured.Magnitude * 0.18)
-                    if raw.Magnitude < 2 or mismatch or math.abs(turn) > 0.25 then
+                    if gkTune.noCurve then turn = 0 end
+                    if raw.Magnitude < gkTune.minSpeed or mismatch or math.abs(turn) > gkTune.curveThreshold then
                         vel = measured
                         observed = true
                         -- Displacement is an average over the last sample interval;
@@ -6670,13 +6749,13 @@ CeleronLife.Spawn(function()
                     vel = Vector3.zero
                     observed = true
                 end
-                if prev.ready and measured.Magnitude >= 2 then
+                if prev.ready and measured.Magnitude >= gkTune.minSpeed then
                     local change = (vel - prev.vel) / elapsed
                     if change.Magnitude <= 650 then
                         local horizontal = Vector3.new(change.X, 0, change.Z)
                         if horizontal.Magnitude > 300 then horizontal = horizontal.Unit * 300 end
                         local bounded = horizontal + Vector3.new(0, math.clamp(change.Y, -400, 400), 0)
-                        accel = prev.accel:Lerp(bounded, math.clamp(elapsed * 25, 0, 1))
+                        accel = prev.accel:Lerp(bounded, math.clamp(elapsed * gkTune.accelResponse, 0, 1))
                     elseif gkState.floorY and pos.Y > gkState.floorY + 0.8 and not observed then
                         accel = Vector3.new(0, -Workspace.Gravity, 0)
                     end
@@ -6695,7 +6774,7 @@ CeleronLife.Spawn(function()
     -- shot along its current tangent. Retain the acceleration model for straight shots.
     local function projectedPoint(pos, vel, accel, t, floorY, turn)
         local p = pos + vel * t + accel * (0.5 * t * t)
-        if turn and math.abs(turn) >= 0.25 then
+        if not gkTune.noCurve and turn and math.abs(turn) >= gkTune.curveThreshold then
             local theta = turn * t
             local sn, c = math.sin(theta), math.cos(theta)
             p = Vector3.new(pos.X + (vel.X*sn + vel.Z*(c-1))/turn,
@@ -6709,16 +6788,16 @@ CeleronLife.Spawn(function()
     -- prediction or a point that has already crossed the keeper. Keep this
     -- independent of the interception decision and its live-height guards.
     local function trackingPoint(pos, vel, accel, root, floorY, ready, lead, fastLead, speedThreshold, turn)
-        if not ready then return pos end
+        if not ready or gkTune.noPrediction then return pos end
         local flatVel = Vector3.new(vel.X, 0, vel.Z)
         local distance = Vector3.new(pos.X - root.X, 0, pos.Z - root.Z).Magnitude
-        if distance <= 0.05 or flatVel.Magnitude < 2 then return pos end
+        if distance <= 0.05 or flatVel.Magnitude < gkTune.minSpeed then return pos end
         local t = flatVel.Magnitude >= speedThreshold and fastLead or lead
         local forecast = projectedPoint(pos, vel, accel, t, floorY, turn)
         local shift = Vector3.new(forecast.X - pos.X, 0, forecast.Z - pos.Z)
         -- At close range, never lead farther than 65% of the live horizontal
         -- separation. This prevents the predicted aim from flipping behind us.
-        local limit = distance * 0.65
+        local limit = distance * gkTune.trackingCap
         if shift.Magnitude > limit then shift = shift.Unit * limit end
         return pos + shift
     end
@@ -6761,19 +6840,19 @@ CeleronLife.Spawn(function()
         local flatOffset = Vector3.new(offset.X, 0, offset.Z)
         local closing = flatOffset.Magnitude > 0.05 and -vel:Dot(flatOffset.Unit) or 0
         local fast = closing >= fastClosingSpeed or Vector3.new(vel.X, 0, vel.Z).Magnitude >= fastClosingSpeed
-        local groundLead = math.min(horizon, fast and (tackleLead + 0.06) or tackleLead)
+        local groundLead = math.min(horizon, fast and (tackleLead + gkTune.fastGroundExtra) or tackleLead)
         local airLead = math.min(horizon, fast and fastJumpLead or jumpLead)
         local cutoff = groundReach + margin
-        local liveHigh = offset.Y > cutoff and pitchY ~= nil and pos.Y - pitchY > 6
-        local allowJump = grounded and ready and liveHigh and jumpVelocity > 0 and jumpRise > 0
+        local liveHigh = offset.Y > cutoff and pitchY ~= nil and pos.Y - pitchY > gkTune.minPitchHeight
+        local allowJump = not gkTune.noAutoJump and grounded and ready and liveHigh and offset.Y > gkTune.minRootHeight and jumpVelocity > 0 and jumpRise > 0
         if offset.Magnitude <= radius and offset.Y <= cutoff then
             return "tackle", pos, 0, fast
         end
-        if not ready then return "wait", pos, nil, fast end
+        if not ready or gkTune.noPrediction or (not grounded and gkTune.noAirborne) then return "wait", pos, nil, fast end
         local lowTime, lowPoint, highTime, highPoint
         local span = math.max(groundLead, allowJump and airLead or 0)
         if span <= 0 then return "wait", pos, nil, fast end
-        local steps = math.max(1, math.ceil(span * 120))
+        local steps = math.max(1, math.ceil(span * gkTune.sampleHz))
         local function raised(delta, t)
             local rise = math.clamp(jumpVelocity*t - 0.5*gravity*t*t, 0, jumpRise)
             return delta - Vector3.new(0, rise, 0)
@@ -6795,7 +6874,7 @@ CeleronLife.Spawn(function()
             if allowJump and not highTime and prevAirT < airLead then
                 local sampleT = math.min(t, airLead)
                 local delta = projectedPoint(pos, vel, accel, sampleT, floorY, turn) - root
-                local minY = math.max(cutoff, pitchY+6-root.Y) + 0.001
+                local minY = math.max(cutoff, gkTune.minRootHeight, pitchY+gkTune.minPitchHeight-root.Y) + 0.001
                 local alpha = sweptContact(raised(prevAir,prevAirT),raised(delta,sampleT),radius,cutoff,prevAir.Y,delta.Y,minY)
                 if alpha then
                     highTime = prevAirT+(sampleT-prevAirT)*alpha
@@ -6807,7 +6886,7 @@ CeleronLife.Spawn(function()
         end
         -- Prefer ground only if it is actually available at almost the same
         -- instant; do not wait for a much later descending contact.
-        if lowTime and (not highTime or lowTime <= highTime + 0.035) then
+        if lowTime and (not highTime or lowTime <= highTime + gkTune.groundPriority) then
             return "tackle", lowPoint, lowTime, fast
         end
         if highTime then return "jump", highPoint, highTime, fast end
@@ -6851,13 +6930,13 @@ CeleronLife.Spawn(function()
         local forward, side, center = goal.forward, goal.side, goal.center
         local rootDepth = (root-center):Dot(forward)
         local rootSide = (root-center):Dot(side)
-        if rootDepth < -18 or rootDepth > 80 or math.abs(rootSide) > goal.halfWidth+30 then return nil end
+        if rootDepth < -gkTune.goalNearDepth or rootDepth > gkTune.goalFarDepth or math.abs(rootSide) > goal.halfWidth+30 then return nil end
         local previous = pos
         local previousDepth = (pos-center):Dot(forward)
-        if previousDepth < 0 or vel.Magnitude < 2 then return nil end
+        if previousDepth < 0 or vel.Magnitude < gkTune.minSpeed then return nil end
         local keeperDepth = math.max(0,rootDepth)
         local keeperPoint, keeperTime
-        local steps = math.max(1,math.ceil(horizon*60))
+        local steps = math.max(1,math.ceil(horizon*gkTune.followHz))
         local dt = horizon/steps
         for i=1,steps do
             local t=i*dt
@@ -6878,11 +6957,11 @@ CeleronLife.Spawn(function()
                 local contactTime=keeperTime or crossingTime
                 local desired=math.clamp((contact-center):Dot(side),-goal.halfWidth+1,goal.halfWidth-1)
                 local error=desired-rootSide
-                if math.abs(error) <= 1.25 then return nil end
+                if math.abs(error) <= gkTune.lateralDeadzone then return nil end
                 -- Walking cannot cover every fast shot. Start moving as soon
                 -- as a goal-bound side gap is detected, even if full coverage
                 -- is impossible at ordinary walk speed.
-                return side*(error>0 and 1 or -1), contact, crossingTime, error, contactTime
+                return side*(error>0 and 1 or -1)*gkTune.lateralSpeed, contact, crossingTime, error, contactTime
             end
             previous,previousDepth=point,depth
         end
@@ -6891,12 +6970,12 @@ CeleronLife.Spawn(function()
 
     -- A fast aerial follow-up requires a live or imminent reachable point.
     local function fastAerialTarget(pos, vel, accel, root, floorY, radius, groundReach, lead, ready, turn)
-        local steps = ready and math.ceil(lead * 60) or 0
+        local steps = ready and math.ceil(lead * gkTune.followHz) or 0
         for i = 0, steps do
             local t = steps > 0 and i * lead / steps or 0
             local p = projectedPoint(pos, vel, accel, t, floorY, turn)
             local delta = p - root
-            if delta.Magnitude <= radius and delta.Y <= groundReach + 2 then
+            if delta.Magnitude <= radius and delta.Y <= groundReach + gkTune.aerialHeightMargin then
                 return p
             end
         end
@@ -6906,7 +6985,7 @@ CeleronLife.Spawn(function()
     -- An airborne keeper may have jumped manually. Forecast the keeper's own
     -- ascent/descent as well as the ball; no auto-jump token is required.
     local function airborneContact(pos, vel, accel, root, rootVel, floorY, radius, reach, lead, ready, turn, gravity)
-        local steps = ready and math.ceil(lead * 120) or 0
+        local steps = ready and math.ceil(lead * gkTune.sampleHz) or 0
         for i = 0, steps do
             local t = steps > 0 and i * lead / steps or 0
             local p = projectedPoint(pos, vel, accel, t, floorY, turn)
@@ -6926,6 +7005,10 @@ CeleronLife.Spawn(function()
     gkState.renderConn = "CeleronEnhancedGK_" .. gkSettings.enhancedRenderSerial
     CeleronLife.Bind(RunService, gkState.renderConn, Enum.RenderPriority.Last.Value, function(dt)
         gkState.tackle_radius = gkSettings.enhancedRange
+        if appliedResponsiveness ~= gkTune.aimResponsiveness then
+            appliedResponsiveness = gkTune.aimResponsiveness
+            gkState.look.Responsiveness = appliedResponsiveness
+        end
         if not gkState.enabled or gkState.pause or plr.Team == game.Teams.lobby then
             stopLateral()
             cancelPendingJump()
@@ -6955,8 +7038,10 @@ CeleronLife.Spawn(function()
             gkState.motion = nil
             gkState.airborneSince = nil
             local holderRoot = currentHolder.HumanoidRootPart
-            gkState.look.Enabled = true
-            gkState.look.CFrame = CFrame.lookAt(hrp.Position, Vector3.new(holderRoot.Position.X, hrp.Position.Y, holderRoot.Position.Z))
+            gkState.look.Enabled = not gkTune.noFacing
+            if not gkTune.noFacing then
+                gkState.look.CFrame = CFrame.lookAt(hrp.Position, Vector3.new(holderRoot.Position.X, hrp.Position.Y, holderRoot.Position.Z))
+            end
             local dist = (hrp.Position - holderRoot.Position).Magnitude
             if dist <= gkState.tackle_radius then
                 attemptTackle("holder in range", false)
@@ -6975,38 +7060,41 @@ CeleronLife.Spawn(function()
             local pos, vel, accel, ready, turn = sampleBallMotion(ball, now)
             local gravity = math.max(Workspace.Gravity, 1)
             local jumpVelocity = hum.UseJumpPower and hum.JumpPower or math.sqrt(2 * gravity * math.max(hum.JumpHeight, 0))
-            local jumpRise = math.clamp(jumpVelocity ^ 2 / (2 * gravity), 0, 14)
+            local jumpRise = math.clamp(jumpVelocity ^ 2 / (2 * gravity), 0, gkTune.maxJumpRise)
             local pitchY = gkState.floorY and (gkState.floorY - ball.Size.Y * 0.5)
             local decision, target, interceptTime, fastApproach = chooseIntercept(pos, vel, accel, hrp.Position,
-                gkState.floorY, gkState.tackle_radius, gkState.predictionHorizon,
-                gkState.tackleLead, gkState.jumpLead, gkState.groundReach, jumpRise, ready, gkState.aerialHeightMargin,
-                gkState.fastJumpLead, gkState.fastClosingSpeed, gravity, jumpVelocity, pitchY, grounded, turn)
+                gkState.floorY, gkState.tackle_radius, gkTune.predictionHorizon,
+                gkTune.tackleLead, gkTune.jumpLead, gkTune.groundReach, jumpRise, ready, gkTune.aerialHeightMargin,
+                gkTune.fastJumpLead, gkTune.fastClosingSpeed, gravity, jumpVelocity, pitchY, grounded, turn)
             local highConfirmed = decision == "jump"
+            if gkTune.noPrediction or gkTune.noAutoJump or (gkState.fastAerialBall and gkState.fastAerialBall ~= ball) then
+                gkState.aerialAt, gkState.aerialUntil, gkState.fastAerialBall = nil, nil, nil
+            end
             local lateralDir, lateralContact, goalETA, sideGap
-            if decision == "wait" and ready and grounded and gkSettings.enhancedLateralAssist then
+            if decision == "wait" and ready and grounded and gkSettings.enhancedLateralAssist and not gkTune.noPrediction and gkTune.lateralSpeed > 0 then
                 lateralDir, lateralContact, goalETA, sideGap = goalSidePlan(getOwnGoal(), pos, vel, accel,
-                    hrp.Position, gkState.floorY, turn, 1.05, hum.WalkSpeed)
+                    hrp.Position, gkState.floorY, turn, gkTune.lateralHorizon, hum.WalkSpeed)
             end
             if not grounded then
                 gkState.autoJumpPending = false
-            elseif (decision ~= "jump" or not highConfirmed)
-                and (not gkState.autoJumpPending or now - (gkState.lastAerialJump or -math.huge) >= gkState.jumpRequestGrace) then
+            elseif gkTune.noAutoJump or gkTune.noPrediction or ((decision ~= "jump" or not highConfirmed)
+                and (not gkState.autoJumpPending or now - (gkState.lastAerialJump or -math.huge) >= gkTune.jumpRequestGrace)) then
                 cancelPendingJump()
             end
             -- Keep the decision's contact window separate from facing direction.
             local aimTarget = trackingPoint(pos, vel, accel, hrp.Position, gkState.floorY,
-                ready, gkState.trackingLead, gkState.fastTrackingLead, gkState.fastClosingSpeed, turn)
+                ready, gkTune.trackingLead, gkTune.fastTrackingLead, gkTune.fastClosingSpeed, turn)
             local fastAerialActive = not grounded and gkState.fastAerialBall == ball
                 and gkState.aerialAt and gkState.aerialUntil and now <= gkState.aerialUntil
             local fastTarget, airborneTarget
-            if not grounded then
+            if not grounded and not gkTune.noAirborne and not gkTune.noPrediction then
                 airborneTarget = airborneContact(pos, vel, accel, hrp.Position, hrp.AssemblyLinearVelocity,
-                    gkState.floorY, gkState.tackle_radius, gkState.groundReach + gkState.aerialHeightMargin,
-                    fastApproach and gkState.fastTackleLead or gkState.aerialTackleLead, ready, turn, gravity)
+                    gkState.floorY, gkState.tackle_radius, gkTune.groundReach + gkTune.aerialHeightMargin,
+                    fastApproach and gkTune.fastTackleLead or gkTune.aerialTackleLead, ready, turn, gravity)
             end
-            if fastAerialActive then
+            if fastAerialActive and not gkTune.noAirborne and not gkTune.noPrediction then
                 fastTarget = fastAerialTarget(pos, vel, accel, hrp.Position, gkState.floorY,
-                    gkState.tackle_radius, gkState.groundReach, gkState.fastTackleLead, ready, turn)
+                    gkState.tackle_radius, gkTune.groundReach, gkTune.fastTackleLead, ready, turn)
             end
             if decision ~= "wait" and target then
                 aimTarget = target
@@ -7016,13 +7104,19 @@ CeleronLife.Spawn(function()
                 aimTarget = fastTarget
             end
             local aim = Vector3.new(aimTarget.X, hrp.Position.Y, aimTarget.Z)
-            local canAim = (aim - hrp.Position).Magnitude > 0.05
+            local canAim = not gkTune.noFacing and (aim - hrp.Position).Magnitude > 0.05
             gkState.look.Enabled = canAim
             if canAim then gkState.look.CFrame = CFrame.lookAt(hrp.Position, aim) end
             -- Actual reachable balls must never be ignored because of a forecast.
             local actual = pos - hrp.Position
             local inReach = actual.Magnitude <= gkState.tackle_radius
-                and actual.Y <= gkState.groundReach + gkState.aerialHeightMargin
+                and actual.Y <= gkTune.groundReach + gkTune.aerialHeightMargin
+            if gkTune.debug and now >= (gkState.nextDebugLog or 0) then
+                gkState.nextDebugLog = now + 0.25
+                print(string.format("[GK Lab] %s | d=%.1f y=%.1f pitch=%.1f speed=%.1f eta=%s | grounded=%s ready=%s fast=%s live=%s air=%s lateral=%s",
+                    decision, actual.Magnitude, actual.Y, pitchY and pos.Y-pitchY or -1, vel.Magnitude,
+                    interceptTime and string.format("%.0fms", interceptTime*1000) or "none", tostring(grounded), tostring(ready), tostring(fastApproach), tostring(inReach), tostring(airborneTarget ~= nil), tostring(lateralDir ~= nil)))
+            end
             -- Do not keep walking when a tackle or aerial contact is ready.
             if lateralDir and not inReach and not fastAerialActive and not gkState.autoJumpPending then
                 gkState.lateralMoving = true
@@ -7037,6 +7131,8 @@ CeleronLife.Spawn(function()
             if inReach then
                 attemptTackle("live ball in range", true)
                 gkState.aerialAt, gkState.aerialUntil, gkState.fastAerialBall = nil, nil, nil
+            elseif gkState.fastAerialBall == ball and gkState.aerialAt and now < gkState.aerialAt then
+                -- Optional jump delay applies to forecast tackles, never live contact.
             elseif airborneTarget then
                 attemptTackle("airborne moving intercept", true)
             elseif fastAerialActive then
@@ -7047,25 +7143,30 @@ CeleronLife.Spawn(function()
             elseif decision == "tackle" then
                 attemptTackle("predicted intercept", true)
                 gkState.aerialAt, gkState.aerialUntil, gkState.fastAerialBall = nil, nil, nil
+            elseif decision == "jump" and grounded and highConfirmed and gkState.fastAerialBall == ball
+                and gkState.aerialAt and gkTune.jumpTackleDelay > 0 and now >= gkState.aerialAt and now <= gkState.aerialUntil then
+                attemptTackle("delayed planned jump tackle", true)
             elseif decision == "jump" and grounded and highConfirmed and ball.Parent
-                and ball.Position.Y - hrp.Position.Y > 6 then
-                if now - (gkState.lastAerialJump or -math.huge) >= 0.2 then
+                and not gkTune.noAutoJump and ball.Position.Y - hrp.Position.Y > gkTune.minRootHeight then
+                if now - (gkState.lastAerialJump or -math.huge) >= gkTune.jumpRetry then
                     gkState.lastAerialJump = now
                     if not hum.Jump then
                         CeleronLife.Set(hum, "Jump", true)
                         gkState.autoJumpPending = true
                     end
                     -- The velocity forecast already established a reachable aerial contact.
-                    -- Request jump and tackle together, without a fixed takeoff delay.
+                    -- Default is simultaneous; experimental delay is optional.
                     gkState.fastAerialBall = ball
-                    gkState.aerialAt = now
-                    gkState.aerialUntil = now + math.min(0.50, (interceptTime or 0.16) + 0.12)
-                    attemptTackle("velocity-planned jump tackle", true)
+                    gkState.aerialAt = now + gkTune.jumpTackleDelay
+                    gkState.aerialUntil = math.max(gkState.aerialAt, now + math.min(gkTune.aerialWindow, (interceptTime or 0.16) + gkTune.aerialExtra))
+                    if gkTune.jumpTackleDelay <= 0 then
+                        attemptTackle("velocity-planned jump tackle", true)
+                    end
                 end
-            elseif not grounded and gkState.aerialAt and gkState.aerialUntil
+            elseif not grounded and not gkTune.noAirborne and not gkTune.noPrediction and gkState.aerialAt and gkState.aerialUntil
                 and now >= gkState.aerialAt and now <= gkState.aerialUntil then
                 local near = fastAerialTarget(pos, vel, accel, hrp.Position, gkState.floorY,
-                    gkState.tackle_radius, gkState.groundReach, gkState.aerialTackleLead, ready, turn)
+                    gkState.tackle_radius, gkTune.groundReach, gkTune.aerialTackleLead, ready, turn)
                 if near then
                     attemptTackle("aerial intercept", true)
                 end
