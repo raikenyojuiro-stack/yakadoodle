@@ -391,13 +391,45 @@ local PlayerTab            = Window:CreateTopTab("Player")
 local VisualsTab           = Window:CreateTopTab("Visuals")
 local MiscTab              = Window:CreateTopTab("Misc")
 
-local MainCat              = Window:CreateCategory(MainTab, "Main")
-local AutoCounterSection   = Library:CreateSection(MainCat, "Auto Counter", "left")
-local AutoPositionSection  = Library:CreateSection(MainCat, "Auto Position", "right")
-local AntiCounterSection   = Library:CreateSection(MainCat, "Anti Counter", "left")
-local AntiPriceSection     = Library:CreateSection(MainCat, "Anti Price Check", "right")
-local AutoLineUpsSection   = Library:CreateSection(MainCat, "Auto Line Ups", "left")
-local LineUpCreatorSection = Library:CreateSection(MainCat, "LineUp Creator", "left")
+AzlLife.NewUIFile = "EvoHubAlpha/new_ui.txt"
+AzlLife.NewUI = false
+pcall(function() AzlLife.NewUI = ExecutorCaps.Files and isfile(AzlLife.NewUIFile) and readfile(AzlLife.NewUIFile) == "1" end)
+
+local MainSection
+do
+local MainCat, MainGroups
+if AzlLife.NewUI then
+    MainGroups = {}
+    for _, group in ipairs({ "Counter", "Line Ups", "Steal & Ball", "Utility" }) do
+        local cat = Window:CreateCategory(MainTab, group)
+        cat.Name = "Main"
+        MainGroups[group] = cat
+    end
+else
+    MainCat = Window:CreateCategory(MainTab, "Main")
+end
+
+local NEW_UI_SIDE = {
+    ["Auto Counter"] = "left", ["Air Dribble"] = "left",
+    ["Counter Priority"] = "right", ["Anti Counter"] = "right", ["Anti Price Check"] = "right", ["Prefer Air Dribble"] = "right",
+    ["Auto Line Ups"] = "left", ["LineUp Creator"] = "left", ["Shot Predictor"] = "right",
+    ["Auto Variant Steal"] = "left", ["Auto Position"] = "left",
+    ["Fast Auto-Pickup"] = "right", ["Off Ball Awk"] = "right",
+    ["Name Protect"] = "left", ["Misc Features"] = "left", ["Hide Black GUI"] = "left",
+    ["Auto QTE"] = "right", ["Legit No Stun"] = "right", ["Mobile Keyboard"] = "right",
+}
+
+MainSection = function(group, name, side)
+    if not AzlLife.NewUI then return Library:CreateSection(MainCat, name, side) end
+    return Library:CreateSection(MainGroups[group], name, NEW_UI_SIDE[name] or side)
+end
+end
+local AutoCounterSection   = MainSection("Counter", "Auto Counter", "left")
+local AutoPositionSection  = MainSection("Steal & Ball", "Auto Position", "right")
+local AntiCounterSection   = MainSection("Counter", "Anti Counter", "left")
+local AntiPriceSection     = MainSection("Counter", "Anti Price Check", "right")
+local AutoLineUpsSection   = MainSection("Line Ups", "Auto Line Ups", "left")
+local LineUpCreatorSection = MainSection("Line Ups", "LineUp Creator", "left")
 
 local MiscCat              = Window:CreateCategory(MiscTab, "Settings")
 
@@ -1983,6 +2015,268 @@ Library:CreateKeybind(AutoCounterSection, {
     end
 })
 
+function AutoCounter.CreateRangeRing(fillColor, fillTransparency, strokeColor, scale)
+    local base = AzlLife.New("Part")
+    base.Anchored = true
+    base.CanCollide = false
+    base.CanQuery = false
+    base.CanTouch = false
+    base.Transparency = 1
+    base.Size = Vector3.new(1, 0.05, 1)
+    local gui = AzlLife.New("SurfaceGui")
+    gui.Face = Enum.NormalId.Top
+    gui.LightInfluence = 0
+    gui.AlwaysOnTop = true
+    gui.SizingMode = Enum.SurfaceGuiSizingMode.FixedSize
+    gui.CanvasSize = Vector2.new(200, 200)
+    gui.Parent = base
+    local circle = AzlLife.New("Frame")
+    circle.AnchorPoint = Vector2.new(0.5, 0.5)
+    circle.Position = UDim2.fromScale(0.5, 0.5)
+    circle.Size = UDim2.fromScale(scale, scale)
+    circle.BackgroundColor3 = fillColor
+    circle.BackgroundTransparency = fillTransparency
+    circle.BorderSizePixel = 0
+    circle.Parent = gui
+    AzlLife.New("UICorner", circle).CornerRadius = UDim.new(1, 0)
+    local stroke = AzlLife.New("UIStroke")
+    stroke.Color = strokeColor
+    stroke.Thickness = 3
+    stroke.Parent = circle
+    return base, circle, gui
+end
+
+function AutoCounter.InCutscene()
+    local cam = Workspace.CurrentCamera
+    local me = Player.Character
+    if not cam or not me then return true end
+    if cam.CameraType ~= Enum.CameraType.Custom then return true end
+    local subj = cam.CameraSubject
+    if subj and subj ~= me and not subj:IsDescendantOf(me) then return true end
+    local hrp = me:FindFirstChild("HumanoidRootPart")
+    return hrp ~= nil and hrp.Anchored
+end
+
+do
+    AutoCounter.Priority = {
+        Enabled = false,
+        Order = { "Counter Skill", "Dribble", "Dash", "None" },
+        Skills = {},
+    }
+
+    local CP_ACTIONS = { "Counter Skill", "Dribble", "Air Dribble", "Dash", "None" }
+    local CP_ALL_SKILLS = { "skill1", "skill2", "skill3", "skill4", "skill5", "Tspecialer" }
+    local CP_KINDS = { "Normal", "Flow", "Destroyer" }
+    local CP_KIND_LABEL = { Normal = "Skill", Flow = "Flow", Destroyer = "Destroyer (Rin)" }
+    local CP_SLOTS = { "1st", "2nd", "3rd", "4th" }
+    local CP_SPECIAL = { reo = true, masterylorenzo = true, hiori = true }
+    local CP_FILE = "EvoHubAlpha/counter_priority.json"
+
+    local function CP_SkillName(name)
+        local btn = FindSkillButton(name)
+        local base = btn and btn:FindFirstChild("Base")
+        local tn = base and base:FindFirstChild("ToolName")
+        return tn and tn:IsA("TextLabel") and tn.Text ~= "" and tn.Text or nil
+    end
+
+    local function CP_SkillOf(label)
+        return type(label) == "string" and label:match("^(%S+)") or "None"
+    end
+
+    local function CP_DefaultSkills(style)
+        local sw = SkillSwap[style]
+        if sw and sw.skills then return table.clone(sw.skills) end
+        local one = AutoCounter.StyleSkills[style]
+        return one and { one } or {}
+    end
+
+    local function CP_StyleSkills(style, kind)
+        local s = AutoCounter.Priority.Skills[style] or {}
+        local list = s[kind]
+        if not list and style == "isagi" then list = {kind == "Normal" and "skill2" or "skill1"} end
+        if not list and style == "nelisagi" then list = {kind == "Normal" and "skill4" or "skill1"} end
+        if not list and kind == "Destroyer" then list = s.Flow end
+        if not list and kind ~= "Normal" then list = CP_DefaultSkills(style) end
+        if not list then list = s.Normal or CP_DefaultSkills(style) end
+        if kind ~= "Normal" then return list end
+        local out = {}
+        for _, sk in ipairs(list) do
+            if sk ~= "skill5" then table.insert(out, sk) end
+        end
+        return out
+    end
+
+    local function CP_Kind(style)
+        local c = Player.Character
+        if not IsInFlow() then return "Normal" end
+        if style == "rin" and CP_SkillName("skill4") == "Kill." then return "Destroyer" end
+        return "Flow"
+    end
+
+    local function CP_Save()
+        if not ExecutorCaps.Files then return end
+        pcall(function()
+            if not isfolder("EvoHubAlpha") then makefolder("EvoHubAlpha") end
+            writefile(CP_FILE, HttpService:JSONEncode({ Order = AutoCounter.Priority.Order, Skills = AutoCounter.Priority.Skills }))
+        end)
+    end
+
+    if ExecutorCaps.Files then
+        pcall(function()
+            if not isfile(CP_FILE) then return end
+            local data = HttpService:JSONDecode(readfile(CP_FILE))
+            if type(data) ~= "table" then return end
+            if type(data.Order) == "table" then AutoCounter.Priority.Order = data.Order end
+            if type(data.Skills) == "table" then AutoCounter.Priority.Skills = data.Skills end
+        end)
+    end
+
+    local function CP_Try(action, style)
+        if action == "Counter Skill" then
+            for _, sk in ipairs(CP_StyleSkills(style, CP_Kind(style))) do
+                if sk ~= "None" and not IsSkillOnCooldown(sk) then
+                    if style == "sae" and sk == "skill5" and not IsSaeReflex() then
+                        FireUse("Tspecialer")
+                        task.wait(0.03)
+                    end
+                    FireUse(sk)
+                    return true
+                end
+            end
+            return false
+        elseif action == "Dribble" then
+            if IsDribbleOnCooldown() then return false end
+            FireDribble(false)
+            return true
+        elseif action == "Dash" then
+            pcall(function() NET:FireServer(buffer.fromstring(buffers["base"]), { { "run" } }) end)
+            return true
+        elseif action == "Air Dribble" then
+            return AutoCounter.AirDribbleKick ~= nil and AutoCounter.AirDribbleKick() == true
+        end
+        return false
+    end
+
+    function AutoCounter.RunPriority(style)
+        if not AutoCounter.Priority.Enabled or not style or CP_SPECIAL[style] then return false end
+        for _, action in ipairs(AutoCounter.Priority.Order) do
+            if action ~= "None" and CP_Try(action, style) then return true end
+        end
+        return true
+    end
+
+    local CounterPrioritySection = MainSection("Counter", "Counter Priority", "right")
+
+    Library:CreateToggle(CounterPrioritySection, {
+        Name = "Use Counter Priority",
+        Default = false,
+        Callback = function(v) AutoCounter.Priority.Enabled = v == true end
+    })
+
+    for i, slot in ipairs(CP_SLOTS) do
+        Library:CreateDropdown(CounterPrioritySection, {
+            Name = slot .. " Action",
+            Options = CP_ACTIONS,
+            Default = AutoCounter.Priority.Order[i] or "None",
+            Callback = function(v)
+                AutoCounter.Priority.Order[i] = v
+                CP_Save()
+            end
+        })
+    end
+
+    local cpRefreshing = false
+    local cpDrops = { Normal = {}, Flow = {}, Destroyer = {} }
+
+    local function CP_Options(kind)
+        local opts = { "None" }
+        for _, sk in ipairs(CP_ALL_SKILLS) do
+            if FindSkillButton(sk) and not (kind == "Normal" and sk == "skill5") then
+                local n = CP_SkillName(sk)
+                table.insert(opts, n and (sk .. " - " .. n) or sk)
+            end
+        end
+        return opts
+    end
+
+    for _, kind in ipairs(CP_KINDS) do
+        for i = 1, 3 do
+            cpDrops[kind][i] = Library:CreateDropdown(CounterPrioritySection, {
+                Name = CP_KIND_LABEL[kind] .. " " .. CP_SLOTS[i],
+                Options = { "None" },
+                Default = "None",
+                Callback = function(v)
+                    if cpRefreshing then return end
+                    local style = Player:GetAttribute("style")
+                    if not style then return end
+                    local s = AutoCounter.Priority.Skills[style] or {}
+                    AutoCounter.Priority.Skills[style] = s
+                    if not s[kind] then s[kind] = table.clone(CP_StyleSkills(style, kind)) end
+                    for j = 1, 3 do
+                        if s[kind][j] == nil then s[kind][j] = "None" end
+                    end
+                    s[kind][i] = CP_SkillOf(v)
+                    CP_Save()
+                end
+            })
+        end
+    end
+
+    local function CP_ShowRinRows(show)
+        local container = CounterPrioritySection.Container
+        if not container then return end
+        for _, d in ipairs(container:GetDescendants()) do
+            if d:IsA("TextLabel") then
+                if d.Text:find("^Destroyer %(Rin%)") then
+                    local row = d.Parent and d.Parent.Parent
+                    if row and row:IsA("GuiObject") then row.Visible = show end
+                elseif d.Text:find("^Flow ") then
+                    local slot = d.Text:match("(%d%a%a)$")
+                    if slot then d.Text = (show and "Flow / Puppeteer " or "Flow ") .. slot end
+                end
+            end
+        end
+    end
+
+    local function CP_Refresh()
+        local style = Player:GetAttribute("style")
+        CP_ShowRinRows(style == "rin")
+        cpRefreshing = true
+        for _, kind in ipairs(CP_KINDS) do
+            local opts = CP_Options(kind)
+            local list = style and CP_StyleSkills(style, kind) or {}
+            for i = 1, 3 do
+                local d = cpDrops[kind][i]
+                if d and d.Refresh then
+                    pcall(function()
+                        d:Refresh(opts)
+                        local label = "None"
+                        for _, o in ipairs(opts) do
+                            if CP_SkillOf(o) == list[i] then label = o break end
+                        end
+                        d:SetValue(label, true)
+                    end)
+                end
+            end
+        end
+        cpRefreshing = false
+    end
+
+    AzlLife.Spawn(function()
+        local last = ""
+        while AzlLife.Active do
+            local parts = { tostring(Player:GetAttribute("style")) }
+            for _, sk in ipairs(CP_ALL_SKILLS) do table.insert(parts, tostring(CP_SkillName(sk))) end
+            local sig = table.concat(parts, "|")
+            if sig ~= last then
+                last = sig
+                CP_Refresh()
+            end
+            task.wait(1)
+        end
+    end)
+end
+
 function AutoCounter.GetRandomTeammate()
     local chars = Workspace:FindFirstChild("characters")
     local myChar = chars and chars:FindFirstChild(Player.Name)
@@ -2047,12 +2341,14 @@ function AutoCounter.PerformCounter()
         return
     end
 
-    if AutoCounter.ActionMode == "counter" and AutoCounter.PreferDribble then
+    if AutoCounter.ActionMode == "counter" and AutoCounter.PreferDribble and (not AutoCounter.Priority.Enabled or style == "reo" or style == "masterylorenzo" or style == "hiori") then
         if not IsDribbleOnCooldown() then
             FireDribble(false)
             return
         end
     end
+
+    if AutoCounter.RunPriority(style) then return end
 
     -- NEL Isagi: Skill 1 in Flow; retain the original selection outside Flow.
     if style == "nelisagi" and IsInFlow() then
@@ -2912,7 +3208,7 @@ Library:CreateToggle(AntiPriceSection, {
     Callback = function(v) if v then AntiPriceCheck.Start() else AntiPriceCheck.Stop() end end
 })
 
-local FastPickupSection = Library:CreateSection(MainCat, "Fast Auto-Pickup", "right")
+local FastPickupSection = MainSection("Steal & Ball", "Fast Auto-Pickup", "right")
 
 do
     local FastPickup = {
@@ -3142,9 +3438,9 @@ do
     })
 end
 
-local AutoQTESection = Library:CreateSection(MainCat, "Auto QTE", "right")
-local HideBlackSection = Library:CreateSection(MainCat, "Hide Black GUI", "left")
-local LegitNoStunSection = Library:CreateSection(MainCat, "Legit No Stun", "right")
+local AutoQTESection = MainSection("Utility", "Auto QTE", "right")
+local HideBlackSection = MainSection("Utility", "Hide Black GUI", "left")
+local LegitNoStunSection = MainSection("Utility", "Legit No Stun", "right")
 
 do
     local AutoQTE = { Enabled = false, Connection = nil, Processing = false }
@@ -3354,14 +3650,14 @@ Library:CreateToggle(HideBlackSection, {
 })
 
 if IS_MOBILE then
-    local section = Library:CreateSection(MainCat, "Mobile Keyboard", "right")
+    local section = MainSection("Utility", "Mobile Keyboard", "right")
     Library:CreateButton(section, {
         Name = "Mobile Keyboard",
         Callback = function() loadstring(game:HttpGet("https://pastebin.com/raw/PSKAdxnH"))() end
     })
 end
 
-local AirDribbleSection = Library:CreateSection(MainCat, "Air Dribble", "left")
+local AirDribbleSection = MainSection("Counter", "Air Dribble", "left")
 
 do
     local function AD_IsCutsceneActive()
@@ -3466,6 +3762,19 @@ do
         local dir = Vector3.new(look.X * AirDribble.Forward, AirDribble.Height, look.Z * AirDribble.Forward)
         if dir.Magnitude <= 0 then return Vector3.new(0, AirDribble.VectorScale, 0) end
         return dir.Unit * AirDribble.VectorScale
+    end
+
+    function AutoCounter.AirDribbleKick()
+        if AD_IsCutsceneActive() or not AD_HasBall() or HasMyIFrame() then return false end
+        if tick() - (AutoCounter.LastAirKick or -math.huge) < 0.15 then return false end
+        local hrp = Player.Character and Player.Character:FindFirstChild("HumanoidRootPart")
+        if not hrp then return false end
+        local kickVec = AirDribble.GetKickVector(hrp)
+        local ok, result = pcall(function()
+            return NET:FireServer(buffer.fromstring(buffers["base"]), { { "kick", AirDribble.Power, false, kickVec } })
+        end)
+        if ok and result ~= false then AutoCounter.LastAirKick = tick(); return true end
+        return false
     end
 
     function AirDribble.ExecuteDribble()
@@ -3706,7 +4015,242 @@ do
         AirDribble.SetMobileButton(true)
     end
 end
-local AutoVSSection = Library:CreateSection(MainCat, "Auto Variant Steal", "right")
+do
+    local PreferAirDribbleSection = MainSection("Counter", "Prefer Air Dribble", "left")
+    local ADC = { Enabled = false, Range = 25, InstantRange = 6, StealGrace = 0.6, ShowRange = true, HighlightTracked = true, PlayAnim = true }
+    local Ignore = {}
+    local lastAnimId = nil
+
+    local NotSkillFolders = {
+        Volley = true, Emotes = true, mvpAssets = true, MatchIntros = true,
+        OvertimeCutIn = true, CutscenePack = true, gkAssets = true,
+    }
+    local Skills = {}
+    AzlLife.Spawn(function()
+        local Resources = ReplicatedStorage:WaitForChild("Resources", 10)
+        if not Resources then return end
+        local tackle = Resources:FindFirstChild("tackle")
+        local tid = tackle and tackle:IsA("Animation") and tostring(tackle.AnimationId):match("%d+")
+        if tid then Skills[tid] = true end
+        for _, folder in ipairs(Resources:GetChildren()) do
+            if not folder:IsA("Animation") and not NotSkillFolders[folder.Name] then
+                for _, a in ipairs(folder:GetDescendants()) do
+                    local path = a:GetFullName():lower()
+                    if a:IsA("Animation") and not (path:find("victim") or path:find("cam") or path:find("teama?mate") or path:find("goal")) then
+                        local id = tostring(a.AnimationId):match("%d+")
+                        if id then Skills[id] = true end
+                    end
+                end
+            end
+        end
+    end)
+
+    local TackleSounds = {
+        ["137771919165585"] = true, ["136095107474705"] = true, ["135794884575834"] = true,
+        ["117676277921436"] = true, ["77834862567057"] = true, ["89339537870505"] = true,
+        ["86374214619488"] = true, ["83955271022581"] = true, ["80313615927187"] = true,
+        ["71212694698006"] = true, ["124780743838383"] = true,
+    }
+
+    local conns = {}
+    local function Keep(c) table.insert(conns, c) return c end
+
+    local function IsEnemy(model)
+        local mine, theirs = GetTeam(Player.Name), GetTeam(model.Name)
+        return mine ~= nil and theirs ~= nil and mine ~= theirs
+    end
+
+    local function MyIFrame()
+        local c = Player.Character
+        local st = c and c:FindFirstChild("state")
+        local f = st and st:FindFirstChild("iframe")
+        return f ~= nil and f.Value == true
+    end
+
+    local function Blocked()
+        if AutoCounter.InCutscene() then return true end
+        local char = Player.Character
+        if not char then return true end
+        return (char:GetAttribute("cantgetball") or char:GetAttribute("InMarble")) and true or false
+    end
+
+    local function PlayAnim()
+        local hum = Player.Character and Player.Character:FindFirstChildOfClass("Humanoid")
+        local animator = hum and (hum:FindFirstChildOfClass("Animator") or hum)
+        if not animator then return end
+        local anim = AzlLife.New("Animation")
+        anim.AnimationId = "rbxassetid://76587445975710"
+        local ok, tr = pcall(AzlLife.LoadAnimation, animator, anim)
+        anim:Destroy()
+        if ok and tr then
+            tr:Play(0)
+            AzlLife.Delay(2, function() pcall(function() tr:Stop(0); tr:Destroy() end); AzlLife.Tracks[tr] = nil end)
+        end
+    end
+
+    local tracked = {}
+    local lastKick = 0
+    local stealAt = 0
+    local enemyLostAt = 0
+
+    AzlLife.Spawn(function()
+        local rs = ReplicatedStorage:WaitForChild("workspace", 10)
+        local hv = rs and rs:WaitForChild("ballHolder", 10)
+        if not hv then return end
+        local holder = hv.Value
+        Keep(AzlLife.Connect(hv.Changed, function(v)
+            local now = os.clock()
+            if holder and holder ~= Player.Character and IsEnemy(holder) then enemyLostAt = now end
+            if v ~= nil and v == Player.Character and now - enemyLostAt < 1.5 then stealAt = now end
+            holder = v
+        end))
+    end)
+
+    local function EnemyDist(char)
+        local myChar = Player.Character
+        local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
+        local hrp = char:FindFirstChild("HumanoidRootPart")
+        if not myHrp or not hrp or char == myChar or not IsEnemy(char) then return nil end
+        return Vector3.new(hrp.Position.X - myHrp.Position.X, 0, hrp.Position.Z - myHrp.Position.Z).Magnitude
+    end
+
+    local function Kick(char)
+        if not ADC.Enabled or not HasBall() then return end
+        if os.clock() - lastKick < 0.15 or os.clock() - stealAt < ADC.StealGrace then return end
+        if MyIFrame() or Blocked() then return end
+        local d = EnemyDist(char)
+        if not d or d > ADC.Range then return end
+        if AutoCounter.AirDribbleKick and AutoCounter.AirDribbleKick() then
+            lastKick = os.clock()
+            if ADC.PlayAnim then AzlLife.Spawn(PlayAnim) end
+        end
+    end
+
+    local hooked = {}
+    local function HookChar(char)
+        if char.Name == Player.Name or hooked[char] then return end
+        local owned = {}
+        hooked[char] = owned
+        local function Keep(c) owned[#owned + 1] = c; return c end
+        local function onSound(s)
+            if s:IsA("Sound") then
+                Keep(AzlLife.Connect(s.Played, function()
+                    local id = tostring(s.SoundId):match("(%d+)")
+                    if id and TackleSounds[id] then Kick(char) end
+                end))
+            end
+        end
+        for _, d in ipairs(char:GetDescendants()) do onSound(d) end
+        Keep(AzlLife.Connect(char.DescendantAdded, onSound))
+        local hum = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 2)
+        local animator = hum and (hum:FindFirstChildOfClass("Animator") or hum:WaitForChild("Animator", 2))
+        if animator and char.Parent and hooked[char] == owned then
+            Keep(AzlLife.Connect(animator.AnimationPlayed, function(tr)
+                local id = tr.Animation and tostring(tr.Animation.AnimationId):match("%d+")
+                if not id or Ignore[id] or not Skills[id] then return end
+                lastAnimId = id
+                Kick(char)
+            end))
+        end
+    end
+
+    local function Untrack(c)
+        local hl = tracked[c]
+        if hl then pcall(function() hl:Destroy() end) end
+        tracked[c] = nil
+    end
+
+    local rangeFolder = AzlLife.New("Folder")
+    rangeFolder.Name = "AzlAirDribbleCounterRange"
+    rangeFolder.Parent = Workspace
+    local rangeBase, circle, rangeGui = AutoCounter.CreateRangeRing(Color3.fromRGB(255, 80, 80), 0.88, Color3.fromRGB(255, 120, 120), 1)
+    local inner = AzlLife.New("Frame")
+    inner.AnchorPoint = Vector2.new(0.5, 0.5)
+    inner.Position = UDim2.fromScale(0.5, 0.5)
+    inner.BackgroundColor3 = Color3.fromRGB(255, 200, 60)
+    inner.BackgroundTransparency = 0.8
+    inner.BorderSizePixel = 0
+    inner.Parent = rangeGui
+    AzlLife.New("UICorner", inner).CornerRadius = UDim.new(1, 0)
+
+    local function Shutdown()
+        for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+        for c in pairs(tracked) do Untrack(c) end
+        pcall(function() rangeFolder:Destroy() end)
+    end
+
+    AzlLife.RegisterStop(Shutdown)
+    AzlLife.Spawn(function()
+        local chars = Workspace:WaitForChild("characters")
+        for _, c in ipairs(chars:GetChildren()) do AzlLife.Spawn(HookChar, c) end
+        Keep(AzlLife.Connect(chars.ChildAdded, function(c) AzlLife.Spawn(HookChar, c) end))
+        Keep(AzlLife.Connect(chars.ChildRemoved, function(c)
+            Untrack(c)
+            for _, conn in ipairs(hooked[c] or {}) do conn:Disconnect() end
+            hooked[c] = nil
+        end))
+
+        Keep(AzlLife.Connect(RunService.Heartbeat, function()
+            if not AzlLife.Active then return end
+            if not ADC.Enabled then
+                if next(tracked) then for c in pairs(tracked) do Untrack(c) end end
+                return
+            end
+            for _, c in ipairs(chars:GetChildren()) do
+                local d = ADC.Enabled and EnemyDist(c)
+                local inRange = d and d <= ADC.Range + (tracked[c] and 2 or 0)
+                if inRange and d <= ADC.InstantRange then Kick(c) end
+                if inRange and not tracked[c] then
+                    local hl = AzlLife.New("Highlight")
+                    hl.FillTransparency = 1
+                    hl.OutlineColor = Color3.fromRGB(255, 80, 80)
+                    hl.Enabled = ADC.HighlightTracked
+                    hl.Parent = c
+                    tracked[c] = hl
+                elseif not inRange and tracked[c] then
+                    Untrack(c)
+                elseif tracked[c] then
+                    tracked[c].Enabled = ADC.HighlightTracked
+                end
+            end
+        end))
+
+        Keep(AzlLife.Connect(RunService.RenderStepped, function()
+            if not ADC.Enabled then if rangeBase.Parent then rangeBase.Parent = nil end; return end
+            local hrp = Player.Character and Player.Character:FindFirstChild("HumanoidRootPart")
+            if not (ADC.Enabled and ADC.ShowRange and hrp) then
+                rangeBase.Parent = nil
+                return
+            end
+            local r = ADC.Range
+            rangeBase.Size = Vector3.new(r * 2, 0.05, r * 2)
+            rangeBase.CFrame = CFrame.new(hrp.Position - Vector3.new(0, 3.2, 0))
+            circle.BackgroundTransparency = next(tracked) and 0.75 or 0.88
+            local s = math.clamp(ADC.InstantRange / r, 0, 1)
+            inner.Size = UDim2.fromScale(s, s)
+            if rangeBase.Parent ~= rangeFolder then rangeBase.Parent = rangeFolder end
+        end))
+    end)
+
+    Library:CreateToggle(PreferAirDribbleSection, { Name = "Prefer Air Dribble", Default = false, Callback = function(v) ADC.Enabled = v == true end })
+    Library:CreateSlider(PreferAirDribbleSection, { Name = "Range", Min = 5, Max = 60, Default = 25, Step = 0.5, Suffix = " studs", Callback = function(v) ADC.Range = v end })
+    Library:CreateSlider(PreferAirDribbleSection, { Name = "Instant Range", Min = 0, Max = 20, Default = 6, Step = 0.5, Suffix = " studs", Callback = function(v) ADC.InstantRange = v end })
+    Library:CreateSlider(PreferAirDribbleSection, { Name = "Steal Grace", Min = 0, Max = 2, Default = 0.6, Step = 0.05, Suffix = "s", Callback = function(v) ADC.StealGrace = v end })
+    Library:CreateToggle(PreferAirDribbleSection, { Name = "Show Range", Default = true, Callback = function(v) ADC.ShowRange = v == true end })
+    Library:CreateToggle(PreferAirDribbleSection, { Name = "Highlight Tracked", Default = true, Callback = function(v) ADC.HighlightTracked = v == true end })
+    Library:CreateToggle(PreferAirDribbleSection, { Name = "Play Animation", Default = true, Callback = function(v) ADC.PlayAnim = v == true end })
+    Library:CreateButton(PreferAirDribbleSection, {
+        Name = "Ignore Last Anim",
+        Callback = function()
+            if lastAnimId then
+                Ignore[lastAnimId] = true
+                SafeNotify("Ignoring anim " .. lastAnimId, 3)
+            end
+        end
+    })
+end
+
+local AutoVSSection = MainSection("Steal & Ball", "Auto Variant Steal", "right")
 
 do
     local AutoVariantSteal = {
@@ -4056,7 +4600,7 @@ do
     })
 end
 
-local ShotPredictorSection = Library:CreateSection(MainCat, "Shot Predictor", "left")
+local ShotPredictorSection = MainSection("Line Ups", "Shot Predictor", "left")
 
 do
     -- Separate function frame: predictor locals must not share the outer chunk registers.
@@ -4714,6 +5258,18 @@ do
         LineColor = Color3.fromRGB(245, 245, 245),
         SecondaryColor = Color3.fromRGB(245, 245, 245),
         LandingMarkerColor = Color3.fromRGB(245, 245, 245),
+    }
+
+    local spDefaultEnemyConfig = {
+        Curve = nil,
+        CurvePower = 0,
+        CurveTime = 0,
+        DefaultShotPower = 110,
+        DefaultSpeed = 1.4,
+        MaxTime = 3.0,
+        LineColor = Color3.fromRGB(255, 60, 60),
+        SecondaryColor = Color3.fromRGB(255, 140, 140),
+        LandingMarkerColor = Color3.fromRGB(255, 70, 70),
     }
 
     local sp_v3_new = Vector3.new
@@ -6265,13 +6821,14 @@ do
         if isEnemy then
             local look = targetHrp.CFrame.LookVector
             local hMag = math.sqrt(look.X * look.X + look.Z * look.Z)
-            if hMag > 0.001 then
-                dir = sp_v3_new(look.X / hMag, 0, look.Z / hMag)
-            else
-                dir = sp_v3_new(0, 0, 1)
-            end
+            local hx, hz = 0, 1
+            if hMag > 0.001 then hx, hz = look.X / hMag, look.Z / hMag end
+            local elevTable = targetConfig.ElevTable
+            local elevY = targetConfig.MinElevationY or (elevTable and elevTable[1] and elevTable[1][2]) or 0.0734
+            local m = math.sqrt(1 + elevY * elevY)
+            dir = sp_v3_new(hx / m, elevY / m, hz / m)
             vel = dir * baseSpeed
-            startPos = targetHrp.Position
+            startPos = spGetBallOrigin(targetChar, targetHrp, dir)
             startCF = sp_cf_lookAt(startPos, startPos + dir)
         else
             dir = spResolveDirection(targetHrp, profile)
@@ -6302,7 +6859,7 @@ do
             spShotParamsObj.CurveAccel = targetConfig.CurveAccelAbs / baseSpeed
         end
         spShotParamsObj.maxTime = targetConfig.MaxTime
-        spShotParamsObj.NoY = isEnemy
+        spShotParamsObj.NoY = false
         spShotParamsObj.GroundRoll = false
         spShotParamsObj.UseExactPhysics = exact
         spShotParamsObj.Gravity = targetConfig.Gravity
@@ -6640,7 +7197,7 @@ do
                 end
                 if valid then
                     local enemyStyle = spGetCharacterStyle(enemyChar) or ""
-                    local cfg = STYLES_CONFIG[enemyStyle]
+                    local cfg = STYLES_CONFIG[enemyStyle] or spDefaultEnemyConfig
                     showStraightFlow = spCanPredictStraightFlow(enemyChar, enemyStyle, true)
                     if cfg or showStraightFlow then
                         targetChar = enemyChar
@@ -6948,6 +7505,15 @@ AutoLineUps.StylesConfig = {
         flow = true,
         points = { A = {}, B = {} }
     },
+    rin_trivela = {
+        skillName = "skill4",
+        requiredToolName = "Trivela",
+        markerColor = Color3.fromRGB(255, 140, 0),
+        requiredKey = Enum.KeyCode.Four,
+        flow = true,
+        requireEnemyRadius = 30,
+        points = { A = {}, B = {} }
+    },
     kaiser = {
         skillName = "skill2",
         markerColor = Color3.fromRGB(148, 242, 240),
@@ -7078,6 +7644,16 @@ function AutoLineUps.GetTeam()
     return t and t.Value or nil
 end
 
+function AutoLineUps.GetFlowCfg(style)
+    local trivelaName = style .. "_trivela"
+    local trivelaCfg = AutoLineUps.StylesConfig[trivelaName]
+    if trivelaCfg and AutoLineUps.MatchesRequiredTool(trivelaCfg) then
+        return trivelaName, trivelaCfg
+    end
+    local flowName = style .. "_flow"
+    return flowName, AutoLineUps.StylesConfig[flowName]
+end
+
 function AutoLineUps.GetStyle()
     if SecretAwakening and SecretAwakening.Active and tick() < SecretAwakening.ExpiresAt then
         return "rin"
@@ -7103,7 +7679,8 @@ function AutoLineUps.UpdateFlowState()
     end
     local flowObj = AutoLineUps.GetFlow()
     if not flowObj then
-        AutoLineUps.FlowState.HasFlow = false
+        local c = Player.Character
+        AutoLineUps.FlowState.HasFlow = c ~= nil and c:GetAttribute("FlowActive") == true
         AutoLineUps.FlowState.WasAbove100 = false
         AutoLineUps.FlowState.LastFlowValue = 0
         AutoLineUps.ReoFlowUsedThisCycle = false
@@ -7134,6 +7711,11 @@ function AutoLineUps.UpdateFlowState()
         AutoLineUps.FlowState.HasFlow = false
         AutoLineUps.ReoFlowUsedThisCycle = false
     end
+    local flowChar = Player.Character
+    local chars = Workspace:FindFirstChild("characters")
+    local match = chars and chars:FindFirstChild(Player.Name)
+    AutoLineUps.FlowState.HasFlow = (flowChar ~= nil and flowChar:GetAttribute("FlowActive") == true)
+        or (match ~= nil and match:GetAttribute("FlowActive") == true) or false
     AutoLineUps.FlowState.LastFlowValue = value
 end
 
@@ -7320,8 +7902,7 @@ function AutoLineUps.CreateMarkers()
             table.insert(configsToUse, { config = reoCfg, name = "reo", isReo = false })
         end
     else
-        local flowCfgName = style .. "_flow"
-        local flowCfg = AutoLineUps.StylesConfig[flowCfgName]
+        local flowCfgName, flowCfg = AutoLineUps.GetFlowCfg(style)
         local hasFlow = AutoLineUps.FlowState.HasFlow
         local hasFlowCfg = flowCfg and flowCfg.flow and flowCfg.points and flowCfg.points[team] and AutoLineUps.MatchesRequiredTool(flowCfg)
         local shouldDisableRegular = AutoLineUps.Config.disableRegularInFlow and hasFlow and hasFlowCfg
@@ -7417,7 +7998,7 @@ function AutoLineUps.GetActivePoint(shotStyle)
         local mappedStyle = skill4Name and AutoLineUps.ReoSkillMapping[skill4Name]
         if mappedStyle then
             local cfg = AutoLineUps.StylesConfig[mappedStyle]
-            if cfg and cfg.points[team] then
+            if cfg and cfg.points[team] and (not cfg.flow or AutoLineUps.FlowState.HasFlow) then
                 table.insert(configsToCheck,
                     {
                         skillName = "skill4",
@@ -7437,7 +8018,7 @@ function AutoLineUps.GetActivePoint(shotStyle)
             table.insert(configsToCheck, reoCfg)
         end
     else
-        local flowCfg = AutoLineUps.StylesConfig[style .. "_flow"]
+        local _, flowCfg = AutoLineUps.GetFlowCfg(style)
         local hasFlow = AutoLineUps.FlowState.HasFlow
         local hasFlowCfg = flowCfg and flowCfg.flow and flowCfg.points and flowCfg.points[team] and AutoLineUps.MatchesRequiredTool(flowCfg)
         local shouldDisableRegular = AutoLineUps.Config.disableRegularInFlow and hasFlow and hasFlowCfg
@@ -8536,7 +9117,7 @@ function AutoLineUps.Execute(dt)
     local success, err = pcall(function()
         if isCancelled() then return end
         AutoLineUps.ApplyLineupAim()
-        local isKill = (cfg.skillName == "skill4" and (AutoLineUps.CurrentStyle == "rin" or cfg.flow or AutoLineUps.CurrentReoSkill == "Kill."))
+        local isKill = (cfg.skillName == "skill4" and cfg.requiredToolName ~= "Trivela" and (AutoLineUps.CurrentStyle == "rin" or cfg.flow or AutoLineUps.CurrentReoSkill == "Kill."))
         -- Lock yaw before a non-spinning shot, without changing its position.
         local nonSpin = not AutoLineUps.Config.spinBeforeShot and not AutoLineUps.Config.reverseBeforeShot
         local nonSpinStarted
@@ -8687,6 +9268,7 @@ function AutoLineUps.Start()
                 reoSkillChanged = true
                 AutoLineUps.CurrentReoSkill = newReoSkill4
                 AutoLineUps.CurrentReoSkill3 = newReoSkill3
+                if LineUpCreator and LineUpCreator.RefreshDropdown then LineUpCreator.RefreshDropdown() end
             end
         elseif newStyle == "rin" then
             local tool = AutoLineUps.GetSkillToolName("skill4")
@@ -9004,6 +9586,7 @@ LineUpCreator = {
         ["100709498654724"] = "kaiser",
         ["113561329577143"] = "rin",
         ["130521968154479"] = "rin_flow",
+        ["72384842123850"] = "rin_trivela",
         ["102279684195373"] = "yukimiya",
         ["79731379179063"] = "yukimiya_flow",
         ["76200134398422"] = "sae",
@@ -9200,7 +9783,7 @@ function LineUpCreator.ApplyCustomLineUps()
     end
     for _, lineup in ipairs(LineUpCreator.CustomLineUps) do
         local styleName = lineup.style
-        if lineup.isFlow and not string.find(styleName, "_flow") then styleName = styleName .. "_flow" end
+        if lineup.isFlow and not string.find(styleName, "_flow") and styleName ~= "rin_trivela" then styleName = styleName .. "_flow" end
         local cfg = AutoLineUps.StylesConfig[styleName]
         if cfg and cfg.points[lineup.team] then
             table.insert(cfg.points[lineup.team], {
@@ -9300,7 +9883,7 @@ end
 function LineUpCreator.HasFlow()
     local flowObj = AutoLineUps.GetFlow()
     if not flowObj then return false end
-    return AutoLineUps.FlowState.HasFlow or flowObj.Value >= 100
+    return AutoLineUps.FlowState.HasFlow
 end
 
 -- Manual calibration is independent of the new-lineup recorder. The selected
@@ -9324,7 +9907,7 @@ end
 
 function LineUpCreator.CalibrationStyle(record)
     local style = record.style
-    if record.isFlow and not string.find(style, "_flow", 1, true) then style = style .. "_flow" end
+    if record.isFlow and not string.find(style, "_flow", 1, true) and style ~= "rin_trivela" then style = style .. "_flow" end
     return style
 end
 
@@ -9564,7 +10147,7 @@ function LineUpCreator.OnShotDetected(styleName, savedPosition, savedMouseTarget
         or (LineUpCreator.CalibrationSuppressStyle == styleName and tick() < (LineUpCreator.CalibrationSuppressUntil or 0)) then return end
     if not LineUpCreator.ActivePitch or LineUpCreator.PitchMap ~= Workspace:FindFirstChild("map") then return end
     local team = AutoLineUps.GetTeam()
-    local isFlow = string.find(styleName, "_flow") ~= nil
+    local isFlow = string.find(styleName, "_flow") ~= nil or styleName == "rin_trivela"
     if not savedPosition or not savedMouseTarget or not team then return end
     if styleName ~= "yukimiya" and styleName ~= "yukimiya_screw" and LineUpCreator.IsNearExistingLineup(savedPosition, styleName, team) then return end
 
@@ -9669,7 +10252,7 @@ function LineUpCreator.SaveLatest()
         return
     end
     local lineup = LineUpCreator.LatestLineUp
-    if lineup.isFlow and not string.find(lineup.style, "_flow") then
+    if lineup.isFlow and not string.find(lineup.style, "_flow") and lineup.style ~= "rin_trivela" then
         lineup.style = lineup.style .. "_flow"
     end
     table.insert(LineUpCreator.CustomLineUps, lineup)
@@ -9705,7 +10288,7 @@ function LineUpCreator.DeleteLatest()
         local removed = table.remove(LineUpCreator.CustomLineUps)
         LineUpCreator.SaveConfig()
         local styleName = removed.style
-        if removed.isFlow and not string.find(styleName, "_flow") then styleName = styleName .. "_flow" end
+        if removed.isFlow and not string.find(styleName, "_flow") and styleName ~= "rin_trivela" then styleName = styleName .. "_flow" end
         local cfg = AutoLineUps.StylesConfig[styleName]
         if cfg and cfg.points[removed.team] then
             for i = #cfg.points[removed.team], 1, -1 do
@@ -9952,20 +10535,39 @@ Library:CreateButton(LineUpCreatorSection, {
 local LineUpIndexMap = {}
 local SelectedLineUpIndex = nil
 
+function LineUpCreator.BaseStyle(style)
+    return (tostring(style):gsub("_flow%d?$", ""):gsub("_curve$", ""):gsub("_strong$", ""):gsub("_screw$", ""):gsub("_trivela$", ""):gsub("_reflex$", ""))
+end
+
+function LineUpCreator.AllowedBaseStyles()
+    local allowed = {}
+    local s = Player:GetAttribute("style")
+    if s == "masterykaiser" then s = "kaiser" end
+    if s then allowed[s] = true end
+    local shown = AutoLineUps.GetStyle and AutoLineUps.GetStyle()
+    if shown then allowed[LineUpCreator.BaseStyle(shown)] = true end
+    local reoSkill = s == "reo" and AutoLineUps.GetReoSkill4Name()
+    local reoMapped = reoSkill and AutoLineUps.ReoSkillMapping[reoSkill]
+    if s == "reo" and reoMapped then allowed[LineUpCreator.BaseStyle(reoMapped)] = true end
+    return allowed
+end
+
 local function GetLineUpOptions()
     local options = { "None" }
     LineUpIndexMap = {}
     local currentStyle = Player:GetAttribute("style")
     if currentStyle == "masterykaiser" then currentStyle = "kaiser" end
+    local allowed = LineUpCreator.AllowedBaseStyles()
     if LineUpCreator.CustomLineUps and currentStyle then
         local displayIndex = 1
         for i, lineup in ipairs(LineUpCreator.CustomLineUps) do
-            local baseStyle = lineup.style:gsub("_flow%d?$", ""):gsub("_curve$", ""):gsub("_strong$", ""):gsub("_screw$", "")
-            if baseStyle == currentStyle then
+            if allowed[LineUpCreator.BaseStyle(lineup.style)] then
                 local flowText = lineup.isFlow and " (flow)" or ""
                 local curveText = string.find(lineup.style, "_curve") and " (curve)" or ""
                 local strongText = string.find(lineup.style, "_strong") and " (strong)" or ""
-                table.insert(options, displayIndex .. ". " .. lineup.team .. flowText .. curveText .. strongText .. (lineup.style:find("_screw", 1, true) and " (screw)" or ""))
+                local screwText = string.find(lineup.style, "_screw") and " (screw)" or ""
+                local trivelaText = string.find(lineup.style, "_trivela") and " (trivela)" or ""
+                table.insert(options, displayIndex .. ". " .. lineup.team .. flowText .. curveText .. strongText .. screwText .. trivelaText)
                 LineUpIndexMap[displayIndex] = i
                 displayIndex = displayIndex + 1
             end
@@ -10026,7 +10628,7 @@ Library:CreateButton(LineUpCreatorSection, {
         end
         local removed = LineUpCreator.CustomLineUps[SelectedLineUpIndex]
         local styleName = removed.style
-        if removed.isFlow and not string.find(styleName, "_flow$") then styleName = styleName .. "_flow" end
+        if removed.isFlow and not string.find(styleName, "_flow$") and styleName ~= "rin_trivela" then styleName = styleName .. "_flow" end
         local cfg = AutoLineUps.StylesConfig[styleName]
         if cfg and cfg.points[removed.team] then
             for i = #cfg.points[removed.team], 1, -1 do
@@ -10046,7 +10648,7 @@ Library:CreateButton(LineUpCreatorSection, {
     end
 })
 
-local OffBallAwkSection = Library:CreateSection(MainCat, "Off Ball Awk", "right")
+local OffBallAwkSection = MainSection("Steal & Ball", "Off Ball Awk", "right")
 
 local OffBallAwk = {
     Enabled = false,
@@ -10182,7 +10784,7 @@ Library:CreateSlider(OffBallAwkSection, {
     Callback = function(v) OffBallAwk.MinBallSpeed = v end
 })
 
-local DubSection = Library:CreateSection(MainCat, "Misc Features", "right")
+local DubSection = MainSection("Utility", "Misc Features", "right")
 
 local InfPassRange = {
     Enabled = false,
@@ -10384,7 +10986,7 @@ Library:CreateButton(DubSection, {
     end
 })
 
-local NameProtectSection = Library:CreateSection(MainCat, "Name Protect", "right")
+local NameProtectSection = MainSection("Utility", "Name Protect", "right")
 
 NameProtect = {
     Enabled = false,
@@ -12027,6 +12629,104 @@ do
         { name = "Naruhaya Footwork", animIds = { "82240286756891" }, delay = 0.33, duration = 0.45, maxDistance = 10, defaultDistance = 6 })
     MoveBuff.Create(IsagiSection,
         { name = "Reflex Shot Run Distance Increase", animIds = { "106307629508344" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+
+    local IsagiInstantSection = Library:CreateSection(IsagiCat, "Instant Skills", "right")
+    local IsagiMoveItSection = Library:CreateSection(IsagiCat, "Auto MOVE IT", "left")
+
+    local IsagiSkills = {
+        AutoMoveIt = false,
+        MoveItRange = 47,
+        ShowRange = false,
+        InstantDirect = false,
+        Executing = false,
+        LastMoveIt = 0,
+    }
+
+    function IsagiSkills.InFlow()
+        local char = Player.Character
+        return char ~= nil and char:GetAttribute("FlowActive") == true
+    end
+
+    function IsagiSkills.Holder()
+        local rs = ReplicatedStorage:FindFirstChild("workspace")
+        local hv = rs and rs:FindFirstChild("ballHolder")
+        return hv and hv.Value
+    end
+
+    function IsagiSkills.RawTeam(model)
+        local st = model and model:FindFirstChild("state")
+        local t = st and st:FindFirstChild("team")
+        return t and t.Value or nil
+    end
+
+    function IsagiSkills.IsMate(model)
+        if model.Name == "Dummy" then return true end
+        local mine, theirs = IsagiSkills.RawTeam(Player.Character), IsagiSkills.RawTeam(model)
+        return mine ~= nil and mine == theirs and mine ~= "lobby" and mine ~= "Spectators"
+    end
+
+    AzlLife.Connect(RunService.Heartbeat, function()
+        if not IsagiSkills.AutoMoveIt or os.clock() - IsagiSkills.LastMoveIt < 1 then return end
+        if Player:GetAttribute("style") ~= "isagi" or not IsagiSkills.InFlow() or AutoCounter.InCutscene() then return end
+        local h = IsagiSkills.Holder()
+        local char = Player.Character
+        if not (h and char and h ~= char and h:IsA("Model") and IsagiSkills.IsMate(h)) then return end
+        local a, b = h:FindFirstChild("HumanoidRootPart"), char:FindFirstChild("HumanoidRootPart")
+        if not (a and b) or (a.Position - b.Position).Magnitude > IsagiSkills.MoveItRange then return end
+        if not InstantSkill.HasToolText("skill5", "MOVE IT") or IsSkillOnCooldown("skill5") then return end
+        IsagiSkills.LastMoveIt = os.clock()
+        FireUse("skill5")
+    end)
+
+    function IsagiSkills.ExecuteDirect()
+        if IsagiSkills.Executing or not IsagiSkills.InstantDirect then return end
+        if Player:GetAttribute("style") ~= "isagi" or not IsagiSkills.InFlow() or AutoCounter.InCutscene() then return end
+        if not HasBall() or IsSkillOnCooldown("skill3") then return end
+        local hrp = Player.Character and Player.Character:FindFirstChild("HumanoidRootPart")
+        if not hrp then return end
+        IsagiSkills.Executing = true
+        local look = hrp.CFrame.LookVector
+        local dir = Vector3.new(look.X * 1.25, 50, look.Z * 1.25)
+        pcall(function()
+            NET:FireServer(buffer.fromstring(buffers["base"]), { { "kick", 24, false, dir.Unit * 50 } })
+        end)
+        task.wait(0.06)
+        if IsagiSkills.InstantDirect and Player:GetAttribute("style") == "isagi" and IsagiSkills.InFlow() and not AutoCounter.InCutscene() then FireUse("skill3") end
+        SafeNotify("Instant MY DIRECT SHOT Executed", 1)
+        IsagiSkills.Executing = false
+    end
+
+    do
+        local rangeFolder = AzlLife.New("Folder")
+        rangeFolder.Name = "AzlIsagiMoveItRange"
+        rangeFolder.Parent = Workspace
+        local rangeBase, circle, rangeGui = AutoCounter.CreateRangeRing(Color3.fromRGB(90, 160, 255), 0.85, Color3.fromRGB(120, 180, 255), 1)
+        AzlLife.Connect(RunService.RenderStepped, function()
+            if not IsagiSkills.ShowRange or not IsagiSkills.AutoMoveIt then if rangeBase.Parent then rangeBase.Parent = nil end; return end
+            local hrp = Player.Character and Player.Character:FindFirstChild("HumanoidRootPart")
+            if not (IsagiSkills.ShowRange and IsagiSkills.AutoMoveIt and hrp and Player:GetAttribute("style") == "isagi") then
+                rangeBase.Parent = nil
+                return
+            end
+            local r = IsagiSkills.MoveItRange
+            rangeBase.Size = Vector3.new(r * 2, 0.05, r * 2)
+            rangeBase.CFrame = CFrame.new(hrp.Position - Vector3.new(0, 3.2, 0))
+            if rangeBase.Parent ~= rangeFolder then rangeBase.Parent = rangeFolder end
+        end)
+    end
+
+    Library:CreateToggle(IsagiMoveItSection, { Name = "Auto MOVE IT", Default = false, Callback = function(v) IsagiSkills.AutoMoveIt = v == true end })
+    Library:CreateSlider(IsagiMoveItSection, { Name = "MOVE IT Range", Min = 5, Max = 47, Default = 47, Step = 1, Suffix = " studs", Callback = function(v) IsagiSkills.MoveItRange = v end })
+    Library:CreateToggle(IsagiMoveItSection, { Name = "Show MOVE IT Range", Default = false, Callback = function(v) IsagiSkills.ShowRange = v == true end })
+
+    Library:CreateToggle(IsagiInstantSection, { Name = "Instant MY DIRECT SHOT", Default = false, Callback = function(v) IsagiSkills.InstantDirect = v == true end })
+    Library:CreateKeybind(IsagiInstantSection, {
+        Name = "Instant MY DIRECT SHOT Keybind",
+        Default = Enum.KeyCode.V,
+        Mode = "Hold",
+        ManualWatermark = true,
+        Callback = function(active) if active then AzlLife.Spawn(IsagiSkills.ExecuteDirect) end end
+    })
 end
 
 do
@@ -12041,6 +12741,162 @@ do
         { name = "Mach Cut-In Dash", animIds = { "133945265328817", "88448030655006" }, delay = 0.625, duration = 0.15, maxDistance = 10, defaultDistance = 6, useMovement = true })
     MoveBuff.Create(ChigiriSection,
         { name = "Blitz", animIds = { "87517087691471" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4 })
+
+    local ChigiriBlitzSection = Library:CreateSection(ChigiriCat, "Auto Blitz Steal", "right")
+    local ChigiriGoldenSection = Library:CreateSection(ChigiriCat, "Golden Zone", "right")
+
+    local ChigiriSkills = {
+        AutoBlitz = false,
+        BlitzMin = 40,
+        BlitzMax = 85,
+        BlitzWidth = 8,
+        RequireBack = false,
+        BackAngle = 70,
+        LockTime = 0.5,
+        ShowRange = false,
+        GoldenBoost = false,
+        GoldenSpeed = 15,
+        LastBlitz = 0,
+    }
+
+    function ChigiriSkills.RawTeam(model)
+        local st = model and model:FindFirstChild("state")
+        local t = st and st:FindFirstChild("team")
+        return t and t.Value or nil
+    end
+
+    function ChigiriSkills.IsEnemy(model)
+        if model.Name == "Dummy" then return true end
+        local mine, theirs = ChigiriSkills.RawTeam(Player.Character), ChigiriSkills.RawTeam(model)
+        if not (mine and theirs) then return true end
+        return mine ~= theirs and theirs ~= "lobby" and theirs ~= "Spectators"
+    end
+
+    function ChigiriSkills.Holder()
+        local rs = ReplicatedStorage:FindFirstChild("workspace")
+        local hv = rs and rs:FindFirstChild("ballHolder")
+        return hv and hv.Value
+    end
+
+    function ChigiriSkills.BehindAngle(enemyHRP, myPos)
+        local look = Vector3.new(enemyHRP.CFrame.LookVector.X, 0, enemyHRP.CFrame.LookVector.Z)
+        local toMe = Vector3.new(myPos.X - enemyHRP.Position.X, 0, myPos.Z - enemyHRP.Position.Z)
+        if look.Magnitude < 0.01 or toMe.Magnitude < 0.01 then return 0 end
+        return 180 - math.deg(math.acos(math.clamp(look.Unit:Dot(toMe.Unit), -1, 1)))
+    end
+
+    function ChigiriSkills.AimAt(target)
+        local hrp = Player.Character and Player.Character:FindFirstChild("HumanoidRootPart")
+        if not (hrp and target and target.Parent) then return end
+        local vel = target.AssemblyLinearVelocity
+        local pos = target.Position + Vector3.new(vel.X, 0, vel.Z) * 0.1
+        local flat = Vector3.new(pos.X - hrp.Position.X, 0, pos.Z - hrp.Position.Z)
+        if flat.Magnitude < 0.1 then return end
+        flat = flat.Unit
+        hrp.CFrame = CFrame.lookAt(hrp.Position, hrp.Position + flat)
+        local cam = Workspace.CurrentCamera
+        if cam then
+            local focus = hrp.Position + Vector3.new(0, 1.5, 0)
+            local dist = (cam.CFrame.Position - focus).Magnitude
+            local dir = Vector3.new(flat.X, math.clamp(cam.CFrame.LookVector.Y, -0.6, 0.2), flat.Z).Unit
+            cam.CFrame = CFrame.lookAt(focus - dir * dist, focus)
+        end
+        local p = NET and NET.GetPackets and NET.GetPackets()
+        local cfPk = p and (p.clientCFrame or p.bytenet_clientCFrame)
+        if cam and cfPk and cfPk.send then
+            pcall(cfPk.send, {
+                adjustedDirection = Vector3.new(flat.X, math.clamp(cam.CFrame.LookVector.Y, -1, 1), flat.Z),
+                camCFrame = cam.CFrame,
+            })
+        end
+    end
+
+    function ChigiriSkills.StopLock()
+        pcall(function() RunService:UnbindFromRenderStep("AzlChigiriBlitzAim") end)
+        local hum = ChigiriSkills.LockHum
+        if hum and hum.Parent then hum.AutoRotate = ChigiriSkills.OldAuto end
+        ChigiriSkills.LockHum, ChigiriSkills.OldAuto = nil, nil
+        ChigiriSkills.LockToken = (ChigiriSkills.LockToken or 0) + 1
+    end
+    AzlLife.RegisterStop(ChigiriSkills.StopLock)
+    function ChigiriSkills.LockOn(target, duration)
+        ChigiriSkills.StopLock()
+        local hum = Player.Character and Player.Character:FindFirstChildOfClass("Humanoid")
+        if not hum then return end
+        ChigiriSkills.LockHum, ChigiriSkills.OldAuto = hum, hum.AutoRotate
+        hum.AutoRotate = false
+        local token = ChigiriSkills.LockToken
+        RunService:BindToRenderStep("AzlChigiriBlitzAim", Enum.RenderPriority.Camera.Value + 1, function()
+            if not AzlLife.Active or not ChigiriSkills.AutoBlitz or Player:GetAttribute("style") ~= "chigiri" or AutoCounter.InCutscene() then ChigiriSkills.StopLock(); return end
+            ChigiriSkills.AimAt(target)
+        end)
+        AzlLife.Delay(duration, function()
+            if ChigiriSkills.LockToken == token then ChigiriSkills.StopLock() end
+        end)
+    end
+
+    AzlLife.Connect(RunService.Heartbeat, function(dt)
+        if not ChigiriSkills.GoldenBoost and not ChigiriSkills.AutoBlitz then return end
+        if Player:GetAttribute("style") ~= "chigiri" or AutoCounter.InCutscene() then return end
+        local char = Player.Character
+        if ChigiriSkills.GoldenBoost and char and char:GetAttribute("InGoldenZoneRun") then
+            local hrp = char:FindFirstChild("HumanoidRootPart")
+            local hum = char:FindFirstChildOfClass("Humanoid")
+            if hrp and hum then
+                local md = hum.MoveDirection
+                if md.Magnitude < 0.1 then md = hrp.CFrame.LookVector end
+                md = Vector3.new(md.X, 0, md.Z)
+                if md.Magnitude > 0.1 then hrp.CFrame = hrp.CFrame + md.Unit * ChigiriSkills.GoldenSpeed * dt end
+            end
+        end
+
+        if not ChigiriSkills.AutoBlitz or os.clock() - ChigiriSkills.LastBlitz < 1 then return end
+        if Player:GetAttribute("style") ~= "chigiri" then return end
+        local h = ChigiriSkills.Holder()
+        if not (h and char and h ~= char and h:IsA("Model") and ChigiriSkills.IsEnemy(h)) then return end
+        local ehrp, hrp = h:FindFirstChild("HumanoidRootPart"), char:FindFirstChild("HumanoidRootPart")
+        if not (ehrp and hrp) then return end
+        local d = (ehrp.Position - hrp.Position).Magnitude
+        if d > ChigiriSkills.BlitzMax or d < ChigiriSkills.BlitzMin then return end
+        if IsSkillOnCooldown("skill4") then return end
+        ChigiriSkills.LastBlitz = os.clock()
+        ChigiriSkills.LockOn(ehrp, ChigiriSkills.LockTime)
+        ChigiriSkills.AimAt(ehrp)
+        FireUse("skill4")
+    end)
+
+    do
+        local rangeFolder = AzlLife.New("Folder")
+        rangeFolder.Name = "AzlChigiriBlitzRange"
+        rangeFolder.Parent = Workspace
+        local rect = AzlLife.New("Part")
+        rect.Anchored, rect.CanCollide, rect.CanQuery, rect.CanTouch = true, false, false, false
+        rect.Material, rect.Color, rect.Transparency = Enum.Material.Neon, Color3.fromRGB(255, 120, 80), 0.75
+        AzlLife.Connect(RunService.RenderStepped, function()
+            if not ChigiriSkills.ShowRange or not ChigiriSkills.AutoBlitz then if rect.Parent then rect.Parent = nil end; return end
+            local hrp = Player.Character and Player.Character:FindFirstChild("HumanoidRootPart")
+            if not (ChigiriSkills.ShowRange and ChigiriSkills.AutoBlitz and hrp and Player:GetAttribute("style") == "chigiri") then
+                rect.Parent = nil
+                return
+            end
+            local look = Vector3.new(hrp.CFrame.LookVector.X, 0, hrp.CFrame.LookVector.Z)
+            if look.Magnitude < 0.01 then return end
+            look = look.Unit
+            local len = math.max(ChigiriSkills.BlitzMax - ChigiriSkills.BlitzMin, 0.1)
+            local center = hrp.Position - Vector3.new(0, 3.1, 0) + look * (ChigiriSkills.BlitzMin + len / 2)
+            rect.Size = Vector3.new(ChigiriSkills.BlitzWidth, 0.05, len)
+            rect.CFrame = CFrame.lookAt(center, center + look)
+            if rect.Parent ~= rangeFolder then rect.Parent = rangeFolder end
+        end)
+    end
+
+    Library:CreateToggle(ChigiriBlitzSection, { Name = "Auto Blitz Steal", Default = false, Callback = function(v) ChigiriSkills.AutoBlitz = v == true; if not v then ChigiriSkills.StopLock() end end })
+    Library:CreateSlider(ChigiriBlitzSection, { Name = "Blitz Min Range", Min = 0, Max = 80, Default = 40, Step = 1, Suffix = " studs", Callback = function(v) ChigiriSkills.BlitzMin = v end })
+    Library:CreateSlider(ChigiriBlitzSection, { Name = "Blitz Max Range", Min = 10, Max = 120, Default = 85, Step = 1, Suffix = " studs", Callback = function(v) ChigiriSkills.BlitzMax = v end })
+    Library:CreateToggle(ChigiriBlitzSection, { Name = "Show Blitz Range", Default = false, Callback = function(v) ChigiriSkills.ShowRange = v == true end })
+
+    Library:CreateToggle(ChigiriGoldenSection, { Name = "Golden Zone Speed Boost", Default = false, Callback = function(v) ChigiriSkills.GoldenBoost = v == true end })
+    Library:CreateSlider(ChigiriGoldenSection, { Name = "Golden Zone Extra Speed", Min = 0, Max = 60, Default = 15, Step = 1, Suffix = " studs/s", Callback = function(v) ChigiriSkills.GoldenSpeed = v end })
 end
 
 do
@@ -13707,6 +14563,87 @@ do
     local AikuAimbotSection = Library:CreateSection(AikuCat, "Aimbots", "left")
     local AikuRunFlowSection = Library:CreateSection(AikuCat, "Run Flow Aimbot", "left")
     local AikuTrapSection = Library:CreateSection(AikuCat, "Trap Helper", "left")
+
+    local AikuStealSection = Library:CreateSection(AikuCat, "Auto Steal (Awakening)", "right")
+
+    do
+        local Steal = { Enabled = false, Range = 50, FastRange = 60, FastApproach = false, BackAngle = 70, ApproachSpeed = 120 }
+
+        local function BehindAngle(enemyCF, myPos)
+            local look = Vector3.new(enemyCF.LookVector.X, 0, enemyCF.LookVector.Z)
+            local toMe = Vector3.new(myPos.X - enemyCF.Position.X, 0, myPos.Z - enemyCF.Position.Z)
+            if look.Magnitude < 0.01 or toMe.Magnitude < 0.01 then return 0 end
+            return 180 - math.deg(math.acos(math.clamp(look.Unit:Dot(toMe.Unit), -1, 1)))
+        end
+
+        local function Holder()
+            local rs = ReplicatedStorage:FindFirstChild("workspace")
+            local hv = rs and rs:FindFirstChild("ballHolder")
+            return hv and hv.Value
+        end
+
+        local function Target()
+            local me = Player.Character
+            local hrp = me and me:FindFirstChild("HumanoidRootPart")
+            local h = Holder()
+            if not (hrp and typeof(h) == "Instance" and h ~= me and GetTeam(Player.Name) ~= nil and GetTeam(h.Name) ~= nil and GetTeam(h.Name) ~= GetTeam(Player.Name)) then return nil end
+            local eh = h:FindFirstChild("HumanoidRootPart")
+            if not eh then return nil end
+            return h, (eh.Position - hrp.Position).Magnitude, BehindAngle(eh.CFrame, hrp.Position)
+        end
+
+        local trackConn
+        local function StopTrack()
+            if trackConn then trackConn:Disconnect() trackConn = nil end
+        end
+
+        local function Track(target)
+            StopTrack()
+            local untilT = os.clock() + 1.6
+            trackConn = AzlLife.Connect(RunService.RenderStepped, function(dt)
+                local me = Player.Character
+                local hrp = me and me:FindFirstChild("HumanoidRootPart")
+                local eh = target and target.Parent and target:FindFirstChild("HumanoidRootPart")
+                if not Steal.Enabled or not me or me:GetAttribute("FlowActive") ~= true or os.clock() > untilT or not (hrp and eh) or Holder() ~= target or AutoCounter.InCutscene() then StopTrack() return end
+                local flat = Vector3.new(eh.Position.X, hrp.Position.Y, eh.Position.Z)
+                local diff = flat - hrp.Position
+                local dist = diff.Magnitude
+                if dist < 0.1 then return end
+                local dir = diff.Unit
+                local nextPos = hrp.Position
+                if Steal.FastApproach and dist > 3.5 then
+                    nextPos = hrp.Position + dir * math.min(Steal.ApproachSpeed * dt, dist - 3.5)
+                end
+                hrp.CFrame = CFrame.lookAt(nextPos, nextPos + dir)
+            end)
+        end
+
+        AzlLife.RegisterStop(StopTrack)
+        local lastFire = 0
+        local stealConn
+        stealConn = AzlLife.Connect(RunService.Heartbeat, function()
+            if not AzlLife.Active then stealConn:Disconnect() StopTrack() return end
+            if not Steal.Enabled or os.clock() - lastFire < 1 then return end
+            local style = Player:GetAttribute("style")
+            if style ~= "aiku" and style ~= "aiku2" then return end
+            local ch = Player.Character
+            if not ch or ch:GetAttribute("FlowActive") ~= true or AutoCounter.InCutscene() then return end
+            if not InstantSkill.HasToolText("skill4", "Snake's Grasp") or IsSkillOnCooldown("skill4") then return end
+            local h, d, ang = Target()
+            local range = Steal.FastApproach and Steal.FastRange or Steal.Range
+            if h and d <= range and ang <= Steal.BackAngle then
+                lastFire = os.clock()
+                FireUse("skill4")
+                Track(h)
+            end
+        end)
+
+        Library:CreateToggle(AikuStealSection, { Name = "Auto Steal", Default = false, Callback = function(v) Steal.Enabled = v == true; if not v then StopTrack() end end })
+        Library:CreateSlider(AikuStealSection, { Name = "Steal Range", Min = 5, Max = 70, Default = 50, Step = 1, Suffix = " studs", Callback = function(v) Steal.Range = v end })
+        Library:CreateToggle(AikuStealSection, { Name = "Fast Approach", Default = false, Callback = function(v) Steal.FastApproach = v == true end })
+        Library:CreateSlider(AikuStealSection, { Name = "Fast Approach Range", Min = 5, Max = 70, Default = 60, Step = 1, Suffix = " studs", Callback = function(v) Steal.FastRange = v end })
+        Library:CreateSlider(AikuStealSection, { Name = "Back Angle", Min = 20, Max = 180, Default = 70, Step = 5, Suffix = " deg", Callback = function(v) Steal.BackAngle = v end })
+    end
 
     TrapHelper.Create(AikuTrapSection, { name = "Aiku", animId = "116422938520670" })
 
@@ -18008,7 +18945,23 @@ end)
 
 
 Library:CreateButton(MiscUISection, {
-    Name = "Unload Script",
+    Name = AzlLife.NewUI and "Switch to Classic UI" or "Switch to New UI",
+    Callback = function()
+        if not ExecutorCaps.Files then SafeNotify("UI switch requires file support", 2); return end
+        local ok, err = pcall(function()
+            if not isfolder("EvoHubAlpha") then makefolder("EvoHubAlpha") end
+            writefile(AzlLife.NewUIFile, AzlLife.NewUI and "0" or "1")
+        end)
+        if not ok then warn("[Azl] UI preference: " .. tostring(err)); return end
+        task.defer(function()
+            AzlLife.Unload()
+            warn("[Azl] UI preference saved; execute the hub again")
+        end)
+    end
+})
+
+Library:CreateButton(MiscUISection, {
+    Name = "Unload Hub",
     Callback = function()
         task.defer(function() AzlLife.Unload() end)
     end
