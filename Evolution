@@ -1089,6 +1089,8 @@ local AutoCounter = {
         ["80313615927187"] = true,
     },
     SpecialDistance = 60,
+    FakeVolleyRange = 20,
+    LastFakeVolley = -math.huge,
 
     StyleSkills = {
         nagi           = "Tspecialer",
@@ -1229,6 +1231,28 @@ function AutoCounter.AttemptForTackleAnim(char, hrp, track)
     AutoCounter.TryCounter()
 end
 
+function AutoCounter.IsFakeVolleyActive()
+    if os.clock() - AutoCounter.LastFakeVolley < 0.3 then return true end
+    local chars = Workspace:FindFirstChild("characters")
+    local my = chars and chars:FindFirstChild(Player.Name)
+    local st = my and my:FindFirstChild("state")
+    local actived = st and st:FindFirstChild("actived")
+    if not actived or not actived.Value then return false end
+    local hum = Player.Character and Player.Character:FindFirstChildOfClass("Humanoid")
+    local animator = hum and hum:FindFirstChildOfClass("Animator")
+    if not animator then return false end
+    for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+        if track.Animation and tostring(track.Animation.AnimationId):find("71640109646843", 1, true) then return true end
+    end
+    return false
+end
+
+function AutoCounter.IsFakeVolleyNext()
+    if Player:GetAttribute("style") ~= "nagi" or IsSkillOnCooldown("Tspecialer") then return false end
+    if AutoCounter.Priority and AutoCounter.Priority.Enabled then return AutoCounter.NextPrioritySkill("nagi") == "Tspecialer" end
+    return not AutoCounter.PreferDribble or IsDribbleOnCooldown()
+end
+
 function AutoCounter.TryCounter()
     if not AutoCounter.Enabled then return end
     if not next(AutoCounter.ActiveTargets) then return end
@@ -1257,6 +1281,9 @@ function AutoCounter.TryCounter()
         return
     end
 
+    if Player:GetAttribute("style") == "nagi" and AutoCounter.IsFakeVolleyActive() then return end
+    local rangeCap = AutoCounter.IsFakeVolleyNext() and AutoCounter.FakeVolleyRange or math.huge
+
     if AutoCounter.Mode == "Old" then
         for key, data in pairs(AutoCounter.ActiveTargets) do
             if now > data.expiry then
@@ -1283,9 +1310,9 @@ function AutoCounter.TryCounter()
                     local enemyPos = GetHitboxPosition(hrp.Parent, hrp)
                     local dist = (myHRP.Position - enemyPos).Magnitude
                     local close = dist <= (AutoCounter.CloseDistance or 11)
-                    local maxDist = data.special and (AutoCounter.SpecialDistance or AutoCounter.ActivationDistance) or
-                        AutoCounter.ActivationDistance
-                    local inRange = close or dist <= maxDist
+                    local maxDist = math.min(data.special and (AutoCounter.SpecialDistance or AutoCounter.ActivationDistance) or
+                        AutoCounter.ActivationDistance, rangeCap)
+                    local inRange = (close or dist <= maxDist) and dist <= rangeCap
                     local angleOk = close
                     if not close then
                         local toMe = (myHRP.Position - hrp.Position).Unit
@@ -1348,8 +1375,8 @@ function AutoCounter.TryCounter()
                 local toMe3D = myHRP.Position - enemyPos
                 local toMeFlat = Vector3.new(toMe3D.X, 0, toMe3D.Z)
                 local dist = toMeFlat.Magnitude
-                local maxDist = data.special and (AutoCounter.SpecialDistance or AutoCounter.ActivationDistance) or
-                    AutoCounter.ActivationDistance
+                local maxDist = math.min(data.special and (AutoCounter.SpecialDistance or AutoCounter.ActivationDistance) or
+                    AutoCounter.ActivationDistance, rangeCap)
                 local inRange = dist <= maxDist
                 local angleDeg = 180
                 local angleOk = data.angleWasValid or false
@@ -1996,25 +2023,6 @@ Library:CreateKeybind(AutoCounterSection, {
     end
 })
 
-AutoCounter.ActionMode = "counter"
-
-Library:CreateKeybind(AutoCounterSection, {
-    Name = "Mode Swap",
-    Default = Enum.KeyCode.Z,
-    Mode = "Hold",
-    ManualWatermark = true,
-    Callback = function(active)
-        if not active then return end
-        if AutoCounter.ActionMode == "counter" then
-            AutoCounter.ActionMode = "dribble"
-            SafeNotify("Mode: Auto Dribble", 2)
-        else
-            AutoCounter.ActionMode = "counter"
-            SafeNotify("Mode: Auto Counter", 2)
-        end
-    end
-})
-
 function AutoCounter.CreateRangeRing(fillColor, fillTransparency, strokeColor, scale)
     local base = AzlLife.New("Part")
     base.Anchored = true
@@ -2155,6 +2163,19 @@ do
             return AutoCounter.AirDribbleKick ~= nil and AutoCounter.AirDribbleKick() == true
         end
         return false
+    end
+
+    function AutoCounter.NextPrioritySkill(style)
+        for _, action in ipairs(AutoCounter.Priority.Order) do
+            if action == "Counter Skill" then
+                for _, sk in ipairs(CP_StyleSkills(style, CP_Kind(style))) do
+                    if sk ~= "None" and not IsSkillOnCooldown(sk) then return sk end
+                end
+            elseif action ~= "None" and not (action == "Dribble" and IsDribbleOnCooldown()) then
+                return nil
+            end
+        end
+        return nil
     end
 
     function AutoCounter.RunPriority(style)
@@ -2326,6 +2347,7 @@ function AutoCounter.PerformCounter()
         return
     end
     local style = Player:GetAttribute("style")
+    if AutoCounter.IsFakeVolleyNext() then AutoCounter.LastFakeVolley = os.clock() end
 
     if style == "hiori" and IsHioriSpecialAnimPlaying() then
         if not IsSkillOnCooldown("Tspecialer") then
@@ -2336,12 +2358,7 @@ function AutoCounter.PerformCounter()
         return
     end
 
-    if AutoCounter.ActionMode == "dribble" then
-        FireDribble(AutoCounter.UseDash)
-        return
-    end
-
-    if AutoCounter.ActionMode == "counter" and AutoCounter.PreferDribble and (not AutoCounter.Priority.Enabled or style == "reo" or style == "masterylorenzo" or style == "hiori") then
+    if AutoCounter.PreferDribble and (not AutoCounter.Priority.Enabled or style == "reo" or style == "masterylorenzo" or style == "hiori") then
         if not IsDribbleOnCooldown() then
             FireDribble(false)
             return
@@ -3418,6 +3435,14 @@ do
         end
     })
 
+    if IS_MOBILE then
+        local mobilePickup
+        Library:CreateToggle(FastPickupSection, {Name="Pickup Mobile Button", Default=false, Callback=function(v)
+            if v and not mobilePickup then
+                mobilePickup = CreateMobileButton("Pickup Hold", UDim2.new(0.72,0,0.65,0), function() FastPickup.HoldKeyDown=true end, function() FastPickup.HoldKeyDown=false end, "hold")
+            elseif not v and mobilePickup then mobilePickup.Destroy(); mobilePickup=nil; FastPickup.HoldKeyDown=false end
+        end})
+    end
     Library:CreateToggle(FastPickupSection, {
         Name = "Show Range",
         Default = false,
@@ -3773,7 +3798,30 @@ do
         local ok, result = pcall(function()
             return NET:FireServer(buffer.fromstring(buffers["base"]), { { "kick", AirDribble.Power, false, kickVec } })
         end)
-        if ok and result ~= false then AutoCounter.LastAirKick = tick(); return true end
+        if ok and result ~= false then
+            AutoCounter.LastAirKick = tick()
+            if AutoCounter.AirDribbleAutoJump then
+                local char = Player.Character
+                AzlLife.Spawn(function()
+                    task.wait(0.15)
+                    local hum = char and char:FindFirstChildOfClass("Humanoid")
+                    local start = os.clock()
+                    while hum and hum.Parent and Player.Character == char and AutoCounter.AirDribbleAutoJump and os.clock() - start < 1 do
+                        local st = hum:GetState()
+                        if st == Enum.HumanoidStateType.Landed or st == Enum.HumanoidStateType.Running or st == Enum.HumanoidStateType.RunningNoPhysics then
+                            task.wait(0.03)
+                            if hum.Parent and Player.Character == char and AutoCounter.AirDribbleAutoJump then
+                                hum:ChangeState(Enum.HumanoidStateType.Jumping)
+                                hum.Jump = true
+                            end
+                            return
+                        end
+                        task.wait()
+                    end
+                end)
+            end
+            return true
+        end
         return false
     end
 
@@ -4017,7 +4065,7 @@ do
 end
 do
     local PreferAirDribbleSection = MainSection("Counter", "Prefer Air Dribble", "left")
-    local ADC = { Enabled = false, Range = 25, InstantRange = 6, StealGrace = 0.6, ShowRange = true, HighlightTracked = true, PlayAnim = true }
+    local ADC = { Enabled = false, Range = 25, InstantRange = 6, StealGrace = 0.6, ShowRange = true, HighlightTracked = true, PlayAnim = true, AutoJump = false }
     local Ignore = {}
     local lastAnimId = nil
 
@@ -4239,6 +4287,7 @@ do
     Library:CreateToggle(PreferAirDribbleSection, { Name = "Show Range", Default = true, Callback = function(v) ADC.ShowRange = v == true end })
     Library:CreateToggle(PreferAirDribbleSection, { Name = "Highlight Tracked", Default = true, Callback = function(v) ADC.HighlightTracked = v == true end })
     Library:CreateToggle(PreferAirDribbleSection, { Name = "Play Animation", Default = true, Callback = function(v) ADC.PlayAnim = v == true end })
+    Library:CreateToggle(PreferAirDribbleSection, { Name = "Auto Jump", Default = false, Callback = function(v) ADC.AutoJump = v == true; AutoCounter.AirDribbleAutoJump = v == true end })
     Library:CreateButton(PreferAirDribbleSection, {
         Name = "Ignore Last Anim",
         Callback = function()
@@ -4651,21 +4700,44 @@ do
             LandingMarkerColor = Color3.fromRGB(255, 70, 70),
         },
         ["yukimiya_flow"] = {
+            UseExactPhysics = true,
+            FirstBounceRestitution = 0.4809,
             Curve = "wave",
-            WaveInitYaw = -0.1234,
-            WaveAmp = -7.1625,
-            WaveOmega = 8.1831,
-            WavePhase = 1.3928,
-            CurvePower = 0,
-            CurveTime = 0,
-            DefaultShotPower = 131.78,
-            DefaultSpeed = 1.199,
-            MaxTime = 3.2,
-            TailCut = 0.20,
-            MinElevationY = 0.23,
-            MaxElevationY = 0.60,
-            ElevationPower = 0.90,
-            MinCamY = 0.04,
+            V0 = 493.05,
+            Gravity = -264.98,
+            DragK = 1.7084,
+            WaveInitYaw = -0.1177,
+            WaveAmp = -6.0456,
+            WaveOmega = 6.9603,
+            WavePhase = 1.6388,
+            SpawnYOffset = -1.40,
+            SpawnForward = 6.93,
+            SpawnRight = 1.08,
+            DefaultShotPower = 130,
+            DefaultSpeed = 1.4,
+            MaxTime = 1.05,
+            ElevTable = {
+                { -0.850, 0.2056 },
+                { -0.700, 0.2050 },
+                { -0.550, 0.2052 },
+                { -0.450, 0.2053 },
+                { -0.350, 0.2032 },
+                { -0.250, 0.2058 },
+                { -0.200, 0.2038 },
+                { -0.150, 0.2042 },
+                { -0.100, 0.2044 },
+                { -0.050, 0.2071 },
+                { 0.000, 0.2058 },
+                { 0.050, 0.2049 },
+                { 0.100, 0.2552 },
+                { 0.160, 0.3079 },
+                { 0.240, 0.3909 },
+                { 0.340, 0.4139 },
+                { 0.460, 0.4144 },
+                { 0.600, 0.4134 },
+                { 0.760, 0.4131 },
+                { 0.920, 0.4124 },
+            },
             LineColor = Color3.fromRGB(255, 140, 0),
             SecondaryColor = Color3.fromRGB(255, 220, 90),
             LandingMarkerColor = Color3.fromRGB(255, 180, 40),
@@ -5196,6 +5268,7 @@ do
 
     local ShotPredictor = {
         Enabled = false,
+        OffBall = false,
         Connection = nil,
         ShowForEnemies = false,
         ShowCurveShots = true,
@@ -5229,6 +5302,53 @@ do
         }
     }
 
+
+    local spRinKillExact = {
+
+            RequiredSkill = "skill4",
+            RequiredToolName = "Kill.",
+            UseExactPhysics = true,
+            FirstBounceRestitution = 0.6775,
+            Curve = "right",
+            V0 = 636.03,
+            Gravity = -222.11,
+            DragK = 1.6035,
+            InitialCurve = 0.5312,
+            CurveAccelAbs = 516.69,
+            CurveTimeSec = 0.675,
+            SpawnYOffset = 3.93,
+            SpawnForward = 18.74,
+            SpawnRight = 4.05,
+            DefaultShotPower = 130,
+            DefaultSpeed = 1.4,
+            MaxTime = 3.5,
+            TailCut = 0.15,
+            ElevTable = {
+                { -0.850, 0.1029 },
+                { -0.700, 0.0964 },
+                { -0.550, 0.0909 },
+                { -0.450, 0.0881 },
+                { -0.350, 0.0859 },
+                { -0.250, 0.0816 },
+                { -0.200, 0.0806 },
+                { -0.150, 0.0787 },
+                { -0.100, 0.0782 },
+                { -0.050, 0.0783 },
+                { 0.000, 0.0772 },
+                { 0.050, 0.0775 },
+                { 0.100, 0.0786 },
+                { 0.160, 0.1452 },
+                { 0.240, 0.2267 },
+                { 0.340, 0.3218 },
+                { 0.460, 0.4238 },
+                { 0.600, 0.5257 },
+                { 0.760, 0.6231 },
+                { 0.920, 0.7009 },
+            },
+            LineColor = Color3.fromRGB(0, 255, 190),
+            SecondaryColor = Color3.fromRGB(140, 255, 230),
+            LandingMarkerColor = Color3.fromRGB(0, 255, 210),
+        }
 
     local spRinKillConfig = {
         DefaultShotPower = 160,
@@ -6804,7 +6924,8 @@ do
             return spPredictStraightGround(targetChar, targetHrp, isEnemy, profile or targetConfig)
         end
         if not straight and not isEnemy and targetConfig == spRinKillConfig then
-            return spPredictKillPath(targetChar, targetHrp)
+            if not ShotPredictor.ExactPhysics then return spPredictKillPath(targetChar, targetHrp) end
+            targetConfig = spRinKillExact
         end
         local dir, vel, startPos, startCF
         profile = profile or targetConfig
@@ -6837,7 +6958,8 @@ do
             if exact then
                 local flat = sp_v3_new(dir.X, 0, dir.Z)
                 if flat.Magnitude > 0.0001 then
-                    startPos = targetHrp.Position + flat.Unit * 1.8 + sp_v3_new(0, targetConfig.SpawnYOffset or -0.35, 0)
+                    local f = flat.Unit
+                    startPos = targetHrp.Position + f * (targetConfig.SpawnForward or 1.8) + sp_v3_new(-f.Z, 0, f.X) * (targetConfig.SpawnRight or 0) + sp_v3_new(0, targetConfig.SpawnYOffset or -0.35, 0)
                 end
             end
             startCF = sp_cf_lookAt(startPos, startPos + dir)
@@ -7065,11 +7187,19 @@ do
         spRenderPath(n, spPartPool, spLandingMarker, cfg, spCachedColors, true, false, myTeam)
     end
 
+    ShotPredictorSection.OffBallRange = 25
+    local offBallStyles = {sae=true, yukimiya=true, rin=true, karasu=true}
+    local function offBallReady(char, hrp, hasBall)
+        if not ShotPredictor.OffBall or not offBallStyles[Player:GetAttribute("style")] or spLocalFlowActive(char) then return false end
+        if hasBall then return true end
+        local ball = Workspace.Terrain:FindFirstChild("Ball")
+        return ball and ball:IsA("BasePart") and (ball.Position-hrp.Position).Magnitude <= ShotPredictorSection.OffBallRange
+    end
     function ShotPredictor.Update()
         local updateNow = os.clock()
         if updateNow - ShotPredictor.LastUpdate < ShotPredictor.UpdateInterval then return end
         ShotPredictor.LastUpdate = updateNow
-        if not ShotPredictor.Enabled then
+        if not ShotPredictor.Enabled and not ShotPredictor.OffBall then
             spHideVisuals()
             return
         end
@@ -7105,7 +7235,7 @@ do
             or char:FindFirstChild("AlternateBallRig") ~= nil
         local camera = Workspace.CurrentCamera
         local cutscene = camera and camera.CameraType == Enum.CameraType.Scriptable
-        if isGK then
+        if isGK and ShotPredictor.Enabled then
             local holder, known = spGKHolder()
             -- Authoritative possession wins over stale character Ball rigs.
             local ownBall = known and holder ~= nil and (holder == char or holder.Name == Player.Name)
@@ -7135,7 +7265,7 @@ do
             if IsSkillOnCooldown(skill) then spSpecialFlowUsed = true; spFlowReleaseCheckUntil = 0 end
         end
         spPreviousPossession = hasBall
-        if not hasBall and spGetCharacterStyle(char) == "yukimiya" and not activeFlow
+        if ShotPredictor.Enabled and not hasBall and spGetCharacterStyle(char) == "yukimiya" and not activeFlow
             and char:GetAttribute("canReuse") == "skill1" then
             local pos, vx, vz = spTrackWorldBall(updateNow)
             if pos and pos.Y >= 14 and vx * vx + vz * vz > 25 then
@@ -7158,7 +7288,7 @@ do
         local isEnemy = false
         local showStraightFlow = false
 
-        if hasBall then
+        if (hasBall and ShotPredictor.Enabled) or offBallReady(char, hrp, hasBall) then
             local now = os.clock()
             spUpdateActiveStyle(char, now)
             showStraightFlow = spCanPredictStraightFlow(char, spGetCharacterStyle(char), false)
@@ -7186,7 +7316,7 @@ do
                     isEnemy = false
                 end
             end
-        elseif ShotPredictor.ShowForEnemies and myTeam then
+        elseif ShotPredictor.Enabled and ShotPredictor.ShowForEnemies and myTeam then
             local enemyChar, enemyHrp = spGetEnemyWithBall(myTeam)
             if enemyChar and enemyHrp then
                 local valid = true
@@ -7243,7 +7373,8 @@ do
 
         if spCanPredictRinKill(targetStyleKey, isEnemy) then
             spEnsureRinKillVisuals()
-            local pointsCount = spPredictPath(targetChar, targetHrp, spRinKillConfig, false, false)
+            local ok, pointsCount = pcall(spPredictPath, targetChar, targetHrp, spRinKillConfig, false, false)
+            if not ok then pointsCount = spPredictKillPath(targetChar, targetHrp) end
             spRenderPath(pointsCount, spRinKillPool, spRinKillMarker, spRinKillConfig, nil, false, false, myTeam)
         else
             spHidePool(spRinKillPool, spRinKillMarker)
@@ -7252,9 +7383,9 @@ do
 
     end
 
-    function ShotPredictor.Start()
+    function ShotPredictor.Start(onlyOffBall)
         if ShotPredictor.Connection then ShotPredictor.Connection:Disconnect() end
-        ShotPredictor.Enabled = true
+        if not onlyOffBall then ShotPredictor.Enabled = true end
         ShotPredictor.LastUpdate = -math.huge
         spResetGK()
         table.clear(failedProfiles)
@@ -7279,11 +7410,11 @@ do
         end)
     end
 
-    AzlLife.RegisterStop(function() if ShotPredictor.Enabled or ShotPredictor.enabled then ShotPredictor.Stop() end end)
+    AzlLife.RegisterStop(function() ShotPredictor.OffBall = false; ShotPredictor.Stop() end)
     function ShotPredictor.Stop()
         spResetGK()
         ShotPredictor.Enabled = false
-        if ShotPredictor.Connection then
+        if ShotPredictor.Connection and not ShotPredictor.OffBall then
             ShotPredictor.Connection:Disconnect()
             ShotPredictor.Connection = nil
         end
@@ -7291,6 +7422,13 @@ do
         SafeNotify("Shot Predictor Disabled", 2, "Disable")
     end
 
+    function ShotPredictorSection.SetOffBall(on)
+        ShotPredictor.OffBall = on == true
+        if on and not ShotPredictor.Connection then ShotPredictor.Start(true)
+        elseif not on and not ShotPredictor.Enabled and ShotPredictor.Connection then
+            ShotPredictor.Connection:Disconnect(); ShotPredictor.Connection = nil; spHideVisuals()
+        end
+    end
     Library:CreateToggle(ShotPredictorSection, {
         Name = "Shot Predictor",
         Default = false,
@@ -7441,7 +7579,14 @@ AutoLineUps.ReoMarkerColor = Color3.fromRGB(147, 63, 232)
 AutoLineUps.CurrentReoSkill = nil
 AutoLineUps.ReoFlowUsedThisCycle = false
 
+function AutoLineUps.GetReoMode()
+    local name = AutoLineUps.GetSkillToolName("skill5")
+    if not name or name == "" or name == "???" then return "base" end
+    return name == "Chameleon Volley" and "attack" or "defense"
+end
+
 function AutoLineUps.GetReoSkill4Name()
+    if AutoLineUps.GetReoMode() == "defense" then return nil end
     local gui = Player:FindFirstChild("PlayerGui")
     local hb = gui and gui:FindFirstChild("Hotbar")
     local bp = hb and hb:FindFirstChild("Backpack")
@@ -7471,7 +7616,14 @@ function AutoLineUps.GetSkillToolName(skillSlot)
 end
 
 function AutoLineUps.MatchesRequiredTool(cfg)
-    return cfg ~= nil and (not cfg.requiredToolName or AutoLineUps.GetSkillToolName(cfg.skillName) == cfg.requiredToolName)
+    if not cfg then return false end
+    if cfg.requiredReuse then
+        local char = Player.Character
+        if not char or char:GetAttribute("canReuse") ~= cfg.requiredReuse then return false end
+    end
+    if cfg.mirrorZone and AutoLineUps.GetReoMode() ~= "attack" then return false end
+    if cfg == AutoLineUps.StylesConfig.reo and AutoLineUps.GetReoMode() ~= "base" then return false end
+    return not cfg.requiredToolName or AutoLineUps.GetSkillToolName(cfg.skillName) == cfg.requiredToolName
 end
 
 AutoLineUps.StylesConfig = {
@@ -7633,6 +7785,8 @@ AutoLineUps.StylesConfig = {
     kiyora_strong = { skillName = "skill1", followUpSkill = "Tspecialer", followUpDelay = 0.03, markerColor = Color3.fromRGB(0, 140, 210), requiredKey = Enum.KeyCode.One, points = { A = {}, B = {} } },
     nagi = { skillName = "skill3", markerColor = Color3.fromRGB(220, 230, 255), requiredKey = Enum.KeyCode.Three, points = { A = {}, B = {} } },
     reo = { skillName = "skill3", requiredToolName = "Draconic Shot", markerColor = Color3.fromRGB(165, 85, 255), requiredKey = Enum.KeyCode.Three, points = { A = {}, B = {} } },
+    reo_mirror = { skillName = "skill3", requiredToolName = "Draconic Shot", mirrorZone = true, markerColor = Color3.fromRGB(255, 120, 215), requiredKey = Enum.KeyCode.Three, points = { A = {}, B = {} } },
+    chigiri = {skillName="skill1", requiredReuse="skill1", alwaysShowMarkers=true, markerColor=Color3.fromRGB(255,0,170), requiredKey=Enum.KeyCode.One, points={A={},B={}}},
     shidou = { skillName = "skill2", followUpSkill = "Tspecialer", followUpDelay = 0.03, markerColor = Color3.fromRGB(242, 85, 139), requiredKey = Enum.KeyCode.Two, points = { A = {}, B = {} } },
 }
 
@@ -7655,10 +7809,10 @@ function AutoLineUps.GetFlowCfg(style)
 end
 
 function AutoLineUps.GetStyle()
-    if SecretAwakening and SecretAwakening.Active and tick() < SecretAwakening.ExpiresAt then
+    local s = Player:GetAttribute("style")
+    if SecretAwakening and SecretAwakening.Active and tick() < SecretAwakening.ExpiresAt and (s == "rin" or AutoLineUps.GetSkillToolName("skill4") == "Kill.") then
         return "rin"
     end
-    local s = Player:GetAttribute("style")
     if s == "masterykaiser" then s = "kaiser" end
     if s == "sae" and IsSaeReflex() then s = "sae_reflex" end
     return s
@@ -7750,7 +7904,9 @@ function AutoLineUps.HasEnemyNearby(radius)
     return false
 end
 
-function AutoLineUps.IsSkillOnCooldown(skillName)
+function AutoLineUps.IsSkillOnCooldown(skillName, cfg)
+    local char = Player.Character
+    if cfg and cfg.requiredReuse == skillName and char and char:GetAttribute("canReuse") == skillName then return false end
     return IsSkillOnCooldown(skillName)
 end
 
@@ -7901,6 +8057,10 @@ function AutoLineUps.CreateMarkers()
         if reoCfg and reoCfg.points[team] and AutoLineUps.MatchesRequiredTool(reoCfg) then
             table.insert(configsToUse, { config = reoCfg, name = "reo", isReo = false })
         end
+        local mirrorCfg = AutoLineUps.StylesConfig.reo_mirror
+        if mirrorCfg.points[team] and AutoLineUps.MatchesRequiredTool(mirrorCfg) then
+            table.insert(configsToUse, { config = mirrorCfg, name = "reo_mirror", isReo = false })
+        end
     else
         local flowCfgName, flowCfg = AutoLineUps.GetFlowCfg(style)
         local hasFlow = AutoLineUps.FlowState.HasFlow
@@ -7913,8 +8073,8 @@ function AutoLineUps.CreateMarkers()
         end
         if not shouldDisableRegular then
             local cfg = AutoLineUps.StylesConfig[style]
-            if cfg and cfg.points[team] and not cfg.flow and AutoLineUps.MatchesRequiredTool(cfg) then
-                table.insert(configsToUse, { config = cfg, name = style, isReo = false })
+            if cfg and cfg.points[team] and not cfg.flow and (AutoLineUps.MatchesRequiredTool(cfg) or cfg.alwaysShowMarkers) then
+                table.insert(configsToUse, { config = cfg, name = style, isReo = false, inactive = not AutoLineUps.MatchesRequiredTool(cfg) })
             end
             local curveCfgName = style .. "_curve"
             local curveCfg = AutoLineUps.StylesConfig[curveCfgName]
@@ -7939,7 +8099,7 @@ function AutoLineUps.CreateMarkers()
         local color = cfgData.isReo and AutoLineUps.ReoMarkerColor or c.markerColor
         for _, pt in ipairs(c.points[team]) do
             if pt.isCustom then
-                jobs[#jobs + 1] = { position = pt.targetPosition, color = color, record = pt.savedRecord, aimDir = pt.lookVector or (pt.mouseTargetPosition - pt.targetPosition) }
+                jobs[#jobs + 1] = { position = pt.targetPosition, color = color, inactive=cfgData.inactive, record = pt.savedRecord, aimDir = pt.lookVector or (pt.mouseTargetPosition - pt.targetPosition) }
             end
         end
     end
@@ -7949,6 +8109,10 @@ function AutoLineUps.CreateMarkers()
         for index, job in ipairs(jobs) do
             if not AutoLineUps.Enabled or generation ~= AutoLineUps.MarkerGeneration then return end
             local marker = AutoLineUps.CreateMarker(job.position, job.color, index, job.aimDir)
+            if job.inactive and marker then
+                marker.Transparency = 0.8
+                for _, child in ipairs(marker:GetChildren()) do if child:IsA("BasePart") then child.Transparency = 0.65 end end
+            end
             AutoLineUps.Markers[index] = marker
             if job.record then
                 AutoLineUps.MarkersByRecord[job.record] = marker
@@ -8016,6 +8180,10 @@ function AutoLineUps.GetActivePoint(shotStyle)
         local reoCfg = AutoLineUps.StylesConfig.reo
         if reoCfg and reoCfg.points[team] and AutoLineUps.MatchesRequiredTool(reoCfg) then
             table.insert(configsToCheck, reoCfg)
+        end
+        local mirrorCfg = AutoLineUps.StylesConfig.reo_mirror
+        if mirrorCfg.points[team] and AutoLineUps.MatchesRequiredTool(mirrorCfg) then
+            table.insert(configsToCheck, mirrorCfg)
         end
     else
         local _, flowCfg = AutoLineUps.GetFlowCfg(style)
@@ -8157,7 +8325,7 @@ function AutoLineUps.ApplyLineupAim()
     local root = char and char:FindFirstChild("HumanoidRootPart")
     local hum = char and char:FindFirstChildOfClass("Humanoid")
     if not cam or not root or not hum or char ~= AutoLineUps.AimCharacter then return end
-    if not AutoLineUps.CurrentPoint then return end
+    if not AutoLineUps.CurrentPoint or (AutoLineUps.IsExecuting and AutoCounter.InCutscene()) then return end
 
     local pos = cam.CFrame.Position
     local dir = AutoLineUps.AimLookVector or (AutoLineUps.AimTarget - pos)
@@ -8433,7 +8601,7 @@ end
 function AutoLineUps.PerformSwordScrew(cfg, isCancelled, beforeDispatch)
     local char = Player.Character
     local pt = AutoLineUps.CurrentPoint
-    if not char or not HasBall() or AutoLineUps.IsSkillOnCooldown(cfg.skillName) then return false end
+    if not char or not HasBall() or AutoLineUps.IsSkillOnCooldown(cfg.skillName, cfg) then return false end
     if char:GetAttribute("canReuse") == "skill1" then return false end
     local stage, firstArm, secondArm, sawClear = 1, nil, nil, false
     local tFirst, rtt = os.clock(), 0.06
@@ -8570,9 +8738,12 @@ function AutoLineUps.PerformAction(cfg, isCancelled, onFirstDispatch)
     end
 
     if not AutoLineUps.MatchesRequiredTool(cfg) or isCancelled() then return false end
+    if cfg.mirrorZone then beforeDispatch(); return AutoLineUps.CastMirrorZone(isCancelled) end
     if cfg.isSwordScrew then return AutoLineUps.PerformSwordScrew(cfg, isCancelled, beforeDispatch) end
     if cfg.singleTap then
-        if AutoLineUps.IsSkillOnCooldown(cfg.skillName) then return false end
+        if AutoLineUps.IsSkillOnCooldown(cfg.skillName, cfg) then return false end
+        local char = Player.Character
+        if not cfg.requiredReuse and char and char:GetAttribute("canReuse") == cfg.skillName then return false end
         beforeDispatch()
         BN_SendClientCFrame()
         local ok, sent = pcall(function()
@@ -8590,7 +8761,7 @@ function AutoLineUps.PerformAction(cfg, isCancelled, onFirstDispatch)
         return ok and sent == true
     end
     if cfg.followUpSkill then
-        if AutoLineUps.IsSkillOnCooldown(cfg.skillName) or AutoLineUps.IsSkillOnCooldown(cfg.followUpSkill) then
+        if AutoLineUps.IsSkillOnCooldown(cfg.skillName, cfg) or AutoLineUps.IsSkillOnCooldown(cfg.followUpSkill) then
             return false
         end
         local delayAmount = cfg.followUpDelay or 0.1
@@ -8616,7 +8787,7 @@ function AutoLineUps.PerformAction(cfg, isCancelled, onFirstDispatch)
         beforeDispatch()
         BN_SendClientCFrame()
         executeSkillTrigger(cfg.skillName, cfg.requiredKey, false)
-        if AutoLineUps.IsSkillOnCooldown(cfg.skillName) then
+        if AutoLineUps.IsSkillOnCooldown(cfg.skillName, cfg) then
             cooldownDetected = true
             break
         end
@@ -9007,7 +9178,7 @@ function AutoLineUps.Execute(dt)
     end
     if pt == AutoLineUps.ReleasedPoint then return end
     -- Do not freeze early for a shot that is not currently available.
-    if not hasBall and (AutoLineUps.IsSkillOnCooldown(cfg.skillName)
+    if not hasBall and (AutoLineUps.IsSkillOnCooldown(cfg.skillName, cfg)
         or (cfg.followUpSkill and AutoLineUps.IsSkillOnCooldown(cfg.followUpSkill))) then
         if AutoLineUps.CurrentPoint then AutoLineUps.SafeRestore() end
         return
@@ -9026,7 +9197,8 @@ function AutoLineUps.Execute(dt)
     if cfg.isSwordScrew and not hasBall then return end
 
     -- Center and freeze on entry; optional body spin occurs only when a shot is ready.
-    if AutoLineUps.IsSkillOnCooldown(cfg.skillName) then return end
+    if AutoLineUps.IsSkillOnCooldown(cfg.skillName, cfg) then return end
+    if not cfg.requiredReuse and Player.Character and Player.Character:GetAttribute("canReuse") == cfg.skillName then return end
     if cfg.followUpSkill and AutoLineUps.IsSkillOnCooldown(cfg.followUpSkill) then return end
     if tick() - AutoLineUps.LastExecutionTime < 0.3 then return end
 
@@ -9148,7 +9320,10 @@ function AutoLineUps.Execute(dt)
         if not startedWithBall and not actionConfirmed then return end
 
         local isFlowShot = cfg.flow or isKill or cfg.skillName == "skill4"
-        if isFlowShot then
+        if cfg == AutoLineUps.StylesConfig.yukimiya_flow then
+            AutoLineUps.UnlockCharacter()
+            RunService:UnbindFromRenderStep("AzlLineupCamera")
+        elseif isFlowShot then
             local animTrack = nil
             local detectStart = tick()
             while (tick() - detectStart) < 0.45 do
@@ -9264,11 +9439,20 @@ function AutoLineUps.Start()
         if newStyle == "reo" then
             local newReoSkill4 = AutoLineUps.GetReoSkill4Name()
             local newReoSkill3 = AutoLineUps.GetReoSkill3Name()
-            if newReoSkill4 ~= AutoLineUps.CurrentReoSkill or newReoSkill3 ~= AutoLineUps.CurrentReoSkill3 then
+            local newReoMode = AutoLineUps.GetReoMode()
+            if newReoSkill4 ~= AutoLineUps.CurrentReoSkill or newReoSkill3 ~= AutoLineUps.CurrentReoSkill3 or newReoMode ~= AutoLineUps.CurrentReoMode then
+                AutoLineUps.CurrentReoMode = newReoMode
                 reoSkillChanged = true
                 AutoLineUps.CurrentReoSkill = newReoSkill4
                 AutoLineUps.CurrentReoSkill3 = newReoSkill3
                 if LineUpCreator and LineUpCreator.RefreshDropdown then LineUpCreator.RefreshDropdown() end
+            end
+        elseif newStyle == "chigiri" then
+            local c = Player.Character
+            local reuse = c and c:GetAttribute("canReuse")
+            if reuse ~= AutoLineUps.CurrentChigiriReuse then
+                AutoLineUps.CurrentChigiriReuse = reuse
+                reoSkillChanged = true
             end
         elseif newStyle == "rin" then
             local tool = AutoLineUps.GetSkillToolName("skill4")
@@ -9413,6 +9597,20 @@ AutoLineUps.HoldKeybind = Library:CreateKeybind(AutoLineUpsSection, {
     end
 })
 
+if IS_MOBILE then
+    do
+        local toggleBtn, holdBtn
+        Library:CreateToggle(AutoLineUpsSection, {Name="Line Ups Mobile Buttons", Default=false, Callback=function(v)
+            if v and not toggleBtn then
+                toggleBtn=CreateMobileButton("Toggle Line Ups",UDim2.new(0.56,0,0.60,0),function()
+                    local t=AutoLineUps.Toggle
+                    if t and t.SetValue then t:SetValue(not t.Value) end
+                end,nil,"tap")
+                holdBtn=CreateMobileButton("Line Up Hold",UDim2.new(0.56,0,0.74,0),function() AutoLineUps.IsHoldingKey=true end,function() AutoLineUps.IsHoldingKey=false end,"hold")
+            elseif not v and toggleBtn then toggleBtn.Destroy(); holdBtn.Destroy(); toggleBtn,holdBtn=nil,nil; AutoLineUps.IsHoldingKey=false end
+        end})
+    end
+end
 -- Frozen body, instant camera aiming; Shift toggles facing only.
 Library:CreateToggle(AutoLineUpsSection, {
     Name = "Auto Fire & Stick Near Ball",
@@ -9603,6 +9801,7 @@ LineUpCreator = {
         ["83477287588669"] = "sae_reflex",
         ["73786427576386"] = "nagi",
         ["98975331828005"] = "reo",
+        ["107869643584417"] = "chigiri",
     },
     AnimationDelays = {
         ["100709498654724"] = 0.15,
@@ -9822,6 +10021,16 @@ function LineUpCreator.GetCurrentAnimationId()
         end
     end
     return nil, nil
+end
+
+function LineUpCreator.IsMirrorZonePlaying()
+    local hum = Player.Character and Player.Character:FindFirstChildOfClass("Humanoid")
+    local animator = hum and hum:FindFirstChildOfClass("Animator")
+    if not animator then return false end
+    for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+        if track.Animation and tostring(track.Animation.AnimationId):find("134863380583003", 1, true) then return true end
+    end
+    return false
 end
 
 function LineUpCreator.GetMouseTarget()
@@ -10321,6 +10530,7 @@ function LineUpCreator.Start()
     local lastGoodTarget, lastGoodLookVector, lastGoodPosition = nil, nil, nil
     local ignoreAnimId, ignoreAnimUntil = nil, 0
     local kiyoraStrongSoundDetected = false
+    local mirrorShot = nil
     local recordedPitch = LineUpCreator.ActivePitch
     local recordedMap = LineUpCreator.PitchMap
     local soundConns = {}
@@ -10367,6 +10577,7 @@ function LineUpCreator.Start()
             savedPosition, savedMouseTarget, savedLookVector = nil, nil, nil
             lastGoodTarget, lastGoodLookVector, lastGoodPosition = nil, nil, nil
             coordsSaved, hadBall = false, HasBall()
+            mirrorShot = nil
         end
         if not recordedPitch then return end
         local hasBall = HasBall()
@@ -10374,7 +10585,8 @@ function LineUpCreator.Start()
         if hasBall then ignoreAnimId, ignoreAnimUntil = nil, 0
         elseif animId and animId == ignoreAnimId and tick() < ignoreAnimUntil then animId, animStyle = nil, nil end
 
-        if not animId then
+        local isReo = Player:GetAttribute("style") == "reo"
+        if not animId and not (isReo and AutoCounter.InCutscene()) then
             lastGoodTarget = LineUpCreator.GetMouseTarget()
             local cam = Workspace.CurrentCamera
             lastGoodLookVector = cam and cam.CFrame.LookVector
@@ -10382,6 +10594,20 @@ function LineUpCreator.Start()
                 Player.Character.HumanoidRootPart.Position
         end
 
+        if isReo or mirrorShot then
+            local playing = isReo and LineUpCreator.IsMirrorZonePlaying()
+            if playing and not mirrorShot and lastGoodPosition then
+                mirrorShot = {start=os.clock(),position=lastGoodPosition,target=lastGoodTarget,look=lastGoodLookVector}
+            end
+            if mirrorShot then
+                local age = os.clock()-mirrorShot.start
+                if hadBall and not hasBall and not mirrorShot.fired and age > 1 then
+                    mirrorShot.fired = true
+                    LineUpCreator.OnShotDetected("reo_mirror",mirrorShot.position,mirrorShot.target,mirrorShot.look)
+                end
+                if not playing and (mirrorShot.fired or age > 8 or not isReo) then mirrorShot = nil end
+            end
+        end
         if animId and animStyle then
             if animId ~= lastAnimId then
                 lastAnimId = animId
@@ -10536,7 +10762,7 @@ local LineUpIndexMap = {}
 local SelectedLineUpIndex = nil
 
 function LineUpCreator.BaseStyle(style)
-    return (tostring(style):gsub("_flow%d?$", ""):gsub("_curve$", ""):gsub("_strong$", ""):gsub("_screw$", ""):gsub("_trivela$", ""):gsub("_reflex$", ""))
+    return (tostring(style):gsub("_flow%d?$", ""):gsub("_curve$", ""):gsub("_strong$", ""):gsub("_screw$", ""):gsub("_mirror$", ""):gsub("_trivela$", ""):gsub("_reflex$", ""))
 end
 
 function LineUpCreator.AllowedBaseStyles()
@@ -10567,7 +10793,8 @@ local function GetLineUpOptions()
                 local strongText = string.find(lineup.style, "_strong") and " (strong)" or ""
                 local screwText = string.find(lineup.style, "_screw") and " (screw)" or ""
                 local trivelaText = string.find(lineup.style, "_trivela") and " (trivela)" or ""
-                table.insert(options, displayIndex .. ". " .. lineup.team .. flowText .. curveText .. strongText .. screwText .. trivelaText)
+                local mirrorText = string.find(lineup.style, "_mirror") and " (mirror zone)" or ""
+                table.insert(options, displayIndex .. ". " .. lineup.team .. flowText .. curveText .. strongText .. screwText .. trivelaText .. mirrorText)
                 LineUpIndexMap[displayIndex] = i
                 displayIndex = displayIndex + 1
             end
@@ -12936,6 +13163,17 @@ do
     local NagiCat = Window:CreateCategory(PlayerTab, "Nagi")
     local NagiSection = Library:CreateSection(NagiCat, "Distance Increase", "left")
     local NagiInstantSection = Library:CreateSection(NagiCat, "Instant Skills", "right")
+    local NagiCounterSection = Library:CreateSection(NagiCat, "Auto Counter", "right")
+
+    Library:CreateSlider(NagiCounterSection, {
+        Name = "Fake Volley Range",
+        Min = 10,
+        Max = 60,
+        Default = 20,
+        Step = 1,
+        Suffix = " studs",
+        Callback = function(v) AutoCounter.FakeVolleyRange = v end
+    })
 
     MoveBuff.Create(NagiSection,
         { name = "Control Ground Distance Increase", animIds = { "77370115011368" }, delay = 0.1, duration = 0.3, maxDistance = 10, defaultDistance = 4 })
@@ -13128,6 +13366,33 @@ do
             if active and Formless.Enabled then Formless.Combo() end
         end
     })
+
+    if IS_MOBILE then
+        function Formless.SetMobileButton(v)
+            if v and not Formless.MobileButton then
+                Formless.MobileButton = CreateMobileButton(
+                    "Formless",
+                    UDim2.new(0.42, 0, 0.62, 0),
+                    function()
+                        if Formless.Enabled then Formless.Combo() end
+                    end,
+                    nil,
+                    "tap"
+                )
+                _G._EvoFormlessMobileBtn = true
+            elseif not v and Formless.MobileButton then
+                Formless.MobileButton.Destroy()
+                Formless.MobileButton = nil
+                _G._EvoFormlessMobileBtn = false
+            end
+        end
+
+        Library:CreateToggle(ShidouMacroSection, {
+            Name = "Mobile Button",
+            Default = false,
+            Callback = Formless.SetMobileButton
+        })
+    end
 end
 
 do
@@ -13695,7 +13960,7 @@ do
         OnlyAwk = true,
         AllForward = true,
         Preset = "F -> L -> R -> B",
-        StepDelay = 0.10,
+        StepDelay = 0.06,
         Running = false,
     }
     local YUKI_CHAIN_PRESETS = {
@@ -13782,7 +14047,7 @@ do
 
         YukiChain.Running = true
         local dirs = YUKI_CHAIN_PRESETS[YukiChain.Preset] or YUKI_CHAIN_PRESETS["F -> L -> R -> B"]
-        local stepDelay = math.clamp(YukiChain.StepDelay or 0.10, 0.08, 0.35)
+        local stepDelay = math.clamp(YukiChain.StepDelay or 0.06, 0, 0.35)
         local cam = Workspace.CurrentCamera
         local baseLook = cam and cam.CFrame.LookVector or hrp.CFrame.LookVector
         local fwdXZ = Vector3.new(baseLook.X, 0, baseLook.Z)
@@ -13871,7 +14136,7 @@ do
                 end
 
                 if i < #dirs then
-                    local minWait = animStarted and math.max(0.06, stepDelay - 0.03) or stepDelay
+                    local minWait = animStarted and math.max(0, stepDelay - 0.03) or stepDelay
                     local maxWait = stepDelay + 0.06
                     local tTurn = tFired
                     while (os.clock() - tTurn) < maxWait do
@@ -13937,9 +14202,9 @@ do
     })
     Library:CreateSlider(YukimiyaChainSection, {
         Name = "Step Delay",
-        Min = 0.08,
+        Min = 0,
         Max = 0.35,
-        Default = 0.10,
+        Default = 0.06,
         Step = 0.01,
         Suffix = "s",
         Callback = function(v) YukiChain.StepDelay = v end
@@ -13972,35 +14237,36 @@ do
         return pStyle ~= nil and string.lower(tostring(pStyle)) == "yukimiya"
     end
 
-    AzlLife.Connect(UserInputService.InputBegan, function(input, gp)
-        if gp or not YukiScrew.Enabled or YukiScrew.Running or AutoLineUps.IsExecuting then return end
-        if input.KeyCode ~= Enum.KeyCode.One then return end
-        local char = Player.Character
-        if not char or not ycHasBall(char) or not ysIsYukiBase(char) then return end
-
-        YukiScrew.Running = true
-        local tClick1 = os.clock()
-        AzlLife.Spawn(function()
-            local armed = false
-            while (os.clock() - tClick1) < 0.75 do
-                if Player.Character ~= char or not char.Parent or not YukiScrew.Enabled then break end
-                if char:GetAttribute("canReuse") == "skill1" then
-                    armed = true
-                end
-                if armed and (os.clock() - tClick1) >= YukiScrew.VariantDelay then
-                    break
-                end
-                task.wait(0.01)
-            end
-            if armed and YukiScrew.Enabled and char and char.Parent and char:GetAttribute("canReuse") == "skill1" then
-                pcall(function()
-                    NET:FireServer(buffer.fromstring(buffers["base"]), { { "skill1" } })
-                end)
-            end
-            task.wait(0.25)
-            YukiScrew.Running = false
-        end)
+    local lastPress = 0
+    AzlLife.Connect(UserInputService.InputBegan, function(input)
+        if input.KeyCode == Enum.KeyCode.One or input.UserInputType == Enum.UserInputType.Touch then
+            lastPress = os.clock()
+        end
     end)
+
+    local function ysOnReuse(char)
+        if not YukiScrew.Enabled or YukiScrew.Running or AutoLineUps.IsExecuting then return end
+        if char:GetAttribute("canReuse") ~= "skill1" or not ycHasBall(char) or not ysIsYukiBase(char) then return end
+        YukiScrew.Running = true
+        local now = os.clock()
+        local pressed = now - lastPress < 0.4 and lastPress or now
+        task.wait(math.max(0, pressed + YukiScrew.VariantDelay - now))
+        if YukiScrew.Enabled and Player.Character == char and not AutoLineUps.IsExecuting and char.Parent and char:GetAttribute("canReuse") == "skill1" then
+            pcall(function()
+                NET:FireServer(buffer.fromstring(buffers["base"]), { { "skill1" } })
+            end)
+        end
+        task.wait(1)
+        YukiScrew.Running = false
+    end
+
+    local screwConn
+    local function ysWatch(char)
+        if screwConn then screwConn:Disconnect() end
+        screwConn = AzlLife.Connect(char:GetAttributeChangedSignal("canReuse"), function() ysOnReuse(char) end)
+    end
+    if Player.Character then ysWatch(Player.Character) end
+    AzlLife.Connect(Player.CharacterAdded, ysWatch)
 
     Library:CreateToggle(YukimiyaScrewSection, {
         Name = "Auto Sword Screw Variant",
@@ -15632,6 +15898,287 @@ do
         { name = "Instant Chameleon Volley", style = "reo", skillName = "skill5", toolSlot = "skill5", toolText = "Chameleon Volley", enemyRadius = 50, playAnimId = "76587445975710", blockAnimIds = { "127577513196952" }, kickPower = 24, kickVector = Vector3.new(0, 1, 0), key = Enum.KeyCode.V },
     }
     for _, cfg in ipairs(ReoInstantSkills) do InstantSkill.Create(ReoInstantSection, cfg) end
+
+    local OffBall = { Folder = nil, Connection = nil }
+    local InstantMirror = { Enabled = false, Executing = false, KickPower = 12, SkillDelay = 0 }
+
+    local MIRROR_ZONE = {
+        V0 = 636.48,
+        Gravity = -220.38,
+        DragK = 1.6083,
+        InitialCurve = 0.4977,
+        CurveAccelAbs = 422.61,
+        CurveTimeSec = 0.7622,
+        SpawnForward = -0.259,
+        SpawnRight = -1.887,
+        SpawnUp = 0.013,
+        MaxTime = 3.5,
+        Bounce = 0.7,
+        MinElevTable = {
+            { -0.85, 0.1193 }, { -0.70, 0.1152 }, { -0.55, 0.1120 }, { -0.45, 0.1088 }, { -0.35, 0.1066 },
+            { -0.25, 0.1034 }, { -0.15, 0.1022 }, { -0.05, 0.1005 }, { 0.05, 0.1003 },
+        },
+    }
+    local STEP = 1 / 240
+    local GROUND_Y = 0.85
+    local SEGMENTS = 110
+    local LINE_COLOR = Color3.fromRGB(165, 85, 255)
+    local GOAL_COLOR = Color3.fromRGB(0, 255, 90)
+
+    local function MinElevation(camY)
+        local t = MIRROR_ZONE.MinElevTable
+        if camY <= t[1][1] then return t[1][2] end
+        for i = 2, #t do
+            if camY <= t[i][1] then
+                local a, b = t[i - 1], t[i]
+                return a[2] + (b[2] - a[2]) * (camY - a[1]) / (b[1] - a[1])
+            end
+        end
+        return t[#t][2]
+    end
+
+    local function Elevation(camY)
+        return math.max(camY / math.sqrt(1 + camY * camY), MinElevation(camY))
+    end
+
+    local function Origin(root, look)
+        return root + look * MIRROR_ZONE.SpawnForward + Vector3.new(-look.Z, 0, look.X) * MIRROR_ZONE.SpawnRight + Vector3.new(0, MIRROR_ZONE.SpawnUp, 0)
+    end
+
+    local function Simulate(origin, look, camY, onStep)
+        local elev = Elevation(camY)
+        local dir = Vector3.new(look.X, elev, look.Z).Unit
+        local right = Vector3.new(-look.Z, 0, look.X)
+        local vel = dir * MIRROR_ZONE.V0 + right * (MIRROR_ZONE.V0 * MIRROR_ZONE.InitialCurve)
+        local decay = math.exp(-MIRROR_ZONE.DragK * STEP)
+        local pos = origin
+        for i = 1, math.floor(MIRROR_ZONE.MaxTime / STEP) do
+            vel = vel * decay + Vector3.new(0, MIRROR_ZONE.Gravity * STEP, 0)
+            if i * STEP <= MIRROR_ZONE.CurveTimeSec then
+                vel = vel - right * (MIRROR_ZONE.CurveAccelAbs * STEP)
+            end
+            local nextPos = pos + vel * STEP
+            if nextPos.Y <= GROUND_Y then
+                nextPos = Vector3.new(nextPos.X, GROUND_Y, nextPos.Z)
+                vel = Vector3.new(vel.X, math.abs(vel.Y) > 0.1 and -vel.Y * MIRROR_ZONE.Bounce or 0, vel.Z)
+            end
+            if onStep(nextPos, i) then return end
+            pos = nextPos
+        end
+    end
+
+    local function BallReady(hrp)
+        if HasBall() then return true end
+        local ball = Workspace.Terrain:FindFirstChild("Ball")
+        return ball ~= nil and (ball.Position - hrp.Position).Magnitude <= ShotPredictorSection.OffBallRange
+    end
+
+    local parts = {}
+    local visible = 0
+
+    local function Hide(from)
+        for i = from, visible do parts[i].Transparency = 1 end
+        visible = math.min(visible, from - 1)
+    end
+
+    local rayParams = RaycastParams.new()
+    rayParams.FilterType = Enum.RaycastFilterType.Include
+
+    local function CrossesGoal(goal, a, b)
+        if not goal then return false end
+        local la, lb = goal.CFrame:PointToObjectSpace(a), goal.CFrame:PointToObjectSpace(b)
+        local size = goal.Size
+        local axis = size.X < size.Z and "X" or "Z"
+        local side = axis == "X" and "Z" or "X"
+        if la[axis] * lb[axis] > 0 then return false end
+        local depth = la[axis] - lb[axis]
+        local at = la:Lerp(lb, depth ~= 0 and la[axis] / depth or 0)
+        return math.abs(at[side]) < size[side] / 2 - 0.85 and math.abs(at.Y) < size.Y / 2 - 0.85
+    end
+
+    function OffBall.Draw()
+        local char = Player.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        local cam = Workspace.CurrentCamera
+        if not hrp or not cam or Player:GetAttribute("style") ~= "reo" or AutoLineUps.GetReoMode() ~= "attack"
+            or AutoCounter.InCutscene() or not BallReady(hrp) then
+            Hide(1)
+            return
+        end
+        local setting = Player:FindFirstChild("setting")
+        local camAim = setting and setting:FindFirstChild("camAim")
+        local source = (camAim and not camAim.Value) and hrp.CFrame.LookVector or cam.CFrame.LookVector
+        local look = Vector3.new(source.X, 0, source.Z)
+        if look.Magnitude < 0.01 then Hide(1) return end
+        look = look.Unit
+
+        local map = Workspace:FindFirstChild("map")
+        local barrier = map and map:FindFirstChild("barriar")
+        local goalA, goalB = map and map:FindFirstChild("Agoal"), map and map:FindFirstChild("Bgoal")
+        if barrier then rayParams.FilterDescendantsInstances = { barrier } end
+
+        local origin = Origin(hrp.Position, look)
+        local points = { origin }
+        local isGoal = false
+        local stride = math.ceil(MIRROR_ZONE.MaxTime / STEP / (SEGMENTS - 1))
+        Simulate(origin, look, cam.CFrame.LookVector.Y, function(b, i)
+            if i % stride ~= 0 then return false end
+            local a = points[#points]
+            isGoal = CrossesGoal(goalA, a, b) or CrossesGoal(goalB, a, b)
+            local hit = barrier and Workspace:Raycast(a, b - a, rayParams)
+            table.insert(points, hit and hit.Position or b)
+            return isGoal or hit ~= nil
+        end)
+
+        local count = math.min(#points - 1, SEGMENTS)
+        for i = 1, count do
+            local a, b = points[i], points[i + 1]
+            local p = parts[i]
+            p.Size = Vector3.new(0.2, 0.2, (b - a).Magnitude)
+            p.CFrame = CFrame.lookAt((a + b) / 2, b)
+            p.Color = isGoal and GOAL_COLOR or LINE_COLOR
+            p.Transparency = 0.2
+        end
+        visible = math.max(visible, count)
+        Hide(count + 1)
+    end
+
+    function OffBall.Stop()
+        if OffBall.Connection then
+            OffBall.Connection:Disconnect()
+            OffBall.Connection = nil
+        end
+        if OffBall.Folder then
+            OffBall.Folder:Destroy()
+            OffBall.Folder = nil
+        end
+        table.clear(parts)
+        visible = 0
+    end
+
+    function OffBall.Start()
+        OffBall.Stop()
+        OffBall.Folder = AzlLife.New("Folder")
+        OffBall.Folder.Name = "AzlOffBallShotPredictor"
+        OffBall.Folder.Parent = Workspace
+        for i = 1, SEGMENTS do
+            local p = AzlLife.New("Part")
+            p.Anchored = true
+            p.CanCollide = false
+            p.CanQuery = false
+            p.CanTouch = false
+            p.CastShadow = false
+            p.Material = Enum.Material.Neon
+            p.Transparency = 1
+            p.Parent = OffBall.Folder
+            parts[i] = p
+        end
+        local last = -math.huge
+        OffBall.Connection = AzlLife.Connect(RunService.Heartbeat, function()
+            local now = os.clock()
+            if now-last < 0.05 then return end
+            last = now
+            local ok = pcall(OffBall.Draw)
+            if not ok then Hide(1) end
+        end)
+    end
+
+    function InstantMirror.Cast(isCancelled)
+        if InstantMirror.Executing or Player:GetAttribute("style") ~= "reo" or AutoLineUps.GetReoMode() ~= "attack" then return false end
+        if IsSkillOnCooldown("skill3") or not HasBall() or AutoCounter.InCutscene() then return false end
+        local char = Player.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if not hrp or (isCancelled and isCancelled()) then return false end
+        InstantMirror.Executing = true
+        local look = hrp.CFrame.LookVector
+        local ok, sent = pcall(function()
+            local result = NET:FireServer(buffer.fromstring(buffers["base"]), {{ "kick", InstantMirror.KickPower, false, Vector3.new(look.X * 1.25, 50, look.Z * 1.25).Unit }})
+            if result == false then return false end
+            local t = os.clock()
+            while HasBall() and os.clock() - t < 0.6 do
+                if Player.Character ~= char or (isCancelled and isCancelled()) then return false end
+                RunService.Heartbeat:Wait()
+            end
+            if HasBall() then return false end
+            if InstantMirror.SkillDelay > 0 then task.wait(InstantMirror.SkillDelay) end
+            if Player.Character ~= char or (isCancelled and isCancelled()) or Player:GetAttribute("style") ~= "reo" then return false end
+            FireUse("skill3")
+            return true
+        end)
+        InstantMirror.Executing = false
+        return ok and sent == true
+    end
+
+    function InstantMirror.HoldLookAfterCutscene(look)
+        local t = os.clock()
+        while AutoCounter.InCutscene() and os.clock() - t < 8 do RunService.RenderStepped:Wait() end
+        if AutoCounter.InCutscene() then return end
+        t = os.clock()
+        while os.clock() - t < 0.2 do
+            local cam = Workspace.CurrentCamera
+            local pos = cam.CFrame.Position
+            cam.CFrame = CFrame.lookAt(pos, pos + look)
+            BN_SendClientCFrame()
+            RunService.RenderStepped:Wait()
+        end
+    end
+
+    function AutoLineUps.CastMirrorZone(isCancelled)
+        local cam = Workspace.CurrentCamera
+        if not cam or (isCancelled and isCancelled()) then return false end
+        local look = cam.CFrame.LookVector
+        AutoLineUps.MirrorCastUntil = os.clock() + 2
+        local cast = InstantMirror.Cast(isCancelled)
+        AutoLineUps.UnlockCharacter()
+        if cast then
+            local t = os.clock()
+            while not AutoCounter.InCutscene() and os.clock() - t < 0.7 do RunService.Heartbeat:Wait() end
+            if AutoCounter.InCutscene() then AzlLife.Spawn(InstantMirror.HoldLookAfterCutscene, look) end
+        end
+        AutoLineUps.MirrorCastUntil = 0
+        return cast
+    end
+
+    AzlLife.RegisterStop(OffBall.Stop)
+    Library:CreateToggle(ShotPredictorSection, {
+        Name = "Off Ball Shot Predictor",
+        Default = false,
+        Callback = function(v)
+            if v then OffBall.Start() else OffBall.Stop() end
+            ShotPredictorSection.SetOffBall(v)
+        end
+    })
+    Library:CreateSlider(ShotPredictorSection, {
+        Name = "Off Ball Range",
+        Min = 5, Max = 60, Default = 25, Step = 1, Suffix = " studs",
+        Callback = function(v) ShotPredictorSection.OffBallRange = v end
+    })
+
+    Library:CreateToggle(ReoInstantSection, {
+        Name = "Instant Mirror Zone",
+        Default = false,
+        Callback = function(v)
+            InstantMirror.Enabled = v
+            AutoLineUps.MirrorKeyOn = v
+        end
+    })
+    AutoLineUps.MirrorKeybind = Library:CreateKeybind(ReoInstantSection, {
+        Name = "Instant Mirror Zone Keybind",
+        Default = Enum.KeyCode.N,
+        Mode = "Hold",
+        ManualWatermark = true,
+        Callback = function(active) if active and InstantMirror.Enabled and not AutoLineUps.IsExecuting then AzlLife.Spawn(InstantMirror.Cast) end end
+    })
+    Library:CreateSlider(ReoInstantSection, {
+        Name = "Mirror Zone Kick Height",
+        Min = 1, Max = 45, Default = 12, Step = 1,
+        Callback = function(v) InstantMirror.KickPower = v end
+    })
+    Library:CreateSlider(ReoInstantSection, {
+        Name = "Mirror Zone Skill Delay",
+        Min = 0, Max = 0.5, Default = 0, Step = 0.01, Suffix = "s",
+        Callback = function(v) InstantMirror.SkillDelay = v end
+    })
 end
 
 do
