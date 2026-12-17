@@ -1248,6 +1248,7 @@ function AutoCounter.IsFakeVolleyActive()
 end
 
 function AutoCounter.IsFakeVolleyNext()
+    if AutoCounter.ActionMode == "dribble" then return false end
     if Player:GetAttribute("style") ~= "nagi" or IsSkillOnCooldown("Tspecialer") then return false end
     if AutoCounter.Priority and AutoCounter.Priority.Enabled then return AutoCounter.NextPrioritySkill("nagi") == "Tspecialer" end
     return not AutoCounter.PreferDribble or IsDribbleOnCooldown()
@@ -2023,6 +2024,25 @@ Library:CreateKeybind(AutoCounterSection, {
     end
 })
 
+AutoCounter.ActionMode = "counter"
+
+Library:CreateKeybind(AutoCounterSection, {
+    Name = "Mode Swap",
+    Default = Enum.KeyCode.Z,
+    Mode = "Hold",
+    ManualWatermark = true,
+    Callback = function(active)
+        if not active then return end
+        if AutoCounter.ActionMode == "counter" then
+            AutoCounter.ActionMode = "dribble"
+            SafeNotify("Mode: Auto Dribble", 2)
+        else
+            AutoCounter.ActionMode = "counter"
+            SafeNotify("Mode: Auto Counter", 2)
+        end
+    end
+})
+
 function AutoCounter.CreateRangeRing(fillColor, fillTransparency, strokeColor, scale)
     local base = AzlLife.New("Part")
     base.Anchored = true
@@ -2358,7 +2378,12 @@ function AutoCounter.PerformCounter()
         return
     end
 
-    if AutoCounter.PreferDribble and (not AutoCounter.Priority.Enabled or style == "reo" or style == "masterylorenzo" or style == "hiori") then
+    if AutoCounter.ActionMode == "dribble" then
+        FireDribble(AutoCounter.UseDash)
+        return
+    end
+
+    if AutoCounter.ActionMode == "counter" and AutoCounter.PreferDribble and (not AutoCounter.Priority.Enabled or style == "reo" or style == "masterylorenzo" or style == "hiori") then
         if not IsDribbleOnCooldown() then
             FireDribble(false)
             return
