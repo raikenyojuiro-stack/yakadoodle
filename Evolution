@@ -7552,6 +7552,8 @@ AutoLineUps = {
     OriginalJumpPower = 50,
     LastFlowState = false,
     MarkerMode = "Old",
+    MarkersHidden = false,
+    ToggleKeyState = false,
     UserChangedDisableBasic = false,
     DisableBasicToggle = nil,
     IsHoldingKey = false,
@@ -7582,6 +7584,8 @@ AutoLineUps = {
         disableRegularInFlow = false,
         holdToUse = false,
         holdKey = Enum.KeyCode.H,
+        toggleKeyMode = "Enable / Disable",
+        dimMarkerFade = 0.94,
     },
 }
 
@@ -7994,6 +7998,28 @@ function AutoLineUps.GetMarkerPosition(marker)
         marker:GetAttribute("TargetZ") or 0)
 end
 
+-- Apply a local fade without replacing the existing miss/inactive transparency.
+function AutoLineUps.GetMarkerVisibilityModifier()
+    if not AutoLineUps.MarkersHidden then return 0 end
+    if AutoLineUps.Config.toggleKeyMode == "Show / Dim Markers" then
+        return AutoLineUps.Config.dimMarkerFade
+    end
+    return 1
+end
+
+function AutoLineUps.SetMarkersHidden(hidden)
+    AutoLineUps.MarkersHidden = hidden == true
+    local modifier = AutoLineUps.GetMarkerVisibilityModifier()
+    for _, marker in pairs(AutoLineUps.Markers) do
+        if marker and marker.Parent then
+            if marker:IsA("BasePart") then marker.LocalTransparencyModifier = modifier end
+            for _, child in ipairs(marker:GetDescendants()) do
+                if child:IsA("BasePart") then child.LocalTransparencyModifier = modifier end
+            end
+        end
+    end
+end
+
 function AutoLineUps.CreateMarker(pos, color, index, aimDir)
     local marker = AzlLife.New("Part")
     marker.Name = "LineUpMarker_" .. index
@@ -8011,6 +8037,7 @@ function AutoLineUps.CreateMarker(pos, color, index, aimDir)
     marker.CFrame = CFrame.new(groundPos + Vector3.new(0, 0.2, 0)) * CFrame.Angles(0, 0, math.rad(90))
     marker.Transparency = 0.5
     marker:SetAttribute("BaseColor", color)
+    marker.LocalTransparencyModifier = AutoLineUps.GetMarkerVisibilityModifier()
     marker.Parent = Workspace
     if aimDir and AutoLineUps.Config.showDirectionArrow == true then
         local flatDir = Vector3.new(aimDir.X, 0, aimDir.Z)
@@ -8036,6 +8063,7 @@ function AutoLineUps.CreateMarker(pos, color, index, aimDir)
                 seg.CastShadow = false
                 seg.Size = Vector3.new(w, 0.14, (p2 - p1).Magnitude)
                 seg.CFrame = CFrame.lookAt((p1 + p2) * 0.5, p2)
+                seg.LocalTransparencyModifier = AutoLineUps.GetMarkerVisibilityModifier()
                 seg.Parent = marker
             end
 
@@ -9441,6 +9469,7 @@ function AutoLineUps.Start()
     if AutoLineUps.AnimConnection then AutoLineUps.AnimConnection:Disconnect() end
     AutoLineUps.SafeRestore()
     AutoLineUps.Enabled = true
+    AutoLineUps.MarkersHidden = false
     AutoLineUps.LateSeen = nil
     AutoLineUps.YukiPreShot = nil
     AutoLineUps.LateCharacter = nil
@@ -9502,6 +9531,7 @@ AzlLife.RegisterStop(function() AutoLineUps.Stop() end)
 function AutoLineUps.Stop()
     StopAssistWalk()
     AutoLineUps.Enabled = false
+    AutoLineUps.MarkersHidden = false
     AutoLineUps.LateSeen = nil
     AutoLineUps.YukiPreShot = nil
     AutoLineUps.LateCharacter = nil
@@ -9594,15 +9624,61 @@ Library:CreateButton(AutoLineUpsSection, {
     end
 })
 
+function AutoLineUps.ToggleLineupMarkers()
+    local t = AutoLineUps.Toggle
+    if not t or not t.SetValue then return end
+    if not AutoLineUps.Enabled then
+        t:SetValue(true)
+        return
+    end
+    AutoLineUps.SetMarkersHidden(not AutoLineUps.MarkersHidden)
+end
+
+Library:CreateDropdown(AutoLineUpsSection, {
+    Name = "Lineup Keybind Mode",
+    Options = { "Enable / Disable", "Show / Hide Markers", "Show / Dim Markers" },
+    Default = AutoLineUps.Config.toggleKeyMode,
+    Callback = function(v)
+        if v ~= "Enable / Disable" and v ~= "Show / Hide Markers" and v ~= "Show / Dim Markers" then return end
+        if AutoLineUps.Config.toggleKeyMode == v then return end
+        AutoLineUps.Config.toggleKeyMode = v
+        AutoLineUps.SetMarkersHidden(false)
+    end
+})
+
+Library:CreateSlider(AutoLineUpsSection, {
+    Name = "Dim Marker Fade",
+    Min = 60,
+    Max = 99,
+    Default = 94,
+    Step = 1,
+    Suffix = "%",
+    Callback = function(v)
+        AutoLineUps.Config.dimMarkerFade = math.clamp(tonumber(v) or 94, 60, 99) / 100
+        if AutoLineUps.MarkersHidden and AutoLineUps.Config.toggleKeyMode == "Show / Dim Markers" then
+            AutoLineUps.SetMarkersHidden(true)
+        end
+    end
+})
+
 Library:CreateKeybind(AutoLineUpsSection, {
     Name = "Toggle Line Ups",
     Default = Enum.KeyCode.C,
     Mode = "Toggle",
     Callback = function(active)
+        active = active == true
+        local changed = AutoLineUps.ToggleKeyState ~= active
+        AutoLineUps.ToggleKeyState = active
         local t = AutoLineUps.Toggle
         if not t or not t.SetValue then return end
+        if AutoLineUps.Config.toggleKeyMode ~= "Enable / Disable" then
+            -- The library sends alternating true/false states on key presses.
+            -- Both transitions count; repeated initialization callbacks do not.
+            if changed then AutoLineUps.ToggleLineupMarkers() end
+            return
+        end
         if t.Value ~= active then
-            t:SetValue(active and true or false)
+            t:SetValue(active)
         end
     end
 })
@@ -9628,8 +9704,12 @@ if IS_MOBILE then
         Library:CreateToggle(AutoLineUpsSection, {Name="Line Ups Mobile Buttons", Default=false, Callback=function(v)
             if v and not toggleBtn then
                 toggleBtn=CreateMobileButton("Toggle Line Ups",UDim2.new(0.56,0,0.60,0),function()
-                    local t=AutoLineUps.Toggle
-                    if t and t.SetValue then t:SetValue(not t.Value) end
+                    if AutoLineUps.Config.toggleKeyMode ~= "Enable / Disable" then
+                        AutoLineUps.ToggleLineupMarkers()
+                    else
+                        local t=AutoLineUps.Toggle
+                        if t and t.SetValue then t:SetValue(not t.Value) end
+                    end
                 end,nil,"tap")
                 holdBtn=CreateMobileButton("Line Up Hold",UDim2.new(0.56,0,0.74,0),function() AutoLineUps.IsHoldingKey=true end,function() AutoLineUps.IsHoldingKey=false end,"hold")
             elseif not v and toggleBtn then toggleBtn.Destroy(); holdBtn.Destroy(); toggleBtn,holdBtn=nil,nil; AutoLineUps.IsHoldingKey=false end
