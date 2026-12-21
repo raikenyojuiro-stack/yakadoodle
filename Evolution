@@ -415,7 +415,7 @@ local NEW_UI_SIDE = {
     ["Auto Line Ups"] = "left", ["LineUp Creator"] = "left", ["Shot Predictor"] = "right",
     ["Auto Variant Steal"] = "left", ["Auto Position"] = "left",
     ["Fast Auto-Pickup"] = "right", ["Off Ball Awk"] = "right",
-    ["Name Protect"] = "left", ["Misc Features"] = "left", ["Hide Black GUI"] = "left",
+    ["Name Protect"] = "left", ["Misc Features"] = "left", ["No Cutscene"] = "left", ["Hit Sounds"] = "right",
     ["Auto QTE"] = "right", ["Legit No Stun"] = "right", ["Mobile Keyboard"] = "right",
 }
 
@@ -511,6 +511,14 @@ end
 
 local cachedBaseClient = nil
 local lastBCCheck = 0
+function AzlLife.CanScanHeap(key, interval)
+    AzlLife.HeapScanTimes = AzlLife.HeapScanTimes or {}
+    local last = AzlLife.HeapScanTimes[key]
+    local now = os.clock()
+    if (not getgc and not filtergc) or (last and now - last < (interval or 30)) then return false end
+    AzlLife.HeapScanTimes[key] = now
+    return true
+end
 local function GetBaseClient()
     if cachedBaseClient then return cachedBaseClient end
     local now = os.clock()
@@ -534,7 +542,17 @@ local function GetBaseClient()
             if _G and _G.baseClient then bc = _G.baseClient end
         end)
     end
-    if not bc and getgc then
+    if not bc and filtergc and AzlLife.CanScanHeap("baseClientFiltered", 10) then
+        pcall(function()
+            for _, v in ipairs(filtergc("table", { Keys = { "player", "cooldowntable" } }, false)) do
+                if rawget(v, "player") == Player and type(v.senduse) == "function" then
+                    bc = v
+                    break
+                end
+            end
+        end)
+    end
+    if not bc and getgc and AzlLife.CanScanHeap("baseClient") then
         pcall(function()
             for _, v in pairs(getgc(true)) do
                 if type(v) == "table" and type(rawget(v, "givmeBall")) == "function" and type(rawget(v, "senduse")) == "function" then
@@ -635,7 +653,7 @@ NET = (function()
         end)
         if Packets then return Packets end
 
-        if getgc then
+        if getgc and AzlLife.CanScanHeap("packets") then
             pcall(function()
                 for _, v in pairs(getgc(true)) do
                     if type(v) == "table" and ((rawget(v, "bytenet_use") or v.bytenet_use) or (rawget(v, "bytenet_selectRole") or v.bytenet_selectRole)) then
@@ -2976,6 +2994,7 @@ local AntiCounter = {
 
     SoundHooks = {},
     HookedHRPs = {},
+    WatchConnections = {},
 }
 
 function AntiCounter.IsMyTackleAnimPlaying()
@@ -3035,9 +3054,11 @@ function AntiCounter.SetupTackleBlock()
 
     local oldNamecall
     local function onNamecall(self, ...)
-        if not AzlLife.Active then return oldNamecall(self, ...) end
+        if not AzlLife.Active or not AntiCounter.Enabled or not AntiCounter.TackleBlocked then
+            return oldNamecall(self, ...)
+        end
         local method = getnamecallmethod()
-        if method == "FireServer" and AntiCounter.TackleBlocked then
+        if method == "FireServer" then
             if tick() >= AntiCounter.BlockUntil then
                 AntiCounter.TackleBlocked = false
             elseif typeof(self) == "Instance" and self.ClassName == "RemoteEvent" then
@@ -3045,9 +3066,6 @@ function AntiCounter.SetupTackleBlock()
                     if shouldBlockAction(select(i, ...)) then return nil end
                 end
             end
-        end
-        if method == "FireServer" and AntiCounter.OtoyaTimingObserver then
-            pcall(AntiCounter.OtoyaTimingObserver, self, ...)
         end
         return oldNamecall(self, ...)
     end
@@ -3116,6 +3134,7 @@ function AntiCounter.HookSound(sound)
         pcall(function() prop:Disconnect() end)
         pcall(function() destroy:Disconnect() end)
         AntiCounter.SoundHooks[sound] = nil
+        AntiCounter.LastSoundBlock[sound] = nil
     end)
     AntiCounter.SoundHooks[sound] = { played = played, prop = prop, destroy = destroy }
     if sound.IsPlaying then AntiCounter.OnEnemyCounterSound(sound) end
@@ -3127,20 +3146,20 @@ function AntiCounter.HookHRP(hrp)
     for _, s in ipairs(hrp:GetChildren()) do
         if s:IsA("Sound") then AntiCounter.HookSound(s) end
     end
-    AzlLife.Connect(hrp.ChildAdded, function(child)
+    table.insert(AntiCounter.WatchConnections, AzlLife.Connect(hrp.ChildAdded, function(child)
         if AntiCounter.Enabled and child:IsA("Sound") then AntiCounter.HookSound(child) end
-    end)
+    end))
 end
 
 function AntiCounter.HookCharacter(char)
     if not char or char.Name == Player.Name then return end
     local hrp = char:FindFirstChild("HumanoidRootPart")
     if hrp then AntiCounter.HookHRP(hrp) end
-    AzlLife.Connect(char.ChildAdded, function(child)
+    table.insert(AntiCounter.WatchConnections, AzlLife.Connect(char.ChildAdded, function(child)
         if AntiCounter.Enabled and child.Name == "HumanoidRootPart" then
             AntiCounter.HookHRP(child)
         end
-    end)
+    end))
 end
 
 function AntiCounter.InitHooks()
@@ -3149,12 +3168,13 @@ function AntiCounter.InitHooks()
     for _, c in ipairs(chars:GetChildren()) do
         AntiCounter.HookCharacter(c)
     end
-    AzlLife.Connect(chars.ChildAdded, function(c)
+    table.insert(AntiCounter.WatchConnections, AzlLife.Connect(chars.ChildAdded, function(c)
         if AntiCounter.Enabled then AntiCounter.HookCharacter(c) end
-    end)
+    end))
 end
 
 function AntiCounter.Start()
+    if AntiCounter.Enabled then return end
     AntiCounter.Enabled = true
     AntiCounter.SetupTackleBlock()
     AntiCounter.InitHooks()
@@ -3167,6 +3187,8 @@ function AntiCounter.Stop()
     AntiCounter.TackleBlocked = false
     AntiCounter.BlockUntil = 0
     AntiCounter.LastSoundBlock = {}
+    for _, conn in ipairs(AntiCounter.WatchConnections) do pcall(function() conn:Disconnect() end) end
+    table.clear(AntiCounter.WatchConnections)
     for _, hooks in pairs(AntiCounter.SoundHooks) do
         for _, c in pairs(hooks) do pcall(function() c:Disconnect() end) end
     end
@@ -3489,7 +3511,6 @@ do
 end
 
 local AutoQTESection = MainSection("Utility", "Auto QTE", "right")
-local HideBlackSection = MainSection("Utility", "Hide Black GUI", "left")
 local LegitNoStunSection = MainSection("Utility", "Legit No Stun", "right")
 
 do
@@ -3650,53 +3671,6 @@ Library:CreateToggle(LegitNoStunSection, {
     Name = "Legit No Stun",
     Default = false,
     Callback = function(v) if v then LegitNoStun.Start() else LegitNoStun.Stop() end end
-})
-
-local HideBlackGUI = { Enabled = false, Connections = {} }
-
-function HideBlackGUI.DestroyBlack()
-    local gui = Player:FindFirstChild("PlayerGui")
-    if not gui then return end
-    local black = gui:FindFirstChild("Black")
-    if black and black:IsA("ScreenGui") then
-        black:Destroy()
-    end
-end
-
-function HideBlackGUI.Start()
-    if HideBlackGUI.Enabled then return end
-    HideBlackGUI.Enabled = true
-    HideBlackGUI.DestroyBlack()
-    local gui = Player:FindFirstChild("PlayerGui")
-    if gui then
-        local conn = AzlLife.Connect(gui.ChildAdded, function(child)
-            if child.Name == "Black" and child:IsA("ScreenGui") then
-                child:Destroy()
-            end
-        end)
-        table.insert(HideBlackGUI.Connections, conn)
-    end
-    local hb = AzlLife.Connect(RunService.Heartbeat, function()
-        if not HideBlackGUI.Enabled then return end
-        HideBlackGUI.DestroyBlack()
-    end)
-    table.insert(HideBlackGUI.Connections, hb)
-    SafeNotify("Hide Black GUI Enabled", 2, "Enable")
-end
-
-AzlLife.RegisterStop(function() if HideBlackGUI.Enabled or HideBlackGUI.enabled then HideBlackGUI.Stop() end end)
-function HideBlackGUI.Stop()
-    if not HideBlackGUI.Enabled then return end
-    HideBlackGUI.Enabled = false
-    for _, c in ipairs(HideBlackGUI.Connections) do pcall(function() c:Disconnect() end) end
-    HideBlackGUI.Connections = {}
-    SafeNotify("Hide Black GUI Disabled", 2, "Disable")
-end
-
-Library:CreateToggle(HideBlackSection, {
-    Name = "Hide Black GUI",
-    Default = false,
-    Callback = function(v) if v then HideBlackGUI.Start() else HideBlackGUI.Stop() end end
 })
 
 if IS_MOBILE then
@@ -6955,14 +6929,8 @@ do
         local dir, vel, startPos, startCF
         profile = profile or targetConfig
         local power = straight and ShotPredictor.StraightShotPower or (targetConfig.DefaultShotPower or 110)
-        if not isEnemy and profile == STYLES_CONFIG.otoya and AntiCounter.OtoyaTimingPredictor then
-            power = profile.CritShotPower or power
-        end
         local exact = ShotPredictor.ExactPhysics and not straight and not isEnemy and targetConfig.UseExactPhysics == true
         local baseSpeed = exact and targetConfig.V0 or (power / 10) * 50
-        if exact and profile == STYLES_CONFIG.otoya and AntiCounter.OtoyaTimingPredictor then
-            baseSpeed = profile.CritV0 or baseSpeed
-        end
 
         if isEnemy then
             local look = targetHrp.CFrame.LookVector
@@ -7610,31 +7578,28 @@ AutoLineUps.ReoFlowUsedThisCycle = false
 
 function AutoLineUps.GetReoMode()
     local name = AutoLineUps.GetSkillToolName("skill5")
-    if not name or name == "" or name == "???" then return "base" end
-    return name == "Chameleon Volley" and "attack" or "defense"
+    if name == "Chameleon Volley" then return "attack" end
+    local char = Player.Character
+    local awakened = char ~= nil and char:GetAttribute("FlowActive") == true
+    if not awakened or not name or name == "" or name == "???" or name == "Cancel Copy" then return "base" end
+    return "defense"
 end
 
 function AutoLineUps.GetReoSkill4Name()
-    if AutoLineUps.GetReoMode() == "defense" then return nil end
-    local gui = Player:FindFirstChild("PlayerGui")
-    local hb = gui and gui:FindFirstChild("Hotbar")
-    local bp = hb and hb:FindFirstChild("Backpack")
-    local hf = bp and bp:FindFirstChild("Hotbar")
-    local s4 = hf and hf:FindFirstChild("skill4")
-    local base = s4 and s4:FindFirstChild("Base")
-    local tn = base and base:FindFirstChild("ToolName")
-    return tn and tn.Text or nil
+    return AutoLineUps.GetSkillToolName("skill4")
 end
 
 function AutoLineUps.GetReoSkill3Name()
-    local gui = Player:FindFirstChild("PlayerGui")
-    local hb = gui and gui:FindFirstChild("Hotbar")
-    local bp = hb and hb:FindFirstChild("Backpack")
-    local hf = bp and bp:FindFirstChild("Hotbar")
-    local s3 = hf and hf:FindFirstChild("skill3")
-    local base = s3 and s3:FindFirstChild("Base")
-    local tn = base and base:FindFirstChild("ToolName")
-    return tn and tn.Text or nil
+    return AutoLineUps.GetSkillToolName("skill3")
+end
+
+function AutoLineUps.ShowReoOwn(team, mapped)
+    local copied = mapped and AutoLineUps.StylesConfig[mapped]
+    if not copied or not copied.points then return true end
+    for _, pt in ipairs(copied.points[team] or {}) do
+        if pt.isCustom then return false end
+    end
+    return true
 end
 
 function AutoLineUps.GetSkillToolName(skillSlot)
@@ -7652,7 +7617,10 @@ function AutoLineUps.MatchesRequiredTool(cfg)
     end
     if cfg.mirrorZone and AutoLineUps.GetReoMode() ~= "attack" then return false end
     if cfg == AutoLineUps.StylesConfig.reo and AutoLineUps.GetReoMode() ~= "base" then return false end
-    return not cfg.requiredToolName or AutoLineUps.GetSkillToolName(cfg.skillName) == cfg.requiredToolName
+    if not cfg.requiredToolName and not cfg.mirrorZone then return true end
+    local name = AutoLineUps.GetSkillToolName(cfg.skillName)
+    if cfg.mirrorZone and name == "Mirror Zone" then return true end
+    return not cfg.requiredToolName or name == cfg.requiredToolName
 end
 
 AutoLineUps.StylesConfig = {
@@ -8101,17 +8069,16 @@ function AutoLineUps.CreateMarkers()
         if mappedStyle then
             local cfg = AutoLineUps.StylesConfig[mappedStyle]
             if cfg and cfg.points[team] then
-                local shouldShow = true
-                if cfg.flow then shouldShow = AutoLineUps.FlowState.HasFlow end
-                if shouldShow then table.insert(configsToUse, { config = cfg, name = mappedStyle, isReo = true }) end
+                table.insert(configsToUse, { config = cfg, name = mappedStyle, isReo = true })
             end
         end
+        local showOwn = AutoLineUps.ShowReoOwn(team, mappedStyle)
         local reoCfg = AutoLineUps.StylesConfig.reo
-        if reoCfg and reoCfg.points[team] and AutoLineUps.MatchesRequiredTool(reoCfg) then
+        if showOwn and reoCfg and reoCfg.points[team] and AutoLineUps.MatchesRequiredTool(reoCfg) then
             table.insert(configsToUse, { config = reoCfg, name = "reo", isReo = false })
         end
         local mirrorCfg = AutoLineUps.StylesConfig.reo_mirror
-        if mirrorCfg.points[team] and AutoLineUps.MatchesRequiredTool(mirrorCfg) then
+        if showOwn and mirrorCfg.points[team] and AutoLineUps.MatchesRequiredTool(mirrorCfg) then
             table.insert(configsToUse, { config = mirrorCfg, name = "reo_mirror", isReo = false })
         end
     else
@@ -8149,7 +8116,7 @@ function AutoLineUps.CreateMarkers()
     local jobs = {}
     for _, cfgData in ipairs(configsToUse) do
         local c = cfgData.config
-        local color = cfgData.isReo and AutoLineUps.ReoMarkerColor or c.markerColor
+        local color = c.markerColor
         for _, pt in ipairs(c.points[team]) do
             if pt.isCustom then
                 jobs[#jobs + 1] = { position = pt.targetPosition, color = color, inactive=cfgData.inactive, record = pt.savedRecord, aimDir = pt.lookVector or (pt.mouseTargetPosition - pt.targetPosition) }
@@ -8215,7 +8182,7 @@ function AutoLineUps.GetActivePoint(shotStyle)
         local mappedStyle = skill4Name and AutoLineUps.ReoSkillMapping[skill4Name]
         if mappedStyle then
             local cfg = AutoLineUps.StylesConfig[mappedStyle]
-            if cfg and cfg.points[team] and (not cfg.flow or AutoLineUps.FlowState.HasFlow) then
+            if cfg and cfg.points[team] then
                 table.insert(configsToCheck,
                     {
                         skillName = "skill4",
@@ -8230,12 +8197,13 @@ function AutoLineUps.GetActivePoint(shotStyle)
                     })
             end
         end
+        local showOwn = AutoLineUps.ShowReoOwn(team, mappedStyle)
         local reoCfg = AutoLineUps.StylesConfig.reo
-        if reoCfg and reoCfg.points[team] and AutoLineUps.MatchesRequiredTool(reoCfg) then
+        if showOwn and reoCfg and reoCfg.points[team] and AutoLineUps.MatchesRequiredTool(reoCfg) then
             table.insert(configsToCheck, reoCfg)
         end
         local mirrorCfg = AutoLineUps.StylesConfig.reo_mirror
-        if mirrorCfg.points[team] and AutoLineUps.MatchesRequiredTool(mirrorCfg) then
+        if showOwn and mirrorCfg.points[team] and AutoLineUps.MatchesRequiredTool(mirrorCfg) then
             table.insert(configsToCheck, mirrorCfg)
         end
     else
@@ -11305,18 +11273,306 @@ if dubCheckOk and not hasDubGamepass then
     end)
 end
 
-Library:CreateButton(DubSection, {
-    Name = "Break Ball",
-    Callback = function()
+-- New utility controls: own listeners and restore changed state on disable/unload.
+do
+    local NoCutscene = { Enabled = false, SkipFlow = false, FlowAt = -math.huge, Generation = 0, Hidden = {} }
+    AzlLife.NoCutscene = NoCutscene
+
+    local function InFlowScene()
+        if NoCutscene.SkipFlow then return false end
         local char = Player.Character
-        if char and char:FindFirstChild("HumanoidRootPart") then
-            char:SetPrimaryPartCFrame(CFrame.new(-3500, -422, -2081))
-            SafeNotify("Break Ball: Teleported!", 2)
-        else
-            SafeNotify("Break Ball: No character!", 2)
+        return char ~= nil and char:GetAttribute("FlowActive") == true and os.clock() - NoCutscene.FlowAt < 12
+    end
+
+    local function WatchFlow(char)
+        if NoCutscene.FlowConn then NoCutscene.FlowConn:Disconnect() end
+        NoCutscene.FlowAt = char:GetAttribute("FlowActive") and os.clock() or -math.huge
+        NoCutscene.FlowConn = AzlLife.Connect(char:GetAttributeChangedSignal("FlowActive"), function()
+            if char:GetAttribute("FlowActive") then NoCutscene.FlowAt = os.clock() end
+        end)
+    end
+
+    local function ShowHotbar()
+        local hotbar = Player.PlayerGui:FindFirstChild("Hotbar")
+        if NoCutscene.Enabled and hotbar and (hotbar:GetAttribute("sceneStacks") or 0) > 0 then
+            pcall(NoCutscene.Scenes.sceneEnabled, false)
         end
     end
-})
+
+    local function HideBlack(gui)
+        if not NoCutscene.Enabled or InFlowScene() or gui.Name ~= "Black" then return end
+        if gui:IsA("ScreenGui") then
+            if NoCutscene.Hidden[gui] == nil then NoCutscene.Hidden[gui] = gui.Enabled end
+            gui.Enabled = false
+        elseif gui:IsA("GuiObject") then
+            if NoCutscene.Hidden[gui] == nil then NoCutscene.Hidden[gui] = gui.Visible end
+            gui.Visible = false
+        end
+    end
+
+    local function WatchCamera()
+        if NoCutscene.CameraConn then NoCutscene.CameraConn:Disconnect() end
+        local cam = Workspace.CurrentCamera
+        if not cam then return end
+        local gen = NoCutscene.Generation
+        local function check()
+            if not NoCutscene.Enabled or gen ~= NoCutscene.Generation or InFlowScene()
+                or cam.CameraType ~= Enum.CameraType.Scriptable or shared.freecamEnabled then return end
+            local started = os.clock()
+            task.wait(0.1)
+            local hotbar = Player.PlayerGui:FindFirstChild("Hotbar")
+            if not hotbar or (hotbar:GetAttribute("sceneStacks") or 0) <= 0 then return end
+            while NoCutscene.Enabled and gen == NoCutscene.Generation and not InFlowScene() and not shared.freecamEnabled
+                and Workspace.CurrentCamera == cam and cam.CameraType == Enum.CameraType.Scriptable and os.clock() - started < 0.6 do
+                pcall(NoCutscene.Scenes.endAllCutscenes)
+                task.wait()
+            end
+            if NoCutscene.Enabled and gen == NoCutscene.Generation and cam.CameraType ~= Enum.CameraType.Scriptable then ShowHotbar() end
+        end
+        NoCutscene.CameraConn = AzlLife.Connect(cam:GetPropertyChangedSignal("CameraType"), check)
+    end
+
+    function NoCutscene.Stop()
+        NoCutscene.Enabled = false
+        NoCutscene.Generation = NoCutscene.Generation + 1
+        if NoCutscene.Rig then
+            for field, entry in pairs(NoCutscene.Wrappers or {}) do
+                pcall(function()
+                    if NoCutscene.Rig[field] == entry.wrapper then NoCutscene.Rig[field] = entry.original end
+                end)
+            end
+        end
+        NoCutscene.Wrappers, NoCutscene.Rig, NoCutscene.Scenes = nil, nil, nil
+        for _, name in ipairs({ "SwapConn", "BlackConn", "CharConn", "FlowConn", "CameraConn" }) do
+            local conn = NoCutscene[name]
+            if conn then conn:Disconnect(); NoCutscene[name] = nil end
+        end
+        for gui, value in pairs(NoCutscene.Hidden) do
+            pcall(function()
+                if gui:IsA("ScreenGui") and not gui.Enabled then gui.Enabled = value
+                elseif gui:IsA("GuiObject") and not gui.Visible then gui.Visible = value end
+            end)
+        end
+        table.clear(NoCutscene.Hidden)
+    end
+
+    function NoCutscene.Start()
+        if NoCutscene.Enabled then return true end
+        if not filtergc then SafeNotify("No Cutscene is not supported by this executor", 3); return false end
+        local ok, rig, scenes = pcall(function()
+            return filtergc("table", { Keys = { "play", "followPreRender", "useLegacy" } }, true),
+                filtergc("table", { Keys = { "endAllCutscenes", "sceneEnabled" } }, true)
+        end)
+        if not ok or type(rig) ~= "table" or type(scenes) ~= "table"
+            or type(rig.play) ~= "function" or type(scenes.endAllCutscenes) ~= "function" then
+            SafeNotify("No Cutscene is not supported by this executor", 3)
+            return false
+        end
+        NoCutscene.Enabled = true
+        NoCutscene.Generation = NoCutscene.Generation + 1
+        local gen = NoCutscene.Generation
+        NoCutscene.Rig, NoCutscene.Scenes, NoCutscene.Wrappers = rig, scenes, {}
+        local function wrap(field, wrapper)
+            local original = rig[field]
+            if type(original) ~= "function" then return end
+            local fn = wrapper(original)
+            rig[field] = fn
+            NoCutscene.Wrappers[field] = { original = original, wrapper = fn }
+        end
+        local installed, err = pcall(function()
+            for _, field in ipairs({ "followPreRender", "followLoop" }) do
+                wrap(field, function(original)
+                    return function(...)
+                        if not NoCutscene.Enabled or gen ~= NoCutscene.Generation or InFlowScene() or shared.freecamEnabled then return original(...) end
+                    end
+                end)
+            end
+            wrap("play", function(original)
+                return function(parent, options, ...)
+                    local scene = original(parent, options, ...)
+                    if scene and scene.destroy and not (type(options) == "table" and options.endOnInstance) then
+                        AzlLife.Delay(0.1, function()
+                            if not NoCutscene.Enabled or gen ~= NoCutscene.Generation or InFlowScene() or shared.freecamEnabled then return end
+                            pcall(scene.destroy)
+                            AzlLife.Delay(0.2, function()
+                                if NoCutscene.Enabled and gen == NoCutscene.Generation then ShowHotbar() end
+                            end)
+                        end)
+                    end
+                    return scene
+                end
+            end)
+            if Player.Character then WatchFlow(Player.Character) end
+            WatchCamera()
+            NoCutscene.SwapConn = AzlLife.Connect(Workspace:GetPropertyChangedSignal("CurrentCamera"), WatchCamera)
+            NoCutscene.BlackConn = AzlLife.Connect(Player.PlayerGui.ChildAdded, HideBlack)
+            local existing = Player.PlayerGui:FindFirstChild("Black")
+            if existing then HideBlack(existing) end
+            NoCutscene.CharConn = AzlLife.Connect(Player.CharacterAdded, WatchFlow)
+        end)
+        if not installed then
+            NoCutscene.Stop()
+            SafeNotify("No Cutscene unavailable: " .. tostring(err), 3)
+            return false
+        end
+        return true
+    end
+
+    AzlLife.RegisterStop(NoCutscene.Stop)
+    local section = MainSection("Utility", "No Cutscene", "left")
+    NoCutscene.Toggle = Library:CreateToggle(section, {
+        Name = "No Cutscene", Default = false,
+        Callback = function(v) if v then NoCutscene.Start() else NoCutscene.Stop() end end
+    })
+    Library:CreateToggle(section, {
+        Name = "Skip Flow Cutscene", Default = false,
+        Callback = function(v) NoCutscene.SkipFlow = v == true end
+    })
+end
+
+do
+    local SoundService = game:GetService("SoundService")
+    local HitSounds = {
+        GoalId = "", Dribble = false, DribbleId = "", MuteDribble = false, MuteWhistle = false,
+        Volume = 1, DribbledAt = -math.huge, Groups = {}, Muted = {}, Playbacks = {},
+    }
+    function HitSounds.Play(id)
+        id = tostring(id or ""):match("%d+")
+        if not id then return end
+        local sound = AzlLife.New("Sound")
+        sound.SoundId, sound.Volume, sound.Parent = "rbxassetid://" .. id, HitSounds.Volume, SoundService
+        HitSounds.Playbacks[sound] = true
+        local function cleanup()
+            HitSounds.Playbacks[sound] = nil
+            pcall(function() sound:Destroy() end)
+        end
+        AzlLife.Connect(sound.Ended, cleanup)
+        AzlLife.Delay(15, cleanup)
+        sound:Play()
+    end
+
+    local function RestoreMuted(group)
+        local entries = HitSounds.Muted[group]
+        if not entries then return end
+        HitSounds.Muted[group] = nil
+        for sound, vol in pairs(entries) do
+            pcall(function() if sound.Volume == 0 then sound.Volume = vol end end)
+        end
+    end
+
+    local function Mute(group, sound)
+        HitSounds.Muted[group] = HitSounds.Muted[group] or setmetatable({}, { __mode = "k" })
+        local values = HitSounds.Muted[group]
+        if values[sound] == nil then values[sound] = sound.Volume end
+        if sound.Volume ~= 0 then sound.Volume = 0 end
+    end
+
+    function HitSounds.SetGroup(name, on, connect)
+        for _, conn in ipairs(HitSounds.Groups[name] or {}) do conn:Disconnect() end
+        HitSounds.Groups[name] = nil
+        RestoreMuted(name)
+        if not on then return end
+        local conns = {}
+        HitSounds.Groups[name] = conns
+        connect(conns)
+    end
+
+    local function IsMe(value)
+        return value ~= nil and (value == Player or value == Player.Character
+            or (typeof(value) == "Instance" and value.Name == Player.Name))
+    end
+
+    local function WatchGoals(conns)
+        local folder = ReplicatedStorage:FindFirstChild("workspace")
+        for _, side in ipairs({ "A", "B" }) do
+            local score = folder and folder:FindFirstChild(side .. "score")
+            if score then
+                local last = score.Value
+                table.insert(conns, AzlLife.Connect(score.Changed, function(value)
+                    if type(value) ~= "number" or type(last) ~= "number" then last = value; return end
+                    local scored = value > last
+                    last = value
+                    if not scored or Player:GetAttribute("team") ~= side then return end
+                    local before = folder:FindFirstChild("holderBefore")
+                    local current = folder:FindFirstChild("ballHolder")
+                    if IsMe(before and before.Value) or IsMe(current and current.Value) then HitSounds.Play(HitSounds.GoalId) end
+                end))
+            end
+        end
+    end
+
+    local function WatchDribbles(conns)
+        local function WatchMe(char)
+            table.insert(conns, AzlLife.Connect(char.DescendantAdded, function(sound)
+                if not sound:IsA("Sound") or not sound.Name:lower():match("^dribble%d") then return end
+                HitSounds.DribbledAt = os.clock()
+                if HitSounds.MuteDribble then Mute("Dribble", sound) end
+            end))
+        end
+        local function WatchEnemy(char)
+            if char.Name == Player.Name then return end
+            local state = char:WaitForChild("state", 5)
+            local ragdoll = state and state:WaitForChild("ragdoll", 5)
+            if not ragdoll or HitSounds.Groups.Dribble ~= conns or not AzlLife.Active then return end
+            table.insert(conns, AzlLife.Connect(ragdoll.Changed, function(fell)
+                if not (HitSounds.Dribble and fell and os.clock() - HitSounds.DribbledAt < 1.5) then return end
+                local team = state:FindFirstChild("team")
+                local mine = Player.Character and Player.Character:FindFirstChild("HumanoidRootPart")
+                local theirs = char:FindFirstChild("HumanoidRootPart")
+                if not (team and mine and theirs) or team.Value == Player:GetAttribute("team") then return end
+                if (mine.Position - theirs.Position).Magnitude <= 30 then HitSounds.Play(HitSounds.DribbleId) end
+            end))
+        end
+        if Player.Character then WatchMe(Player.Character) end
+        table.insert(conns, AzlLife.Connect(Player.CharacterAdded, WatchMe))
+        local characters = Workspace:FindFirstChild("characters")
+        if not characters then return end
+        for _, char in ipairs(characters:GetChildren()) do AzlLife.Spawn(WatchEnemy, char) end
+        table.insert(conns, AzlLife.Connect(characters.ChildAdded, WatchEnemy))
+    end
+
+    local function WatchWhistle(conns)
+        local ids = {}
+        local resources = ReplicatedStorage:FindFirstChild("Resources")
+        for _, name in ipairs({ "goal", "goal2", "endgamegoal" }) do
+            local template = resources and resources:FindFirstChild(name)
+            if template and template:IsA("Sound") and template.SoundId ~= "" then ids[template.SoundId] = true end
+        end
+        table.insert(conns, AzlLife.Connect(game.DescendantAdded, function(sound)
+            if not sound:IsA("Sound") or not ids[sound.SoundId] then return end
+            Mute("Whistle", sound)
+            table.insert(conns, AzlLife.Connect(sound:GetPropertyChangedSignal("Volume"), function()
+                if HitSounds.MuteWhistle and sound.Volume > 0 then Mute("Whistle", sound) end
+            end))
+        end))
+    end
+
+    AzlLife.RegisterStop(function()
+        HitSounds.Dribble, HitSounds.MuteDribble, HitSounds.MuteWhistle = false, false, false
+        for _, name in ipairs({ "Goal", "Dribble", "Whistle" }) do HitSounds.SetGroup(name, false) end
+        for sound in pairs(HitSounds.Playbacks) do pcall(function() sound:Destroy() end) end
+        table.clear(HitSounds.Playbacks)
+    end)
+    local section = MainSection("Utility", "Hit Sounds", "right")
+    Library:CreateToggle(section, { Name = "Goal Sound", Default = false, Callback = function(v) HitSounds.SetGroup("Goal", v, WatchGoals) end })
+    Library:CreateInput(section, { Name = "Goal Sound ID", Default = "", Placeholder = "Sound ID", Callback = function(v) HitSounds.GoalId = v end })
+    Library:CreateToggle(section, {
+        Name = "Dribble Sound", Default = false,
+        Callback = function(v) HitSounds.Dribble = v; HitSounds.SetGroup("Dribble", v or HitSounds.MuteDribble, WatchDribbles) end
+    })
+    Library:CreateInput(section, { Name = "Dribble Sound ID", Default = "", Placeholder = "Sound ID", Callback = function(v) HitSounds.DribbleId = v end })
+    Library:CreateToggle(section, {
+        Name = "Mute Game Dribble Sound", Default = false,
+        Callback = function(v) HitSounds.MuteDribble = v; HitSounds.SetGroup("Dribble", v or HitSounds.Dribble, WatchDribbles) end
+    })
+    Library:CreateToggle(section, {
+        Name = "Mute Goal Whistle", Default = false,
+        Callback = function(v) HitSounds.MuteWhistle = v; HitSounds.SetGroup("Whistle", v, WatchWhistle) end
+    })
+    Library:CreateSlider(section, { Name = "Sound Volume", Min = 0, Max = 5, Default = 1, Step = 0.1, Callback = function(v) HitSounds.Volume = v end })
+    Library:CreateButton(section, { Name = "Test Goal Sound", Callback = function() HitSounds.Play(HitSounds.GoalId) end })
+    Library:CreateButton(section, { Name = "Test Dribble Sound", Callback = function() HitSounds.Play(HitSounds.DribbleId) end })
+end
 
 local NameProtectSection = MainSection("Utility", "Name Protect", "right")
 
@@ -12710,6 +12966,29 @@ function InstantSkill.PlayAnim(data)
     data.track:Play()
 end
 
+function InstantSkill.PlayKick()
+    local hum = Player.Character and Player.Character:FindFirstChildOfClass("Humanoid")
+    local animator = hum and hum:FindFirstChildOfClass("Animator")
+    if not animator then return end
+    local anim = AzlLife.New("Animation")
+    anim.AnimationId = "rbxassetid://76587445975710"
+    local ok, track = pcall(AzlLife.LoadAnimation, animator, anim)
+    if not ok or not track then anim:Destroy(); return end
+    local played = pcall(function()
+        track.Priority = Enum.AnimationPriority.Action4
+        track.Looped = false
+        track:Play(0.03)
+    end)
+    AzlLife.Delay(0.45, function()
+        pcall(function() track:Stop(0.12) end)
+        task.wait(0.2)
+        pcall(function() track:Destroy() end)
+        AzlLife.Tracks[track] = nil
+        pcall(function() anim:Destroy() end)
+    end)
+    if played then task.wait(0.1) end
+end
+
 function InstantSkill.StopAnim(data)
     if data.track then
         data.track:Stop()
@@ -13017,6 +13296,12 @@ do
         local hrp = Player.Character and Player.Character:FindFirstChild("HumanoidRootPart")
         if not hrp then return end
         IsagiSkills.Executing = true
+        InstantSkill.PlayKick()
+        if not hrp.Parent or not IsagiSkills.InstantDirect or Player:GetAttribute("style") ~= "isagi"
+            or not IsagiSkills.InFlow() or not HasBall() or AutoCounter.InCutscene() then
+            IsagiSkills.Executing = false
+            return
+        end
         local look = hrp.CFrame.LookVector
         local dir = Vector3.new(look.X * 1.25, 50, look.Z * 1.25)
         pcall(function()
@@ -13159,7 +13444,9 @@ do
         hum.AutoRotate = false
         local token = ChigiriSkills.LockToken
         RunService:BindToRenderStep("AzlChigiriBlitzAim", Enum.RenderPriority.Camera.Value + 1, function()
-            if not AzlLife.Active or not ChigiriSkills.AutoBlitz or Player:GetAttribute("style") ~= "chigiri" or AutoCounter.InCutscene() then ChigiriSkills.StopLock(); return end
+            if not AzlLife.Active or not ChigiriSkills.AutoBlitz or Player:GetAttribute("style") ~= "chigiri"
+                or not Player.Character or Player.Character:GetAttribute("FlowActive") ~= true
+                or AutoCounter.InCutscene() then ChigiriSkills.StopLock(); return end
             ChigiriSkills.AimAt(target)
         end)
         AzlLife.Delay(duration, function()
@@ -13183,7 +13470,7 @@ do
         end
 
         if not ChigiriSkills.AutoBlitz or os.clock() - ChigiriSkills.LastBlitz < 1 then return end
-        if Player:GetAttribute("style") ~= "chigiri" then return end
+        if Player:GetAttribute("style") ~= "chigiri" or not char or char:GetAttribute("FlowActive") ~= true then return end
         local h = ChigiriSkills.Holder()
         if not (h and char and h ~= char and h:IsA("Model") and ChigiriSkills.IsEnemy(h)) then return end
         local ehrp, hrp = h:FindFirstChild("HumanoidRootPart"), char:FindFirstChild("HumanoidRootPart")
@@ -13305,6 +13592,155 @@ do
         { name = "Instant Dragon Drive",   style = "shidou", skillName = "skill5", playAnimId = "76587445975710", blockAnimIds = { "92214239049423" },  kickPower = 24, kickVector = Vector3.new(0, 1, 0), key = Enum.KeyCode.Y },
     }
     for _, cfg in ipairs(ShidouInstantSkills) do InstantSkill.Create(ShidouInstantSection, cfg) end
+    local function AirRush_IsTechniqueMode()
+        local hotbar = Player.PlayerGui:FindFirstChild("Hotbar")
+        local label = hotbar and hotbar:FindFirstChild("ModeText", true)
+        if not label then return true end
+        local t = label.Text:lower()
+        return t:find("techni", 1, true) ~= nil or t:find("cnica", 1, true) ~= nil
+    end
+
+    local function AirRush_HoldingBall()
+        local chars = workspace:FindFirstChild("characters")
+        local c = chars and chars:FindFirstChild(Player.Name)
+        return c ~= nil and c:FindFirstChild("Ball") ~= nil
+    end
+
+    local function AirRush_ChangeMode()
+        pcall(function() NET:FireServer(buffer.fromstring(buffers["base"]), { { "changeMode" } }) end)
+    end
+
+    local AirRush = { Enabled = false, Executing = false, HeaderPower = 22, HeaderJumpDelay = 0.3, HeaderForward = 15, HeaderWalk = 1 }
+
+    function AirRush.Execute()
+        if not AirRush.Enabled or AirRush.Executing then return end
+        if Player:GetAttribute("style") ~= "shidou" or AutoCounter.InCutscene() then return end
+        if IsSkillOnCooldown("skill3") then return end
+        if not HasBall() then return end
+        local char = Player.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if not (hum and hrp) then return end
+        AirRush.Executing = true
+        local function valid()
+            return AzlLife.Active and AirRush.Enabled and Player.Character == char
+                and Player:GetAttribute("style") == "shidou" and hrp.Parent ~= nil and hum.Parent ~= nil
+        end
+        local look = hrp.CFrame.LookVector
+        local fwd = AirRush.HeaderForward
+        pcall(function() NET:FireServer(buffer.fromstring(buffers["base"]), { { "kick", AirRush.HeaderPower, false, Vector3.new(look.X * fwd, 50, look.Z * fwd).Unit } }) end)
+        local switched = false
+        if not AirRush_IsTechniqueMode() then
+            task.wait(0.03)
+            if not valid() then AirRush.Executing = false; return end
+            AirRush_ChangeMode()
+            switched = true
+        end
+        local tStart = os.clock()
+        RunService:BindToRenderStep("ShidouHeaderWalk", Enum.RenderPriority.Last.Value, function()
+            if not valid() then return end
+            local ball = workspace.Terrain:FindFirstChild("Ball")
+            if not ball then return end
+            local delta = Vector3.new(ball.Position.X - hrp.Position.X, 0, ball.Position.Z - hrp.Position.Z)
+            local dist = delta.Magnitude
+            if dist < 0.3 then return end
+            local left = math.max(AirRush.HeaderJumpDelay - (os.clock() - tStart), 0.05)
+            local speed = math.min(hum.WalkSpeed * AirRush.HeaderWalk, dist / left)
+            local dir = delta.Unit
+            local v = hrp.AssemblyLinearVelocity
+            hrp.AssemblyLinearVelocity = Vector3.new(dir.X * speed, v.Y, dir.Z * speed)
+        end)
+        local animator = hum:FindFirstChildOfClass("Animator") or hum
+        local anim = AzlLife.New("Animation")
+        anim.AnimationId = "rbxassetid://76587445975710"
+        pcall(function()
+            local track = AzlLife.LoadAnimation(animator, anim)
+            track:Play(0)
+            AzlLife.Delay(0.7, function()
+                pcall(function() track:Stop(0.1); track:Destroy() end)
+                AzlLife.Tracks[track] = nil
+            end)
+        end)
+        anim:Destroy()
+        task.wait(AirRush.HeaderJumpDelay)
+        if not valid() then
+            RunService:UnbindFromRenderStep("ShidouHeaderWalk")
+            AirRush.Executing = false
+            return
+        end
+        hum:ChangeState(Enum.HumanoidStateType.Jumping)
+        hum.Jump = true
+        local t0 = os.clock()
+        repeat task.wait() until not valid() or hum.FloorMaterial == Enum.Material.Air or os.clock() - t0 > 0.6
+        repeat task.wait() until not valid() or hrp.AssemblyLinearVelocity.Y < -3 or os.clock() - t0 > 1
+        if valid() then pcall(function() NET:FireServer(buffer.fromstring(buffers["base"]), { { "skill3", true } }) end) end
+        pcall(function() RunService:UnbindFromRenderStep("ShidouHeaderWalk") end)
+        AirRush.Executing = false
+        if switched then
+            AzlLife.Delay(0.4, function()
+                local t1 = os.clock()
+                while os.clock() - t1 < 4 do
+                    if not valid() or not AirRush_IsTechniqueMode() then return end
+                    if not AirRush_HoldingBall() then
+                        AirRush_ChangeMode()
+                        task.wait(0.4)
+                    else
+                        task.wait(0.15)
+                    end
+                end
+            end)
+        end
+    end
+
+    AzlLife.RegisterStop(function()
+        AirRush.Enabled = false
+        pcall(function() RunService:UnbindFromRenderStep("ShidouHeaderWalk") end)
+    end)
+    Library:CreateToggle(ShidouInstantSection, {
+        Name = "Instant Air Draconic Rush",
+        Default = false,
+        Callback = function(v)
+            AirRush.Enabled = v
+            if not v then pcall(function() RunService:UnbindFromRenderStep("ShidouHeaderWalk") end) end
+        end
+    })
+    Library:CreateKeybind(ShidouInstantSection, {
+        Name = "Instant Air Draconic Rush Keybind",
+        Default = Enum.KeyCode.U,
+        Mode = "Hold",
+        ManualWatermark = true,
+        Callback = function(active)
+            if active then AzlLife.Spawn(function()
+                if AirRush.Executing then return end
+                local ok, err = pcall(AirRush.Execute)
+                if not ok then
+                    AirRush.Executing = false
+                    pcall(function() RunService:UnbindFromRenderStep("ShidouHeaderWalk") end)
+                    warn("[Azl] Air Rush: " .. tostring(err))
+                end
+            end) end
+        end
+    })
+    Library:CreateSlider(ShidouInstantSection, {
+        Name = "Header Kick Height",
+        Min = 5, Max = 45, Default = 22, Step = 1,
+        Callback = function(v) AirRush.HeaderPower = v end
+    })
+    Library:CreateSlider(ShidouInstantSection, {
+        Name = "Header Kick Forward",
+        Min = 0, Max = 30, Default = 15, Step = 1,
+        Callback = function(v) AirRush.HeaderForward = v end
+    })
+    Library:CreateSlider(ShidouInstantSection, {
+        Name = "Header Jump Delay",
+        Min = 0, Max = 100, Default = 30, Step = 5, Suffix = "cs",
+        Callback = function(v) AirRush.HeaderJumpDelay = v / 100 end
+    })
+    Library:CreateSlider(ShidouInstantSection, {
+        Name = "Header Walk Speed",
+        Min = 0, Max = 100, Default = 100, Step = 5, Suffix = "%",
+        Callback = function(v) AirRush.HeaderWalk = v / 100 end
+    })
     local Formless = {
         Enabled = false,
         Debounce = false,
@@ -13498,6 +13934,175 @@ do
             Callback = Formless.SetMobileButton
         })
     end
+    do
+        local ContextActionService = game:GetService("ContextActionService")
+        local KICKS = {
+            { name = "Normal Kick", id = "76587445975710", start = 0, hit = 0.1, length = 0.45 },
+            { name = "Reo Kick", id = "134863380583003", start = 4.2, hit = 0.2, length = 0.5 },
+            { name = "Shidou Backheel", id = "106320194059952", start = 0.45, hit = 0.2, length = 0.5 },
+            { name = "Air Formless", id = "74104155807630", start = 0.72, hit = 0.2, length = 0.5 },
+            { name = "Nel Volley", id = "128651475917368", start = 0.3, hit = 0.2, length = 0.5 },
+        }
+        local Butterfly = { Enabled = false, Generation = 0, Executing = false, Kick = KICKS[1], Power = 27, BallHeight = 12, JumpDelay = 0.02 }
+        local FOLLOW_THROUGH = 0.2
+        local function SendUse(action)
+            return NET:FireServer(buffer.fromstring(buffers["base"]), { action }) ~= false
+        end
+        local function valid(char, token)
+            return AzlLife.Active and Butterfly.Enabled and Butterfly.Generation == token
+                and Player.Character == char and Player:GetAttribute("style") == "shidou" and not AutoCounter.InCutscene()
+        end
+
+        local function PlayKick(hum)
+            local animator = hum:FindFirstChildOfClass("Animator")
+            if not animator then return end
+            local kick = Butterfly.Kick
+            local anim = AzlLife.New("Animation")
+            anim.AnimationId = "rbxassetid://" .. kick.id
+            local track = AzlLife.LoadAnimation(animator, anim)
+            track.Priority = Enum.AnimationPriority.Action4
+            track.Looped = false
+            track:Play(0.03)
+            track.TimePosition = kick.start
+            AzlLife.Delay(kick.length, function()
+                track:Stop(0.12)
+                task.wait(0.2)
+                track:Destroy()
+                AzlLife.Tracks[track] = nil
+                anim:Destroy()
+            end)
+            return track
+        end
+
+        local function MoveDirection(hrp, hum)
+            local dir = hrp.CFrame:VectorToObjectSpace(hum.MoveDirection)
+            if math.round(dir.X) == 1 then return "Right" end
+            if math.round(dir.X) == -1 then return "Left" end
+            if math.round(dir.Z) == 1 then return "Back" end
+            return "Front"
+        end
+
+        local function BallHeight(hrp)
+            local ball = Workspace.Terrain:FindFirstChild("Ball")
+            return ball and ball.Position.Y - hrp.Position.Y
+        end
+
+        local function WaitForBall(hrp, kickedAt, char, token)
+            local start, top = os.clock(), 0
+            while os.clock() - start <= 1 and valid(char, token) do
+                local height = BallHeight(hrp) or 0
+                top = math.max(top, height)
+                local falling = top >= 4 and height < top - 0.5
+                if (height >= Butterfly.BallHeight or falling) and os.clock() - kickedAt >= FOLLOW_THROUGH then return true end
+                task.wait()
+            end
+            return false
+        end
+
+        local function Execute(hrp, hum, char, token)
+            if not valid(char, token) then return end
+            local kickedAt, track = 0, nil
+            if HasBall() then
+                track = PlayKick(hum)
+                task.wait(Butterfly.Kick.hit)
+                if not valid(char, token) or not HasBall() then return end
+                local look = hrp.CFrame.LookVector
+                SendUse({ "kick", Butterfly.Power, false, Vector3.new(look.X * 1.25, 50, look.Z * 1.25).Unit })
+                kickedAt = os.clock()
+            end
+            if not WaitForBall(hrp, kickedAt, char, token) then
+                if not valid(char, token) then return end
+                SafeNotify("Butterfly: the ball did not go up", 2)
+                return
+            end
+            if not valid(char, token) or not hum.Parent then return end
+            if hum.FloorMaterial == Enum.Material.Air then
+                SafeNotify("Butterfly: use 3 on the ground", 2)
+                return
+            end
+            if track then track:Stop(0.1) end
+            SendUse({ "skill3", false })
+            task.wait(0.01)
+            if not valid(char, token) then return end
+            hum:ChangeState(Enum.HumanoidStateType.Jumping)
+            hum.Jump = true
+            task.wait(Butterfly.JumpDelay)
+            if not valid(char, token) then return end
+            SendUse({ "skill1", MoveDirection(hrp, hum), true })
+        end
+
+        local function CanExecute(hrp)
+            if Player:GetAttribute("style") ~= "shidou" or IsSkillOnCooldown("skill3") then return false end
+            if HasBall() then return true end
+            local ball = Workspace.Terrain:FindFirstChild("Ball")
+            return ball ~= nil and (ball.Position - hrp.Position).Magnitude <= 60
+                and ball.Position.Y - hrp.Position.Y >= Butterfly.BallHeight
+        end
+
+        local function OnSkillKey(_, state)
+            if not Butterfly.Enabled or state ~= Enum.UserInputState.Begin or UserInputService:GetFocusedTextBox()
+                or AutoCounter.InCutscene() then
+                return Enum.ContextActionResult.Pass
+            end
+            if Butterfly.Executing then return Enum.ContextActionResult.Sink end
+            local char = Player.Character
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            if not hum or not hrp or not CanExecute(hrp) then return Enum.ContextActionResult.Pass end
+            Butterfly.Executing = true
+            local token = Butterfly.Generation
+            AzlLife.Spawn(function()
+                pcall(Execute, hrp, hum, char, token)
+                if Butterfly.Generation == token then Butterfly.Executing = false end
+            end)
+            return Enum.ContextActionResult.Sink
+        end
+
+        local section = Library:CreateSection(ShidouCat, "Butterfly Macro", "right")
+        local names = {}
+        for i, kick in ipairs(KICKS) do names[i] = kick.name end
+
+        Library:CreateToggle(section, {
+            Name = "Butterfly Macro (3)",
+            Default = false,
+            Callback = function(v)
+                Butterfly.Generation = Butterfly.Generation + 1
+                Butterfly.Executing = false
+                Butterfly.Enabled = v == true
+                if v then
+                    ContextActionService:BindActionAtPriority("AzlButterflyMacro", OnSkillKey, false, 3000, Enum.KeyCode.Three)
+                else
+                    ContextActionService:UnbindAction("AzlButterflyMacro")
+                end
+            end
+        })
+        AzlLife.RegisterStop(function()
+            Butterfly.Enabled = false
+            Butterfly.Generation = Butterfly.Generation + 1
+            ContextActionService:UnbindAction("AzlButterflyMacro")
+        end)
+        Library:CreateDropdown(section, {
+            Name = "Kick Animation",
+            Options = names,
+            Default = names[1],
+            Callback = function(v) Butterfly.Kick = KICKS[table.find(names, v) or 1] end
+        })
+        Library:CreateSlider(section, {
+            Name = "Butterfly Kick Power",
+            Min = 25, Max = 30, Default = 27, Step = 1,
+            Callback = function(v) Butterfly.Power = v end
+        })
+        Library:CreateSlider(section, {
+            Name = "Use 3 At Ball Height",
+            Min = 2, Max = 30, Default = 12, Step = 1, Suffix = " studs",
+            Callback = function(v) Butterfly.BallHeight = v end
+        })
+        Library:CreateSlider(section, {
+            Name = "Jump To 1 Delay",
+            Min = 0, Max = 200, Default = 20, Step = 10, Suffix = "ms",
+            Callback = function(v) Butterfly.JumpDelay = v / 1000 end
+        })
+    end
 end
 
 do
@@ -13564,99 +14169,6 @@ do
         { name = "Instant Center Of The World", style = "otoya", skillName = "skill5", playAnimId = "76587445975710", playerRadius = 40, blockOnce = false, kickPower = 24, kickVector = Vector3.new(0, 1, 0), key = Enum.KeyCode.V },
     }) do InstantSkill.Create(OtoyaInstantSection, cfg) end
 
-    local OtoyaTimingSection = Library:CreateSection(OtoyaCat, "Auto Timing", "right")
-    local OtoyaAutoTiming = {
-        Enabled = false,
-        Delay = 0.425,
-        Cooldown = 1.2,
-        LastTrigger = 0,
-        Sending = false,
-    }
-
-    local function isOtoyaStyle()
-        local char = Player.Character
-        if char then
-            local st = char:FindFirstChild("state")
-            local sv = st and st:FindFirstChild("style")
-            if sv and type(sv.Value) == "string" and string.lower(sv.Value) == "otoya" then
-                return true
-            end
-            local ca = char:GetAttribute("Style") or char:GetAttribute("style")
-            if type(ca) == "string" and string.lower(ca) == "otoya" then
-                return true
-            end
-        end
-        local pa = Player:GetAttribute("style") or Player:GetAttribute("Style")
-        return type(pa) == "string" and string.lower(pa) == "otoya"
-    end
-
-    local function cloneOtoyaBuffer(b)
-        local len = buffer.len(b)
-        local nb = buffer.create(len)
-        buffer.copy(nb, 0, b, 0, len)
-        return nb
-    end
-
-    if ExecutorCaps.Hook then
-        AntiCounter.OtoyaTimingObserver = function(remote, a1, a2)
-            local cfg = OtoyaAutoTiming
-            if not cfg.Enabled or cfg.Sending or not AzlLife.Active then return end
-            if typeof(remote) ~= "Instance" or not remote:IsA("RemoteEvent") or remote.Name ~= "Reliable" then return end
-            if typeof(a1) ~= "buffer" or type(a2) ~= "table" or type(a2[1]) ~= "table" or a2[1][1] ~= "skill1" or not isOtoyaStyle() then return end
-            local now = os.clock()
-            if now - cfg.LastTrigger < cfg.Cooldown then return end
-            cfg.LastTrigger = now
-            local char = Player.Character
-            local bufCopy = cloneOtoyaBuffer(a1)
-            local generation = cfg.Generation or 0
-            AzlLife.Delay(cfg.Delay, function()
-                if not AzlLife.Active or not cfg.Enabled or generation ~= (cfg.Generation or 0) or Player.Character ~= char or not isOtoyaStyle() or not remote.Parent then return end
-                cfg.Sending = true
-                pcall(function() remote:FireServer(bufCopy, {{"skill1"}}) end)
-                cfg.Sending = false
-            end)
-        end
-    end
-    AzlLife.RegisterStop(function()
-        OtoyaAutoTiming.Enabled = false
-        AntiCounter.OtoyaTimingObserver = nil
-        AntiCounter.OtoyaTimingPredictor = false
-    end)
-
-    Library:CreateToggle(OtoyaTimingSection, {
-        Name = "Enable Auto Timing",
-        Default = false,
-        Callback = function(v)
-            OtoyaAutoTiming.Generation = (OtoyaAutoTiming.Generation or 0) + 1
-            OtoyaAutoTiming.Enabled = false
-            if v then
-                if not ExecutorCaps.Hook then SafeNotify("Otoya timing requires hook support", 2); return end
-                local ok = pcall(AntiCounter.SetupTackleBlock)
-                if not ok or not AntiCounter.NamecallHook then SafeNotify("Otoya timing hook unavailable", 2); return end
-                OtoyaAutoTiming.Enabled = true
-            end
-            SafeNotify(v and "Otoya Auto Timing Enabled" or "Otoya Auto Timing Disabled", 2, v and "Enable" or "Disable")
-        end
-    })
-
-    Library:CreateToggle(OtoyaTimingSection, {
-        Name = "Timing Predictor",
-        Default = false,
-        Callback = function(v)
-            AntiCounter.OtoyaTimingPredictor = v
-            SafeNotify(v and "Otoya Timing Predictor Enabled" or "Otoya Timing Predictor Disabled", 2, v and "Enable" or "Disable")
-        end
-    })
-
-    Library:CreateSlider(OtoyaTimingSection, {
-        Name = "Timing Delay (ms)",
-        Min = 250,
-        Max = 600,
-        Default = 425,
-        Callback = function(v)
-            OtoyaAutoTiming.Delay = v / 1000
-        end
-    })
 end
 
 do
@@ -14403,6 +14915,193 @@ do
         { name = "Chop Dribble Distance Increase", animIds = { "78306683522961", "108343574100752" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
     MoveBuff.Create(BarouSection,
         { name = "Devour Distance Increase", animIds = { "117921992582675" }, delay = 0.2, maxDistance = 10, defaultDistance = 4, isUnlimited = true, speed = 150 })
+    local KINGS_PATH = "73560885704292"
+    local CHOP = { ["78306683522961"] = true, ["108343574100752"] = true }
+    local SIDES, LENGTHS = { -1, 1, -1, 1 }, { 42, 42, 42, 49 }
+    local FIELD = { minX = -855, maxX = -222, minZ = 845, maxZ = 1702 }
+    local PREDICT = 0.25
+    local KingsPath = { Enabled = false, Mode = "Straight", DodgeDistance = 12, Smooth = false, Random = false, Angle = 15 }
+
+    local active, stepConn, animConn, watched
+    local undo = {}
+
+    local function Flat(v)
+        return Vector3.new(v.X, 0, v.Z)
+    end
+
+    local function MyRoot()
+        return Player.Character and Player.Character:FindFirstChild("HumanoidRootPart")
+    end
+
+    local function EnemyPositions()
+        local list = {}
+        local chars = Workspace:FindFirstChild("characters")
+        local myTeam = GetTeam(Player.Name)
+        if not chars or not myTeam then return list end
+        for _, model in ipairs(chars:GetChildren()) do
+            local root = model.Name ~= Player.Name and model:FindFirstChild("HumanoidRootPart")
+            if root and GetTeam(model.Name) ~= myTeam then
+                table.insert(list, Flat(root.Position + root.AssemblyLinearVelocity * PREDICT))
+            end
+        end
+        return list
+    end
+
+    local function Clearance(from, to, enemies)
+        local line = to - from
+        local length = line.Magnitude
+        local dir = line / length
+        local best = math.huge
+        for _, pos in ipairs(enemies) do
+            local along = math.clamp((pos - from):Dot(dir), 0, length)
+            best = math.min(best, (pos - (from + dir * along)).Magnitude)
+        end
+        return best
+    end
+
+    local function NextDirection(run, position)
+        run.dash = run.dash + 1
+        local forward = run.forward
+        local side, length = SIDES[run.dash] or 0, LENGTHS[run.dash] or 40
+        local right = Vector3.new(-forward.Z, 0, forward.X)
+        local chosen = forward
+        if KingsPath.Smooth or KingsPath.Random then
+            local amount = KingsPath.Random and (0.2 + math.random() * 0.8) * run.flip or 0.8 + math.random() * 0.4
+            local angle = math.rad(KingsPath.Angle * amount) * side
+            chosen = forward * math.cos(angle) + right * math.sin(angle)
+        end
+        if KingsPath.Mode ~= "Dodge" then return chosen end
+        local enemies = EnemyPositions()
+        local from = Flat(position)
+        local best = Clearance(from, from + chosen * length, enemies)
+        if best >= KingsPath.DodgeDistance then return chosen end
+        for _, turn in ipairs({ 0, -1, 1 }) do
+            local dir = (forward + right * turn).Unit
+            local to = from + dir * length
+            local inside = to.X > FIELD.minX and to.X < FIELD.maxX and to.Z > FIELD.minZ and to.Z < FIELD.maxZ
+            local space = Clearance(from, to, enemies)
+            if inside and space > best + 0.5 then chosen, best = dir, space end
+        end
+        return chosen
+    end
+
+    local function HookDash(dash)
+        for index, value in pairs(debug.getupvalues(dash)) do
+            if type(value) == "function" and debug.info(value, "n") == "Raycast" then
+                local wrapper = function(origin, direction, ...)
+                    local length = direction.Magnitude
+                    if KingsPath.Enabled and Player:GetAttribute("style") == "barou" and active and length > 20 and math.abs(direction.Y) < length * 0.5 then
+                        local aimed = NextDirection(active, origin) * length
+                        return value(origin, aimed, ...) or { Position = origin + aimed }
+                    end
+                    return value(origin, direction, ...)
+                end
+                debug.setupvalue(dash, index, wrapper)
+                table.insert(undo, function()
+                    local current = debug.getupvalues(dash)[index]
+                    if current == wrapper then debug.setupvalue(dash, index, value) end
+                end)
+                return
+            end
+        end
+    end
+
+    local function SteerSlide()
+        local root = MyRoot()
+        if not active or not root or not active.track.IsPlaying then
+            active = nil
+            return
+        end
+        local push = root:FindFirstChildOfClass("BodyVelocity")
+        if not push or active.dash < 3 then return end
+        active.slide = active.slide or NextDirection(active, root.Position)
+        push.Velocity = active.slide * Flat(push.Velocity).Magnitude + Vector3.new(0, push.Velocity.Y, 0)
+    end
+
+    local function WatchAnimator(animator)
+        if animConn then animConn:Disconnect() end
+        watched = animator
+        active = nil
+        animConn = AzlLife.Connect(animator.AnimationPlayed, function(track)
+            local id = track.Animation and tostring(track.Animation.AnimationId):match("%d+")
+            local root = MyRoot()
+            if CHOP[id] then active = nil end
+            if id ~= KINGS_PATH or not root or Player:GetAttribute("style") ~= "barou" then return end
+            local flat = Flat(root.CFrame.LookVector)
+            if flat.Magnitude < 0.01 then return end
+            active = { track = track, forward = flat.Unit, dash = 0, flip = math.random() < 0.5 and -1 or 1 }
+        end)
+    end
+
+    function KingsPath.Stop()
+        KingsPath.Enabled = false
+        if stepConn then stepConn:Disconnect() end
+        if animConn then animConn:Disconnect() end
+        for _, restore in ipairs(undo) do pcall(restore) end
+        undo = {}
+        stepConn, animConn, watched, active = nil, nil, nil, nil
+    end
+
+    function KingsPath.Start()
+        if KingsPath.Enabled then return end
+        KingsPath.Enabled = true
+        pcall(function()
+            local seen = {}
+            for _, module in ipairs(filtergc("table", { Keys = { "kingangleDribble" } }, false)) do
+                local dash = rawget(module, "kingangleDribble")
+                if type(dash) == "function" and not seen[dash] then
+                    seen[dash] = true
+                    HookDash(dash)
+                end
+            end
+        end)
+        if #undo == 0 then
+            KingsPath.Stop()
+            SafeNotify("King's Path Control is not supported by this executor", 3)
+            return
+        end
+        stepConn = AzlLife.Connect(RunService.PreSimulation, function()
+            if Player:GetAttribute("style") ~= "barou" or AutoCounter.InCutscene() then active = nil; return end
+            local hum = Player.Character and Player.Character:FindFirstChildOfClass("Humanoid")
+            local animator = hum and hum:FindFirstChildOfClass("Animator")
+            if animator and animator ~= watched then WatchAnimator(animator) end
+            SteerSlide()
+        end)
+    end
+
+    AzlLife.RegisterStop(KingsPath.Stop)
+    local KingsPathSection = Library:CreateSection(BarouCat, "King's Path", "right")
+    Library:CreateToggle(KingsPathSection, {
+        Name = "King's Path Control",
+        Default = false,
+        Callback = function(v) if v then KingsPath.Start() else KingsPath.Stop() end end
+    })
+    Library:CreateDropdown(KingsPathSection, {
+        Name = "King's Path Mode",
+        Options = { "Straight", "Dodge" },
+        Default = "Straight",
+        Callback = function(v) KingsPath.Mode = v end
+    })
+    Library:CreateSlider(KingsPathSection, {
+        Name = "Dodge Distance",
+        Min = 5, Max = 25, Default = 12, Step = 1, Suffix = " studs",
+        Callback = function(v) KingsPath.DodgeDistance = v end
+    })
+    Library:CreateToggle(KingsPathSection, {
+        Name = "Smooth Path",
+        Default = false,
+        Callback = function(v) KingsPath.Smooth = v end
+    })
+    Library:CreateToggle(KingsPathSection, {
+        Name = "Random Smooth",
+        Default = false,
+        Callback = function(v) KingsPath.Random = v end
+    })
+    Library:CreateSlider(KingsPathSection, {
+        Name = "Smooth Angle",
+        Min = 5, Max = 35, Default = 15, Step = 1, Suffix = "\u{B0}",
+        Callback = function(v) KingsPath.Angle = v end
+    })
 end
 
 do
@@ -16195,8 +16894,12 @@ do
         local hrp = char and char:FindFirstChild("HumanoidRootPart")
         if not hrp or (isCancelled and isCancelled()) then return false end
         InstantMirror.Executing = true
-        local look = hrp.CFrame.LookVector
         local ok, sent = pcall(function()
+            InstantSkill.PlayKick()
+            if Player.Character ~= char or not hrp.Parent or not HasBall() or AutoCounter.InCutscene()
+                or Player:GetAttribute("style") ~= "reo" or AutoLineUps.GetReoMode() ~= "attack"
+                or (isCancelled and isCancelled()) then return false end
+            local look = hrp.CFrame.LookVector
             local result = NET:FireServer(buffer.fromstring(buffers["base"]), {{ "kick", InstantMirror.KickPower, false, Vector3.new(look.X * 1.25, 50, look.Z * 1.25).Unit }})
             if result == false then return false end
             local t = os.clock()
@@ -19278,6 +19981,180 @@ do
     AzlLife.RegisterStop(stop)
     Library:CreateToggle(section,{Name="Enable Lag Fix",Default=false,Callback=function(v) if v then start() else stop() end end})
     Library:CreateDropdown(section,{Name="Preset",Options={"Light","Balanced","Potato"},Default="Balanced",Callback=function(v) state.preset=v; if state.enabled then start() end end})
+end
+
+do
+    local LagExtra = { Enabled = false, GameSettings = true, LobbyClutter = true, LobbyNpcs = true, Billboards = true, SkipCutscenes = true, Quality = 1, Generation = 0 }
+    local savedValues, hidden = {}, {}
+    local savedQuality, lastQuality, savedMode
+    local savedModes
+
+    local function GetGraphicsModes()
+        local ok, modes = pcall(function()
+            return require(ReplicatedStorage.client.starterPlayer.settingFunctions.graphicsMode.Mode)
+        end)
+        return ok and modes or nil
+    end
+
+    local function ApplyGameSettings()
+        local setting = Player:FindFirstChild("setting")
+        if not setting then return end
+        for _, name in ipairs({ "PotatoMaps", "WeakerVFX" }) do
+            local value = setting:FindFirstChild(name)
+            if value and value:IsA("BoolValue") and savedValues[value] == nil then
+                savedValues[value] = value.Value
+                value.Value = true
+            end
+        end
+        local modes = GetGraphicsModes()
+        local mode = setting:FindFirstChild("graphicsMode")
+        if modes and mode and not savedMode and type(modes.Potato) == "function" then
+            savedMode = ({ "High", "Low", "Potato" })[mode.Value] or "High"
+            savedModes = modes
+            pcall(modes.Potato)
+        end
+    end
+
+    local function RestoreGameSettings()
+        for value, original in pairs(savedValues) do
+            pcall(function() if value.Value == true then value.Value = original end end)
+        end
+        table.clear(savedValues)
+        if savedModes and savedMode and savedMode ~= "Potato" then pcall(savedModes[savedMode]) end
+        savedMode, savedModes = nil, nil
+    end
+
+    local function Hide(group, item)
+        if not item or not item.Parent or hidden[item] then return end
+        hidden[item] = { Group = group, Parent = item.Parent }
+        local ok = pcall(function() item.Parent = nil end)
+        if not ok then hidden[item] = nil end
+    end
+
+    local function Restore(group)
+        for item, info in pairs(hidden) do
+            if not group or info.Group == group then
+                hidden[item] = nil
+                if info.Parent:IsDescendantOf(game) then
+                    pcall(function() if item.Parent == nil then item.Parent = info.Parent end end)
+                end
+            end
+        end
+    end
+
+    local function ClearMap()
+        local map = Workspace:FindFirstChild("map")
+        local lobby = map and map:FindFirstChild("lobby")
+        if LagExtra.Billboards then
+            local field = map and map:FindFirstChild("map")
+            if field then
+                Hide("Billboards", field:FindFirstChild("Billboards"))
+                Hide("Billboards", field:FindFirstChild("Light"))
+            end
+        end
+        if LagExtra.LobbyNpcs and lobby then
+            for _, item in ipairs(lobby:GetChildren()) do
+                if item:IsA("Folder") and item:FindFirstChildWhichIsA("Humanoid", true) then Hide("LobbyNpcs", item) end
+            end
+        end
+        if not LagExtra.LobbyClutter then return end
+        local boards = Workspace:FindFirstChild("leaderboard")
+        if boards then
+            for _, board in ipairs(boards:GetChildren()) do
+                if board:IsA("BasePart") then Hide("LobbyClutter", board) end
+            end
+        end
+        for _, name in ipairs({ "Cabin", "LargePictureFrame", "chili" }) do Hide("LobbyClutter", Workspace:FindFirstChild(name)) end
+        if map then Hide("LobbyClutter", map:FindFirstChild("scorrablox")) end
+        local version = lobby and lobby:FindFirstChild("NewVersion")
+        local decorations = version and version:FindFirstChild("Decorations")
+        if decorations then Hide("LobbyClutter", decorations:FindFirstChild("LiterallyEverythingElse")) end
+    end
+
+    local function SetMapOption(name, on)
+        LagExtra[name] = on
+        if LagExtra.Enabled then if on then ClearMap() else Restore(name) end end
+    end
+
+    local function SetQuality()
+        pcall(function()
+            local rendering = settings().Rendering
+            if savedQuality == nil then savedQuality = rendering.QualityLevel end
+            rendering.QualityLevel = Enum.QualityLevel[string.format("Level%02d", math.floor(LagExtra.Quality))]
+            lastQuality = rendering.QualityLevel
+        end)
+    end
+
+    local function SetCutscenes(on)
+        local control = AzlLife.NoCutscene
+        if not control then return end
+        if on then
+            if control.Enabled then return end
+            if control.Toggle and type(control.Toggle.SetValue) == "function" then
+                control.Toggle:SetValue(true)
+            else
+                control.Start()
+            end
+            LagExtra.TurnedOnCutscene = control.Enabled
+        elseif LagExtra.TurnedOnCutscene then
+            LagExtra.TurnedOnCutscene = false
+            if AzlLife.Active and control.Toggle and type(control.Toggle.SetValue) == "function" then
+                control.Toggle:SetValue(false)
+            else
+                control.Stop()
+            end
+        end
+    end
+
+    local function Start()
+        if LagExtra.Enabled then return end
+        LagExtra.Enabled = true
+        LagExtra.Generation = LagExtra.Generation + 1
+        local generation = LagExtra.Generation
+        if LagExtra.GameSettings then ApplyGameSettings() end
+        if LagExtra.SkipCutscenes then SetCutscenes(true) end
+        SetQuality()
+        AzlLife.Spawn(function()
+            while LagExtra.Enabled and LagExtra.Generation == generation do
+                pcall(ClearMap)
+                task.wait(3)
+            end
+        end)
+    end
+
+    local function Stop()
+        LagExtra.Enabled = false
+        LagExtra.Generation = LagExtra.Generation + 1
+        Restore()
+        RestoreGameSettings()
+        SetCutscenes(false)
+        if savedQuality ~= nil then
+            pcall(function()
+                local rendering = settings().Rendering
+                if rendering.QualityLevel == lastQuality then rendering.QualityLevel = savedQuality end
+            end)
+            savedQuality, lastQuality = nil, nil
+        end
+    end
+
+    AzlLife.RegisterStop(Stop)
+    local section = Library:CreateSection(MiscCat, "Lag Fix Extra", "left")
+    Library:CreateToggle(section, { Name = "Extra Lag Fix", Default = false, Callback = function(v) if v then Start() else Stop() end end })
+    Library:CreateToggle(section, {
+        Name = "Game Low Graphics", Default = true,
+        Callback = function(v) LagExtra.GameSettings = v; if LagExtra.Enabled then if v then ApplyGameSettings() else RestoreGameSettings() end end end
+    })
+    Library:CreateToggle(section, { Name = "Remove Lobby Props", Default = true, Callback = function(v) SetMapOption("LobbyClutter", v) end })
+    Library:CreateToggle(section, { Name = "Remove Lobby NPCs & Quests", Default = true, Callback = function(v) SetMapOption("LobbyNpcs", v) end })
+    Library:CreateToggle(section, { Name = "Remove Field Billboards", Default = true, Callback = function(v) SetMapOption("Billboards", v) end })
+    Library:CreateToggle(section, {
+        Name = "Turn On No Cutscene", Default = true,
+        Callback = function(v) LagExtra.SkipCutscenes = v; if LagExtra.Enabled then SetCutscenes(v) end end
+    })
+    Library:CreateSlider(section, {
+        Name = "Roblox Graphics Level", Min = 1, Max = 10, Default = 1, Step = 1,
+        Callback = function(v) LagExtra.Quality = v; if LagExtra.Enabled then SetQuality() end end
+    })
 end
 
 if IS_MOBILE then
