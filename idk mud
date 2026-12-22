@@ -8812,92 +8812,331 @@ othersil:Toggle("Team Highlighting", "Highlights Your Teammates / Enemies Accord
     end
 end)
 
-getgenv().AutoStealState = getgenv().AutoStealState or { enabled = false, connections = {} } 
-CeleronLife.AutoStealState = getgenv().AutoStealState
-state = getgenv().AutoStealState 
+-- Auto Steal uses its own state and subscriptions; no shared render loop.
+do
+    local playerService = game:GetService("Players")
+    local storage = game:GetService("ReplicatedStorage")
+    local world = game:GetService("Workspace")
+    local starter = game:GetService("StarterGui")
+    local me = playerService.LocalPlayer
+    local normalKicks = {
+        ["87049473772388"] = true,
+        ["76587445975710"] = true,
+    }
+    local tackleAnimations = {}
+    for _, id in ipairs(steal_anims) do
+        tackleAnimations[tostring(id):match("%d+")] = true
+    end
 
-othersil:Toggle("Auto Steal Ball", "Automatically Attempts To Steal When Opponent Normal Kicks The Ball.", function(v) 
-    Players = game:GetService("Players") 
-    RunService = game:GetService("RunService") 
-    lp = Players.LocalPlayer 
-    state.enabled = v 
-    animId = "rbxassetid://87049473772388" 
-    
-    function getHRP(char) 
-        return char and char:FindFirstChild("HumanoidRootPart") 
-    end 
-    
-    function stareAt(targetHRP, opponentPlayer) 
-        char = lp.Character 
-        hrp = getHRP(char) 
-        if not hrp or not targetHRP then return end 
-        
-        if (hrp.Position - targetHRP.Position).Magnitude > 30 then return end
-        
-        start = tick() 
-        conn = CeleronLife.Connect(RunService.RenderStepped, function() 
-            if not state.enabled or tick() - start > 0.5 then 
-                conn:Disconnect() 
-                return 
-            end 
-            pos = hrp.Position 
-            tpos = targetHRP.Position 
-            hrp.CFrame = CFrame.lookAt(pos, Vector3.new(tpos.X, pos.Y, tpos.Z)) 
+    local state = {
+        enabled = false,
+        range = 30,
+        interval = 0.5,
+        nextAttempt = -math.huge,
+        session = 0,
+        records = {},
+        connections = {},
+        recentReleaseAt = -math.huge,
+        debug = false,
+        lastOtherLog = -math.huge,
+    }
+    getgenv().AutoStealState = state
+    CeleronLife.AutoStealState = state
+    local toggle
 
-			local args = {
-    			buffer.fromstring(buffers["base"]),{{"tackle"}}}
-			NET:FireServer(unpack(args)) 
+    local function notify(message)
+        pcall(function()
+            starter:SetCore("SendNotification", {Title = "Auto Steal", Text = message, Duration = 2})
+        end)
+    end
 
-        end) 
-    end 
-    
-    function hookCharacter(plr, char) 
-        hum = char:WaitForChild("Humanoid") 
-        animator = hum:WaitForChild("Animator") 
-        conn = CeleronLife.Connect(animator.AnimationPlayed, function(track) 
-            if not state.enabled then return end 
-            if track.Animation and track.Animation.AnimationId == animId then 
-                stareAt(getHRP(char), plr) 
-            end 
-        end) 
-        table.insert(state.connections, conn) 
-    end 
-    
-    function hookPlayer(plr) 
-        if plr == lp then return end 
-        if plr.Character then 
-            hookCharacter(plr, plr.Character) 
-        end 
-        table.insert(state.connections, CeleronLife.Connect(plr.CharacterAdded, function(char) 
-            hookCharacter(plr, char) 
-        end)) 
-    end 
-    
-    if not v then 
-        for _, c in ipairs(state.connections) do 
-            c:Disconnect() 
-        end 
-        table.clear(state.connections) 
-        
-        game:GetService("StarterGui"):SetCore("SendNotification", {
-            Title = "Auto Steal",
-            Text = "Disabled.",
-            Duration = 2
-        })
-        return 
-    end 
-    
-    game:GetService("StarterGui"):SetCore("SendNotification", {
-        Title = "Auto Steal",
-        Text = "Enabled.",
-        Duration = 2
-    })
-    
-    for _, p in ipairs(Players:GetPlayers()) do 
-        hookPlayer(p) 
-    end 
-    table.insert(state.connections, CeleronLife.Connect(Players.PlayerAdded, hookPlayer)) 
-end)
+    local function debugLog(...)
+        if state.debug then print("[Celeron Auto Steal]", ...) end
+    end
+
+    local function disconnect(connection)
+        if connection then connection:Disconnect() end
+    end
+
+    local function track(list, signal, callback)
+        local connection = CeleronLife.Connect(signal, callback)
+        table.insert(list, connection)
+        return connection
+    end
+
+    local function clearCharacter(record)
+        record.generation = record.generation + 1
+        disconnect(record.animation)
+        record.animation = nil
+        record.character = nil
+    end
+
+    local function unhookPlayer(player)
+        local record = state.records[player]
+        if not record then return end
+        state.records[player] = nil
+        clearCharacter(record)
+        for _, connection in ipairs(record.connections) do disconnect(connection) end
+        table.clear(record.connections)
+    end
+
+    local function stop()
+        state.enabled = false
+        state.session = state.session + 1
+        for player in pairs(state.records) do unhookPlayer(player) end
+        for _, connection in ipairs(state.connections) do disconnect(connection) end
+        table.clear(state.connections)
+        disconnect(state.holderConnection)
+        state.holderConnection, state.holderObject, state.currentHolder = nil, nil, nil
+        state.recentHolder, state.recentReleaseAt = nil, -math.huge
+        state.sender, state.interface = nil, nil
+    end
+
+    local function fail(message)
+        stop()
+        if toggle and toggle.Set then pcall(toggle.Set, false) end
+        warn("[Celeron Auto Steal] " .. tostring(message))
+        notify("Unavailable. Check the console.")
+    end
+
+    local function resolveSender()
+        local module = storage:FindFirstChild("packets")
+        if not module then return nil end
+        local packets = require(module)
+        if type(packets) ~= "table" then return nil end
+        for _, name in ipairs({"use", "bytenet_use"}) do
+            local packet = packets[name]
+            if type(packet) == "table" and type(packet.send) == "function" then
+                return packet.send, name
+            end
+        end
+    end
+
+    -- Remember a brief, observed release so replication order cannot turn
+    -- an ordinary kick into a blind tackle toward a different player.
+    local function sampleHolder()
+        local object = state.holderObject
+        if not object or not object.Parent then return nil, false end
+        local holder = object.Value
+        if holder ~= state.currentHolder then
+            if holder == nil and state.currentHolder then
+                state.recentHolder = state.currentHolder
+                state.recentReleaseAt = os.clock()
+            else
+                state.recentHolder, state.recentReleaseAt = nil, -math.huge
+            end
+            state.currentHolder = holder
+        end
+        return holder, true
+    end
+
+    local function bindHolder()
+        local sharedWorld = storage:FindFirstChild("workspace")
+        local object = sharedWorld and sharedWorld:FindFirstChild("ballHolder")
+        if object and not object:IsA("ObjectValue") then object = nil end
+        if object ~= state.holderObject then
+            disconnect(state.holderConnection)
+            state.holderConnection = nil
+            state.holderObject = object
+            state.currentHolder = object and object.Value or nil
+            state.recentHolder, state.recentReleaseAt = nil, -math.huge
+            if object then
+                state.holderConnection = CeleronLife.Connect(object:GetPropertyChangedSignal("Value"), function()
+                    if state.enabled then sampleHolder() end
+                end)
+            end
+        end
+        return sampleHolder()
+    end
+
+    local function getRoot(character)
+        return character and character:FindFirstChild("HumanoidRootPart")
+    end
+
+    local function getLooseBall()
+        local terrain = world:FindFirstChild("Terrain")
+        local ball = terrain and terrain:FindFirstChild("Ball")
+        if not (ball and ball:IsA("BasePart")) then ball = world:FindFirstChild("Ball") end
+        return ball and ball:IsA("BasePart") and ball or nil
+    end
+
+    local function teamOf(player)
+        local name = player.Team and player.Team.Name
+        if name == "A" or name == "B" then return name end
+        local character = player.Character
+        local characterState = character and character:FindFirstChild("state")
+        local team = characterState and characterState:FindFirstChild("team")
+        if team and team:IsA("StringValue") then return team.Value end
+        return name
+    end
+
+    local function matchOpponent(player)
+        local myTeam = teamOf(me)
+        local otherTeam = teamOf(player)
+        return (myTeam == "A" or myTeam == "B")
+            and (otherTeam == "A" or otherTeam == "B")
+            and otherTeam ~= myTeam
+    end
+
+    local function alreadyTackling(humanoid)
+        local animator = humanoid:FindFirstChildOfClass("Animator")
+        if not animator then return false end
+        for _, playing in ipairs(animator:GetPlayingAnimationTracks()) do
+            local anim = playing.Animation
+            if playing.IsPlaying and anim and tackleAnimations[tostring(anim.AnimationId):match("%d+")] then
+                return true
+            end
+        end
+        return false
+    end
+
+    local function onKick(player, character, animation)
+        if not state.enabled or not state.sender or player.Character ~= character then return end
+        local asset = animation.Animation
+        local id = asset and tostring(asset.AnimationId):match("%d+")
+        if not id or (not normalKicks[id] and not state.debug) then return end
+        local now = os.clock()
+        local opponent = matchOpponent(player)
+        local myCharacter = me.Character
+        local root, targetRoot = getRoot(myCharacter), getRoot(character)
+        if not normalKicks[id] then
+            -- Diagnostics only: show nearby ball-holder animations without
+            -- treating unknown animations as kicks.
+            if state.debug and opponent and root and targetRoot
+                and (root.Position - targetRoot.Position).Magnitude <= state.range
+                and now - state.lastOtherLog >= 0.75 then
+                local holder = bindHolder()
+                if holder == character or (holder == nil and (character:FindFirstChild("Ball")
+                    or (state.recentHolder == character and now - state.recentReleaseAt <= 0.20))) then
+                    state.lastOtherLog = now
+                    debugLog("Other animation (ignored):", id)
+                end
+            end
+            return
+        end
+        local function skip(reason)
+            debugLog("Kick", id, "skipped:", reason)
+        end
+        if not opponent then skip("not an opponent"); return end
+        if state.sending or now < state.nextAttempt then skip("attempt interval"); return end
+
+        local humanoid = myCharacter and myCharacter:FindFirstChildOfClass("Humanoid")
+        local targetHumanoid = character:FindFirstChildOfClass("Humanoid")
+        if not root or not targetRoot or not humanoid or humanoid.Health <= 0
+            or not targetHumanoid or targetHumanoid.Health <= 0 or root.Anchored then skip("character unavailable"); return end
+        local camera = world.CurrentCamera
+        if camera and camera.CameraType == Enum.CameraType.Scriptable then skip("cutscene"); return end
+
+        local holder, known = bindHolder()
+        if holder == myCharacter or myCharacter:FindFirstChild("Ball") or myCharacter:FindFirstChild("AlternateBallRig") then
+            skip("you have the ball"); return
+        end
+        local targetPosition
+        local heldBall = character:FindFirstChild("Ball")
+        local heldRig = heldBall or character:FindFirstChild("AlternateBallRig")
+        local looseBall = holder == nil and getLooseBall() or nil
+        if holder == character or (holder == nil and heldRig and (not known or not looseBall)) then
+            targetPosition = heldBall and heldBall:IsA("BasePart") and heldBall.Position or targetRoot.Position
+        elseif known and holder == nil and state.recentHolder == character and now - state.recentReleaseAt <= 0.20 then
+            if looseBall then targetPosition = looseBall.Position end
+        end
+        if not targetPosition then skip("kicker possession or recent release unconfirmed"); return end
+        local delta = targetPosition - root.Position
+        if delta.Magnitude > state.range then skip(string.format("ball %.1f studs away", delta.Magnitude)); return end
+        if alreadyTackling(humanoid) then skip("tackle animation already active"); return end
+
+        -- One normal tackle attempt, with a single horizontal body turn.
+        -- Never retry every frame or move the player toward the target.
+        state.nextAttempt = now + state.interval
+        state.sending = true
+        local session = state.session
+        local ok, result = pcall(function()
+            local flat = Vector3.new(delta.X, 0, delta.Z)
+            if flat.Magnitude > 0.001 then
+                root.CFrame = CFrame.lookAt(root.Position, root.Position + flat)
+            end
+            return state.sender({"tackle"})
+        end)
+        state.sending = false
+        if state.enabled and session == state.session and (not ok or result == false) then
+            fail(ok and "Tackle request returned false" or result)
+        elseif state.enabled and session == state.session then
+            debugLog("Kick", id, "tackle request dispatched", string.format("(%.1f studs)", delta.Magnitude), state.interface)
+        end
+    end
+
+    local function hookCharacter(player, record, character)
+        clearCharacter(record)
+        record.character = character
+        local generation = record.generation
+        local function valid()
+            return state.enabled and state.records[player] == record
+                and record.generation == generation and player.Character == character
+        end
+        local function attach()
+            if not valid() then return end
+            local humanoid = character:FindFirstChildOfClass("Humanoid") or character:WaitForChild("Humanoid", 5)
+            if not humanoid or not valid() then return end
+            local animator = humanoid:FindFirstChildOfClass("Animator") or humanoid:WaitForChild("Animator", 5)
+            if not animator or not valid() then return end
+            record.animation = CeleronLife.Connect(animator.AnimationPlayed, function(animation)
+                if valid() then onKick(player, character, animation) end
+            end)
+        end
+        local humanoid = character:FindFirstChildOfClass("Humanoid")
+        if humanoid and humanoid:FindFirstChildOfClass("Animator") then attach()
+        else CeleronLife.Spawn(attach) end
+    end
+
+    local function hookPlayer(player)
+        if player == me or state.records[player] then return end
+        local record = {connections = {}, generation = 0}
+        state.records[player] = record
+        track(record.connections, player.CharacterAdded, function(character)
+            if state.enabled and state.records[player] == record then hookCharacter(player, record, character) end
+        end)
+        track(record.connections, player.CharacterRemoving, function(character)
+            if record.character == character then clearCharacter(record) end
+        end)
+        if player.Character then hookCharacter(player, record, player.Character) end
+    end
+
+    toggle = othersil:Toggle("Auto Steal Ball", "React once to an opponent's normal kick when the ball is in range.", function(v)
+        stop()
+        if not v then notify("Disabled."); return end
+        local session = state.session
+        local ok, sender, interface = pcall(resolveSender)
+        if session ~= state.session or not CeleronLife.Active then return end
+        if not ok or not sender then
+            fail(ok and "Missing use.send or bytenet_use.send" or sender)
+            return
+        end
+        state.sender = sender
+        state.interface = interface
+        state.lastOtherLog = -math.huge
+        state.nextAttempt = -math.huge
+        state.enabled = true
+        bindHolder()
+        track(state.connections, playerService.PlayerAdded, hookPlayer)
+        track(state.connections, playerService.PlayerRemoving, unhookPlayer)
+        for _, player in ipairs(playerService:GetPlayers()) do hookPlayer(player) end
+        debugLog("Enabled, interface:", state.interface)
+        notify("Enabled.")
+    end)
+
+    othersil:Slider("Auto Steal Range", 30, 5, 50, 0.5, function(v)
+        state.range = v
+    end, true)
+    othersil:Slider("Auto Steal Attempt Interval", 0.5, 0.5, 2.5, 0.1, function(v)
+        state.interval = v
+    end, true)
+    othersil:Toggle("Auto Steal Debug", "Log detected kicks, skipped attempts and dispatch results.", function(v)
+        state.debug = v == true
+        if state.debug then
+            debugLog("Diagnostics enabled. Auto Steal:", state.enabled, "interface:", state.interface or "inactive")
+        end
+    end)
+end
 
 local cutsceneState = {
     nocutscene = false
