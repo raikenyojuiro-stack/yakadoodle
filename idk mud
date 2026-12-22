@@ -5252,121 +5252,205 @@ d:Slider("Shadow Step Distance", 0, 0, 50, 1, function(v)
     Distances.shadowDist = v
 end)
 
-local autoact = maintab2:Folder("Auto Activate Features.", Color3.fromRGB(169, 5, 255), true)
-autoact:Label("Auto Activate: Activates The Move When Ball Within Range.")
+-- Auto Activate owns its input and indicator.
+do
+    local autoact = maintab2:Folder("Auto Activate Features.", Color3.fromRGB(169, 5, 255), true)
+    local user = Players.LocalPlayer
+    local mouse2 = Enum.UserInputType.MouseButton2
+    local menus = game:GetService("GuiService")
+    local state = {
+        enabled = false, mode = "Hold", move = "1", distance = 10, minHeight = 0,
+        armed = false, nextAttempt = 0, down = false, focused = true, session = 0,
+    }
+    local heartbeat, indicator, sendUse
+    local function notify(text)
+        pcall(function()
+            StarterGui:SetCore("SendNotification", { Title = "Auto Activate", Text = text, Duration = 3 })
+        end)
+    end
 
-local autoActivateState = { 
-    distance = 10, 
-    toggleState = false, 
-    moveNumber = 1, 
-    db = true, 
-    mode = "Hold",
-    minHeight = 0
-} 
-
-autoact:Toggle("Auto Activate", "Toggles The Feature On.", function(v) 
-    autoActivateState.toggleState = v 
-end) 
-
-autoact:Textbox("Auto Activate Move Number", "Example: 1, 2, 3, 4, 5.", function(v) 
-    nsdv = tonumber(v) 
-    if nsdv and nsdv <= 5 and nsdv > 0 then 
-        autoActivateState.moveNumber = nsdv 
-    end 
-end) 
-
-autoact:Slider("Auto Activate Distance", 10, 3, 70, 0.5, function(v) 
-    autoActivateState.distance = v 
-end) 
-
-autoact:Slider("Auto Activate Ball Height", 0, 0, 50, 0.5, function(v)
-    autoActivateState.minHeight = v
-end)
-
-autoact:Dropdown("Auto Activate Mode", {"Hold", "Toggle"}, function(v) 
-    autoActivateState.mode = v 
-    if autoActivateState.toggleState ~= nil then 
-        game:GetService("StarterGui"):SetCore("SendNotification", { 
-            Title = "Auto Activate Mode", 
-            Text = "Current Mode: " .. autoActivateState.mode, 
-            Duration = 3 
-        }) 
-    end 
-end) 
-
-CeleronLife.Connect(game.UserInputService.InputBegan, function(input, bg) 
-    if bg then return end 
-    if input.UserInputType == Enum.UserInputType.MouseButton2 then 
-        if autoActivateState.mode == "Hold" then 
-            autoActivateState.db = false 
-        else 
-            autoActivateState.db = not autoActivateState.db 
-        end 
-    end 
-end) 
-
-CeleronLife.Connect(game.UserInputService.InputEnded, function(input, bg) 
-    if bg then return end 
-    if input.UserInputType == Enum.UserInputType.MouseButton2 then 
-        if autoActivateState.mode == "Hold" then 
-            autoActivateState.db = true 
-        end 
-    end 
-end) 
-
-CeleronLife.Connect(game:GetService("RunService").RenderStepped, function() 
-    if not autoActivateState.toggleState or autoActivateState.db then 
-        if game.CoreGui:FindFirstChild("AutoActGui") then 
-            game.CoreGui.AutoActGui:Destroy() 
-        end 
-        return 
-    end 
-    
-    if not game.CoreGui:FindFirstChild("AutoActGui") then 
-        gui = CeleronLife.New("ScreenGui") 
-        gui.Name = "AutoActGui" 
-        
-        dot = CeleronLife.New("Frame") 
-        dot.Name = "IndicatorDot" 
-        dot.Size = UDim2.new(0, 20, 0, 20) 
-        dot.Position = UDim2.new(0, 20, 1, -40) 
-        dot.BackgroundColor3 = Color3.fromRGB(0, 255, 0) 
-        dot.BorderSizePixel = 0 
-        dot.Parent = gui 
-        
-        corner = CeleronLife.New("UICorner") 
-        corner.CornerRadius = UDim.new(1, 0) 
-        corner.Parent = dot 
-        
-        gui.Parent = game.CoreGui 
-    end 
-    
-    char = game.Players.LocalPlayer.Character 
-    hrp = char and char:FindFirstChild("HumanoidRootPart") 
-    if not hrp then return end 
-    
-    ball = game.Workspace.Terrain:FindFirstChild("Ball") 
-    if not ball then return end 
-    
-    distance = (hrp.Position - ball.Position).Magnitude 
-    
-    if distance <= autoActivateState.distance then 
-        if autoActivateState.minHeight > 0 then
-            local relativeHeight = ball.Position.Y - (hrp.Position.Y - 2)
-            if relativeHeight < autoActivateState.minHeight then
-                return
+    -- The module is already loaded at startup. Resolve just this feature's
+    -- sender, supporting the same two names as Celeron's enhanced GK.
+    local function resolveUse()
+        local module = ReplicatedStorage:FindFirstChild("packets")
+        if not module then return nil end
+        local packets = require(module)
+        if type(packets) ~= "table" then return nil end
+        for _, name in ipairs({ "use", "bytenet_use" }) do
+            local packet = packets[name]
+            if type(packet) == "table" and type(packet.send) == "function" then
+                return packet.send
             end
         end
-        
-        args = { 
-            buffer.fromstring(buffers["base"]), 
-            { 
-                { "skill" .. autoActivateState.moveNumber } 
-            } 
-        } 
-        NET:FireServer(unpack(args)) 
-    end 
-end)
+    end
+
+    local function showIndicator(visible)
+        if visible and (not indicator or not indicator.Parent) then
+            local parent = user:FindFirstChildOfClass("PlayerGui")
+            if not parent then return end
+            indicator = CeleronLife.New("ScreenGui")
+            indicator.Name = "AutoActGui"
+            indicator.ResetOnSpawn = false
+            local dot = CeleronLife.New("Frame")
+            dot.Name = "IndicatorDot"
+            dot.Size = UDim2.fromOffset(20, 20)
+            dot.Position = UDim2.new(0, 20, 1, -40)
+            dot.BackgroundColor3 = Color3.fromRGB(0, 255, 0)
+            dot.BorderSizePixel = 0
+            dot.Parent = indicator
+            local corner = CeleronLife.New("UICorner")
+            corner.CornerRadius = UDim.new(1, 0)
+            corner.Parent = dot
+            indicator.Parent = parent
+        end
+        if indicator then indicator.Enabled = visible end
+    end
+
+    local function disarm()
+        state.armed = false
+        state.session = state.session + 1
+        if indicator then pcall(showIndicator, false) end
+        state.lastBall, state.nextAttempt = nil, 0
+    end
+
+    local function failed(reason)
+        disarm()
+        sendUse = nil
+        warn("[Celeron Auto Activate] " .. tostring(reason))
+        notify("Move unavailable. Check the console, then right-click to retry.")
+    end
+
+    local function inputBlocked()
+        if not state.focused or UserInputService:GetFocusedTextBox() then return true end
+        local ok, open = pcall(function() return menus.MenuIsOpen end)
+        return ok and open == true
+    end
+
+    local function checkBall()
+        if not state.armed or not state.enabled or state.sending then return end
+        local char = user.Character
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        local terrain = Workspace.Terrain
+        local ball = terrain and terrain:FindFirstChild("Ball")
+        if not (ball and ball:IsA("BasePart")) then ball = Workspace:FindFirstChild("Ball") end
+        if not root or not ball or not ball:IsA("BasePart") then
+            state.lastBall = nil
+            return
+        end
+
+        -- Preserve the original 3D radius and height measured from 2 studs below the root.
+        local delta = ball.Position - root.Position
+        if delta.Magnitude > state.distance or (state.minHeight > 0 and delta.Y + 2 < state.minHeight) then
+            state.lastBall = nil
+            return
+        end
+
+        -- First contact is immediate. Limit repeat attempts while the ball stays nearby.
+        local now = os.clock()
+        if state.lastBall == ball and now < state.nextAttempt then return end
+        state.lastBall, state.nextAttempt = ball, now + 0.2
+        local session = state.session
+        state.sending = true
+        local ok, result = pcall(sendUse, { "skill" .. state.move })
+        state.sending = false
+        if session == state.session and (not ok or result == false) then
+            failed(ok and "Skill request returned false" or result)
+        end
+    end
+
+    local function arm()
+        if not state.enabled or state.armed or inputBlocked() then return end
+        local session = state.session
+        state.armed = true
+        if not sendUse then
+            local ok, sender = pcall(resolveUse)
+            if session ~= state.session or not CeleronLife.Active then return end
+            if not ok or not sender then
+                failed(ok and "Missing use.send or bytenet_use.send" or sender)
+                return
+            end
+            sendUse = sender
+        end
+        pcall(showIndicator, true)
+        checkBall()
+    end
+
+    -- Events give immediate response. The button sample recovers missed edges.
+    -- Both paths share the same latch so one click can only toggle once.
+    local function buttonChanged(down)
+        if not state.enabled or down == state.down then return end
+        state.down = down
+        if down then
+            if state.mode == "Toggle" and state.armed then disarm() else arm() end
+        elseif state.mode == "Hold" and state.armed then
+            disarm()
+        end
+    end
+
+    local function step()
+        if not state.enabled or not state.focused then return end
+        local down = UserInputService:IsMouseButtonPressed(mouse2)
+        if state.armed and inputBlocked() then
+            disarm()
+            state.down = down
+            return
+        end
+        if down ~= state.down then
+            buttonChanged(down)
+        elseif state.armed and sendUse then
+            checkBall()
+        end
+    end
+
+    autoact:Label("Hold right-click, or click once in Toggle mode. Green = armed.")
+    autoact:Toggle("Auto Activate", "Use the selected move when a loose ball is in range.", function(v)
+        disarm()
+        if heartbeat then
+            heartbeat:Disconnect()
+            heartbeat = nil
+        end
+        state.enabled = v == true
+        sendUse = nil
+        if state.enabled then
+            state.down = false
+            heartbeat = CeleronLife.Connect(RunService.Heartbeat, step)
+            notify(state.mode == "Hold" and "Hold right-click to arm." or "Right-click to arm or disarm.")
+        end
+    end)
+    -- Same saved key and string values as the old text box, restricted to valid slots.
+    autoact:Dropdown("Auto Activate Move Number", { "1", "2", "3", "4", "5" }, function(v)
+        state.move = v
+        state.lastBall = nil
+    end)
+    autoact:Slider("Auto Activate Distance", 10, 3, 70, 0.5, function(v)
+        state.distance = v
+    end, true)
+    autoact:Slider("Auto Activate Ball Height", 0, 0, 50, 0.5, function(v)
+        state.minHeight = v
+    end, true)
+    autoact:Dropdown("Auto Activate Mode", { "Hold", "Toggle" }, function(v)
+        if state.mode ~= v then disarm() end
+        state.mode = v
+    end)
+
+    CeleronLife.Connect(UserInputService.InputBegan, function(input)
+        if input.UserInputType == mouse2 then buttonChanged(true) end
+    end)
+    CeleronLife.Connect(UserInputService.InputEnded, function(input)
+        if input.UserInputType == mouse2 then buttonChanged(false) end
+    end)
+    CeleronLife.Connect(UserInputService.WindowFocusReleased, function()
+        state.focused = false
+        disarm()
+    end)
+    CeleronLife.Connect(UserInputService.WindowFocused, function()
+        state.down = UserInputService:IsMouseButtonPressed(mouse2)
+        state.focused = true
+    end)
+    pcall(function() CeleronLife.Connect(menus.MenuOpened, disarm) end)
+    CeleronLife.Connect(UserInputService.TextBoxFocused, disarm)
+    CeleronLife.Connect(user.CharacterRemoving, disarm)
+end
 
 local autoline = maintab2:Folder("Auto Line Up Features.", Color3.fromRGB(169, 5, 255), true)
 autoline:Label("Auto Line Ups: Helps You Aim At Certain Areas.")
