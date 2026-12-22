@@ -7517,7 +7517,6 @@ AutoLineUps = {
     MouseLocked = false,
     OriginalMouseDelta = nil,
     OriginalWalkSpeed = 16,
-    OriginalJumpPower = 50,
     LastFlowState = false,
     MarkerMode = "Old",
     MarkersHidden = false,
@@ -8253,6 +8252,10 @@ function AutoLineUps.GetActivePoint(shotStyle)
     local bestDist = math.min(triggerRadius, AutoLineUps.Config.centerSnapRadius or 4.5)
     local hrpPos = hrp.Position
     local bestDistSquared = bestDist * bestDist
+    -- Keep an already-selected marker during vertical movement. New marker
+    -- selection still uses the original height and horizontal range limits.
+    local lockedPoint = AutoLineUps.Frozen and AutoLineUps.AimCharacter == char
+        and AutoLineUps.CurrentPoint or nil
 
     for _, c in ipairs(configsToCheck) do
         for _, pt in ipairs(c.points[team]) do
@@ -8260,7 +8263,8 @@ function AutoLineUps.GetActivePoint(shotStyle)
                 local dx = hrpPos.X - pt.targetPosition.X
                 local dz = hrpPos.Z - pt.targetPosition.Z
                 local distSquared = dx * dx + dz * dz
-                if distSquared <= bestDistSquared and math.abs(hrpPos.Y - pt.targetPosition.Y) <= 6 then
+                if distSquared <= bestDistSquared
+                    and (pt == lockedPoint or math.abs(hrpPos.Y - pt.targetPosition.Y) <= 6) then
                     bestDistSquared = distSquared
                     bestPt = pt
                     bestCfg = c
@@ -8274,7 +8278,8 @@ function AutoLineUps.GetActivePoint(shotStyle)
         local curHDist = math.sqrt((hrpPos.X - AutoLineUps.CurrentPoint.targetPosition.X) ^ 2 +
             (hrpPos.Z - AutoLineUps.CurrentPoint.targetPosition.Z) ^ 2)
         local curVDist = math.abs(hrpPos.Y - AutoLineUps.CurrentPoint.targetPosition.Y)
-        if curHDist <= triggerRadius and curVDist <= 6 and (curHDist - bestDist) < 0.6 then
+        if curHDist <= triggerRadius and (AutoLineUps.CurrentPoint == lockedPoint or curVDist <= 6)
+            and (curHDist - bestDist) < 0.6 then
             for _, c in ipairs(configsToCheck) do
                 for _, pt in ipairs(c.points[team]) do
                     if pt == AutoLineUps.CurrentPoint then
@@ -8290,25 +8295,35 @@ end
 
 
 
--- Center the body horizontally, preserve entry facing, then freeze.
+-- Lock the horizontal lineup position and facing while leaving vertical physics free.
 function AutoLineUps.UnlockCharacter()
     local hum = AutoLineUps.BodyHumanoid
     if hum and hum.Parent then
         hum.WalkSpeed = AutoLineUps.OriginalWalkSpeed
-        hum.JumpPower = AutoLineUps.OriginalJumpPower
-        hum.JumpHeight = AutoLineUps.OriginalJumpHeight
         hum.AutoRotate = AutoLineUps.OriginalAutoRotate
     end
     AutoLineUps.BodyHumanoid = nil
     AutoLineUps.BodyPose = nil
     AutoLineUps.OriginalWalkSpeed = nil
-    AutoLineUps.OriginalJumpPower = nil
-    AutoLineUps.OriginalJumpHeight = nil
     AutoLineUps.OriginalAutoRotate = nil
     AutoLineUps.BodyLocked = false
     AutoLineUps.Spinning = false
     AutoLineUps.WindupSpin = nil
     AutoLineUps.Frozen = false
+end
+
+-- Spin/reverse/late-snap poses store the lineup XZ and facing. Always
+-- rebase the pose to the current height, preserving upward/downward velocity.
+function AutoLineUps.ApplyLockedBodyPose(root)
+    local pose = AutoLineUps.BodyPose
+    if not root or not pose then return end
+    local position = root.Position
+    local verticalVelocity = root.AssemblyLinearVelocity.Y
+    local adjusted = pose + Vector3.new(0, position.Y - pose.Position.Y, 0)
+    AutoLineUps.BodyPose = adjusted
+    root.CFrame = adjusted
+    root.AssemblyLinearVelocity = Vector3.new(0, verticalVelocity, 0)
+    root.AssemblyAngularVelocity = Vector3.zero
 end
 
 function AutoLineUps.FreezeBody(char, pt)
@@ -8325,18 +8340,12 @@ function AutoLineUps.FreezeBody(char, pt)
     -- Translate only: keep the current height and original body rotation.
     AutoLineUps.BodyPose = root.CFrame + offset
     AutoLineUps.OriginalWalkSpeed = hum.WalkSpeed
-    AutoLineUps.OriginalJumpPower = hum.JumpPower
-    AutoLineUps.OriginalJumpHeight = hum.JumpHeight
     AutoLineUps.OriginalAutoRotate = hum.AutoRotate
     AutoLineUps.BodyLocked = false
     AutoLineUps.Frozen = true
     hum.WalkSpeed = 0
-    hum.JumpPower = 0
-    hum.JumpHeight = 0
     hum.AutoRotate = false
-    root.CFrame = AutoLineUps.BodyPose
-    root.AssemblyLinearVelocity = Vector3.zero
-    root.AssemblyAngularVelocity = Vector3.zero
+    AutoLineUps.ApplyLockedBodyPose(root)
     return true
 end
 
@@ -8357,10 +8366,7 @@ function AutoLineUps.ApplyLineupAim()
     if AutoLineUps.Frozen and AutoLineUps.BodyHumanoid == hum and AutoLineUps.BodyPose then
         if AutoLineUps.WindupSpin then AutoLineUps.UpdateWindupSpin() end
         hum.WalkSpeed = 0
-        hum.JumpPower = 0
-        hum.JumpHeight = 0
         hum.AutoRotate = false
-        hum.Jump = false
         if AutoLineUps.BodyLocked then
             local look = cam.CFrame.LookVector
             local flat = Vector3.new(look.X, 0, look.Z)
@@ -8369,14 +8375,16 @@ function AutoLineUps.ApplyLineupAim()
                 AutoLineUps.BodyPose = CFrame.lookAt(p, p + flat)
             end
         end
-        root.CFrame = AutoLineUps.BodyPose
-        root.AssemblyLinearVelocity = Vector3.zero
-        root.AssemblyAngularVelocity = Vector3.zero
+        AutoLineUps.ApplyLockedBodyPose(root)
     end
 end
 
+function AutoLineUps.IsLateShotMode()
+    return AutoLineUps.Config.shootingMode == "On Shot (Late Snap)"
+end
+
 function AutoLineUps.ToggleBodyAim()
-    if AutoLineUps.Config.shootingMode == "On Shot (Late Snap)" then return end
+    if AutoLineUps.IsLateShotMode() then return end
     if not AutoLineUps.Frozen or AutoLineUps.Spinning then return end
     if AutoLineUps.IsExecuting and (not AutoLineUps.Config.spinBeforeShot
         or (AutoLineUps.WindupSpin and AutoLineUps.WindupSpin.reverse)) then return end
@@ -8824,7 +8832,7 @@ local function StopAssistWalk()
         local h = c and c:FindFirstChildOfClass("Humanoid")
         if r then
             pcall(function()
-                r.AssemblyLinearVelocity = Vector3.zero
+                r.AssemblyLinearVelocity = Vector3.new(0, r.AssemblyLinearVelocity.Y, 0)
                 r.AssemblyAngularVelocity = Vector3.zero
             end)
         end
@@ -8858,7 +8866,8 @@ function AutoLineUps.IsInsidePoint(pt)
     local markerRadius = (AutoLineUps.Config.markerSize and AutoLineUps.Config.markerSize.Y / 2) or 4
     local radius = AutoLineUps.Config.mode == "New" and math.max(5.5, markerRadius + 1.5)
         or (AutoLineUps.Config.positionTolerance or 4.5)
-    return Vector3.new(delta.X, 0, delta.Z).Magnitude <= radius and math.abs(delta.Y) <= 6
+    local locked = AutoLineUps.Frozen and AutoLineUps.CurrentPoint == pt and AutoLineUps.AimCharacter == char
+    return Vector3.new(delta.X, 0, delta.Z).Magnitude <= radius and (locked or math.abs(delta.Y) <= 6)
 end
 
 function AutoLineUps.IsHoldKeyActive()
@@ -8896,8 +8905,9 @@ function AutoLineUps.IsLooseBallNear(radius)
     return (pos - root.Position).Magnitude <= radius
 end
 
--- Manual shot-triggered mode. Merely entering a marker never freezes the
--- player or dispatches a skill. Only fresh, known shot animations arm it.
+-- Unified Late Snap: manual shots work with possession or a nearby loose
+-- ball. Movement stays free until the normal timed snap. Only fresh, known
+-- shot animations arm a snap; off-ball eligibility is checked at that time.
 -- Use independent late-shot profiles with the original release lead.
 function AutoLineUps.LateShotStyle(track)
     local anim = track.Animation
@@ -9035,19 +9045,33 @@ function AutoLineUps.UpdateLateShot(dt)
         return -- do not arm a shot already underway when enabling the mode
     end
 
+    local hasBall = HasBall()
     local shot = AutoLineUps.LateShot
+    -- Prevent off-ball snaps during cutscenes. Preserve on-ball timing.
+    if not hasBall and AutoCounter.InCutscene() then
+        if shot or AutoLineUps.CurrentPoint then AutoLineUps.SafeRestore() end
+        return
+    end
     if shot then
+        -- An off-ball animation may begin before the ball enters range.
+        -- Do not select the marker or freeze the body until the timed snap.
+        if hasBall then shot.hadBall = true end
+        local validBall = hasBall or (shot.startedOffBall and not shot.hadBall)
+        if validBall and shot.snapped and not hasBall then
+            local radius = (AutoLineUps.Config.nearBallRadius or 30) + (AutoLineUps.Config.centerSnapRadius or 4.5)
+            validBall = AutoLineUps.IsLooseBallNear(radius)
+        end
         -- Never snap after confirmed possession loss, a cancelled animation,
         -- respawn, map change or an expired release window.
         if shot.character ~= char or shot.map ~= LineUpCreator.PitchMap
             or shot.team ~= AutoLineUps.GetTeam() or shot.playerStyle ~= AutoLineUps.GetStyle()
-            or not HasBall() or not current[shot.track] or now >= shot.deadline then
-            AutoLineUps.YukimiyaLateLog("cancelled", "possession", HasBall(), "track active", current[shot.track] ~= nil, "expired", now >= shot.deadline)
+            or not validBall or not current[shot.track] or now >= shot.deadline then
+            AutoLineUps.YukimiyaLateLog("cancelled", "possession", hasBall, "track active", current[shot.track] ~= nil, "expired", now >= shot.deadline)
             AutoLineUps.SafeRestore()
             return
         end
         if shot.snapped then return end
-    elseif not AutoLineUps.IsExecuting and HasBall() then
+    elseif not AutoLineUps.IsExecuting then
         for _, track in ipairs(tracks) do
             local sample, prior = current[track], previous[track]
             -- A dash recovery may leave the shot track paused on its first frame.
@@ -9077,6 +9101,8 @@ function AutoLineUps.UpdateLateShot(dt)
                             track = track, style = style, start = start,
                             snapAt = start + duration, deadline = start + windup + 0.12,
                             snapped = false,
+                            startedOffBall = not hasBall,
+                            hadBall = hasBall,
                             pingLead = AutoLineUps.GetLateShotPingLead(),
                             afterSideDash = AutoLineUps.LateLastSideDash ~= nil
                                 and now - AutoLineUps.LateLastSideDash <= 0.25,
@@ -9103,6 +9129,13 @@ function AutoLineUps.UpdateLateShot(dt)
     -- No FPS compensation. Apply the per-shot latency estimate only here.
     if now < math.max(shot.start, shot.snapAt - extraLead - (shot.pingLead or 0)) then return end
 
+    -- Evaluate range and select the closest matching lineup at the same late
+    -- timing as regular Late Snap. A ball arriving after wind-up began counts.
+    -- No selection, camera changes or position lock occur before this point.
+    if not hasBall and not AutoLineUps.IsLooseBallNear(AutoLineUps.Config.nearBallRadius or 30) then
+        AutoLineUps.SafeRestore()
+        return
+    end
     local style = AutoLineUps.LateShotStyle(shot.track) or shot.style
     local pt, cfg = AutoLineUps.GetActivePoint(style)
     if not pt or not cfg or not AutoLineUps.MatchesRequiredTool(cfg) then
@@ -9135,7 +9168,7 @@ function AutoLineUps.Execute(dt)
         return
     end
 
-    if AutoLineUps.Config.shootingMode == "On Shot (Late Snap)" then
+    if AutoLineUps.IsLateShotMode() then
         AutoLineUps.UpdateLateShot(dt)
         return
     end
@@ -9559,6 +9592,8 @@ Library:CreateDropdown(AutoLineUpsSection, {
     Options = { "Automatic Shooting", "Aim Only", "On Shot (Late Snap)" },
     Default = AutoLineUps.Config.shootingMode,
     Callback = function(v)
+        -- Accept the saved value from the previous two-mode build.
+        if v == "On Shot (Off Ball)" then v = "On Shot (Late Snap)" end
         if v ~= "Automatic Shooting" and v ~= "Aim Only" and v ~= "On Shot (Late Snap)" then return end
         if AutoLineUps.Config.shootingMode == v then return end
         AutoLineUps.Config.shootingMode = v
@@ -9691,7 +9726,8 @@ Library:CreateToggle(AutoLineUpsSection, {
     Callback = function(v)
         AutoLineUps.Config.nearBallStick = v
         AutoLineUps.NearBallBlocked = false
-        if not v and not HasBall() and AutoLineUps.CurrentPoint and not AutoLineUps.IsExecuting then
+        if not v and not AutoLineUps.IsLateShotMode() and not HasBall()
+            and AutoLineUps.CurrentPoint and not AutoLineUps.IsExecuting then
             AutoLineUps.SafeRestore()
         end
     end
