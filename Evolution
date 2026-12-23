@@ -141,6 +141,9 @@ local AzlLife = (function()
         end
         pcall(function() game:GetService("RunService"):UnbindFromRenderStep("AzlLineupCamera") end)
         pcall(function() game:GetService("RunService"):UnbindFromRenderStep("AzlTackleAim") end)
+        for _, name in ipairs({"AzlChigiriBlitzAim", "ShidouHeaderWalk", "AzlBallCamLock", "AzlBallCamTackleSnap", "AzlSaeInstaReflexAim"}) do
+            pcall(function() game:GetService("RunService"):UnbindFromRenderStep(name) end)
+        end
         pcall(function() game:GetService("ContextActionService"):UnbindAction("AzlLineupBodyShift") end)
         for _, hook in ipairs(life.Hooks) do pcall(hook) end
         for track in pairs(life.Tracks) do pcall(function() track:Stop(0); track:Destroy() end) end
@@ -193,6 +196,16 @@ local Library
 end
 Library.ConfigSystem.CurrentConfig = "azl"
 Library.ConfigSystem.AutoSave      = false
+Library.Toggles                    = {}
+do
+    local createToggle = Library.CreateToggle
+    function Library:CreateToggle(section, config)
+        local toggle = createToggle(self, section, config)
+        if type(toggle) == "table" and toggle.ConfigPath then Library.Toggles[toggle.ConfigPath] = toggle end
+        return toggle
+    end
+end
+
 
 local Players                      = game:GetService("Players")
 local RunService                   = game:GetService("RunService")
@@ -1027,7 +1040,8 @@ local function IsHioriSpecialAnimPlaying()
     return false
 end
 
-local function IsMasteryLorenzoAnimPlaying()
+local function IsMasteryLorenzoAnimPlaying(id)
+    id = id or "85862104307480"
     local char = Player.Character
     if not char then return false end
     local hum = char:FindFirstChildOfClass("Humanoid")
@@ -1045,7 +1059,7 @@ local function IsMasteryLorenzoAnimPlaying()
     for _, track in ipairs(allTracks) do
         local anim = track.Animation
         local animId = anim and tostring(anim.AnimationId) or ""
-        if animId:find("85862104307480", 1, true) or tostring(track.Name):find("85862104307480", 1, true) then
+        if animId:find(id, 1, true) or tostring(track.Name):find(id, 1, true) then
             return true
         end
     end
@@ -1269,6 +1283,7 @@ function AutoCounter.IsFakeVolleyNext()
     if AutoCounter.ActionMode == "dribble" then return false end
     if Player:GetAttribute("style") ~= "nagi" or IsSkillOnCooldown("Tspecialer") then return false end
     if AutoCounter.Priority and AutoCounter.Priority.Enabled then return AutoCounter.NextPrioritySkill("nagi") == "Tspecialer" end
+    if AutoCounter.StyleSkills.nagi ~= "Tspecialer" and not IsSkillOnCooldown("skill4") then return false end
     return not AutoCounter.PreferDribble or IsDribbleOnCooldown()
 end
 
@@ -1706,6 +1721,8 @@ end
 
 AzlLife.RegisterStop(function() if AutoCounter.Enabled or AutoCounter.enabled then AutoCounter.Stop() end end)
 function AutoCounter.Stop()
+    AutoCounter.LorenzoGeneration = (AutoCounter.LorenzoGeneration or 0) + 1
+    AutoCounter.LorenzoBusy = false
     AutoCounter.Enabled = false
 
     AutoCounter.Cleanup()
@@ -1813,6 +1830,7 @@ local SkillSwap = {
     yukimiya = { skills = { "skill4", "skill2" }, current = 1, preferred = 1 },
     karasu = { skills = { "skill1", "Tspecialer" }, current = 1, preferred = 1 },
     reo = { skills = { "skill2", "skill1" }, current = 1, preferred = 1 },
+    nagi = { skills = { "Tspecialer", "skill4" }, current = 1, preferred = 1 },
 }
 
 local GlobalFlowTracker = {
@@ -2044,13 +2062,16 @@ Library:CreateKeybind(AutoCounterSection, {
 
 AutoCounter.ActionMode = "counter"
 
-Library:CreateKeybind(AutoCounterSection, {
+AzlLife.ModeSwapKeybind = Library:CreateKeybind(AutoCounterSection, {
     Name = "Mode Swap",
     Default = Enum.KeyCode.Z,
     Mode = "Hold",
     ManualWatermark = true,
     Callback = function(active)
         if not active then return end
+        local butterflyKey, modeKey = AzlLife.ButterflyKeybind, AzlLife.ModeSwapKeybind
+        if AzlLife.ButterflyEnabled and Player:GetAttribute("style") == "shidou"
+            and butterflyKey and modeKey and butterflyKey.Key == modeKey.Key then return end
         if AutoCounter.ActionMode == "counter" then
             AutoCounter.ActionMode = "dribble"
             SafeNotify("Mode: Auto Dribble", 2)
@@ -2336,40 +2357,98 @@ do
     end)
 end
 
-function AutoCounter.GetRandomTeammate()
+function AutoCounter.GetAimedTeammate()
     local chars = Workspace:FindFirstChild("characters")
-    local myChar = chars and chars:FindFirstChild(Player.Name)
-    local myTeam = myChar and myChar:FindFirstChild("state") and myChar.state:FindFirstChild("team") and
-        myChar.state.team.Value
-    local teammates = {}
+    local me = Player.Character
+    local root = me and me:FindFirstChild("HumanoidRootPart")
+    local cam = Workspace.CurrentCamera
+    local function TeamOf(char)
+        local state = char and char:FindFirstChild("state")
+        local team = state and state:FindFirstChild("team")
+        return team and team.Value
+    end
+    local team = TeamOf(me)
+    if not chars or not root or not cam or not team or team == "" or team == "lobby" then return nil end
 
-    for _, p in ipairs(Players:GetPlayers()) do
-        if p ~= Player then
-            local char = p.Character or (chars and chars:FindFirstChild(p.Name))
-            if not char then continue end
-            local hum = char:FindFirstChildOfClass("Humanoid")
-            if hum and hum.Health <= 0 then continue end
-
-            local isTeammate = false
-            local cState = char:FindFirstChild("state")
-            local cTeam = cState and cState:FindFirstChild("team") and cState.team.Value
-
-            if myTeam and myTeam ~= "lobby" and cTeam then
-                isTeammate = (cTeam == myTeam)
-            elseif p.Team and Player.Team and Player.Team.Name ~= "lobby" then
-                isTeammate = (p.Team == Player.Team)
-            end
-
-            if isTeammate then
-                table.insert(teammates, char)
-            end
+    local flat = Vector3.new(1, 0, 1)
+    local look = cam.CFrame.LookVector * flat
+    local best, bestDot = nil, -2
+    for _, char in ipairs(chars:GetChildren()) do
+        local hrp = char ~= me and TeamOf(char) == team and char:FindFirstChild("HumanoidRootPart")
+        local offset = hrp and (hrp.Position - root.Position) * flat
+        if offset and offset.Magnitude > 1 and offset.Magnitude <= 250 then
+            local dot = look:Dot(offset.Unit)
+            if dot > bestDot then best, bestDot = char, dot end
         end
     end
+    return best
+end
 
-    if #teammates > 0 then
-        return teammates[math.random(1, #teammates)]
+function AutoCounter.LorenzoCounter()
+    if AutoCounter.LorenzoBusy then return end
+    local COUNTER_ANIM = "75087767054436"
+    local inCrash = IsMasteryLorenzoAnimPlaying()
+    local char = Player.Character
+    local generation = AutoCounter.LorenzoGeneration or 0
+    local function valid()
+        return AzlLife.Active and AutoCounter.Enabled and (AutoCounter.LorenzoGeneration or 0) == generation and Player.Character == char
+            and Player:GetAttribute("style") == "masterylorenzo" and not AutoCounter.InCutscene()
     end
-    return nil
+    local function SendUse(action)
+        if not valid() then return false end
+        local ok, result = pcall(function()
+            return NET:FireServer(buffer.fromstring(buffers["base"]), { action })
+        end)
+        return ok and result ~= false
+    end
+
+    if not valid() then return end
+    local function ZombieDribble()
+        if IsSkillOnCooldown("skill1") then return false end
+        return SendUse({"skill1"})
+    end
+
+    if IsSkillOnCooldown("skill2") and not inCrash then
+        if not ZombieDribble() then FireDribble(AutoCounter.UseDash) end
+        return
+    end
+
+    local button = FindSkillButton("skill2")
+    local label = button and button:FindFirstChild("ToolName", true)
+    local name = label and label:IsA("TextLabel") and label.Text:lower() or ""
+    local isCrash = name:find("crash", 1, true) and not name:find("counter", 1, true)
+    local teammate = isCrash and AutoCounter.GetAimedTeammate()
+
+    AutoCounter.LorenzoBusy = true
+    AzlLife.Spawn(function()
+        pcall(function()
+            if not teammate then
+                SendUse({"skill2"})
+                task.wait(0.2)
+                if valid() and not IsMasteryLorenzoAnimPlaying() and not IsMasteryLorenzoAnimPlaying(COUNTER_ANIM) then
+                    ZombieDribble()
+                end
+                return
+            end
+
+            if not inCrash then SendUse({ "skill2", teammate }) end
+            local start = os.clock()
+            while valid() and not IsMasteryLorenzoAnimPlaying() do
+                if os.clock() - start > 0.25 then return end
+                task.wait()
+            end
+            local presses, nextPress = 0, 0
+            while valid() and presses < 6 and IsMasteryLorenzoAnimPlaying() and not IsMasteryLorenzoAnimPlaying(COUNTER_ANIM) do
+                if os.clock() >= nextPress then
+                    presses = presses + 1
+                    nextPress = os.clock() + 0.1
+                    SendUse({ "skill2", teammate })
+                end
+                task.wait()
+            end
+        end)
+        if (AutoCounter.LorenzoGeneration or 0) == generation then AutoCounter.LorenzoBusy = false end
+    end)
 end
 
 function AutoCounter.PerformCounter()
@@ -2508,29 +2587,7 @@ function AutoCounter.PerformCounter()
     end
 
     if style == "masterylorenzo" then
-        if IsMasteryLorenzoAnimPlaying() then
-            FireUse("skill2")
-            pcall(function() NET:FireServer(buffer.fromstring(buffers["base"]), { { "skill2" } }) end)
-            pcall(function() NET:FireServer(buffer.fromstring(buffers["base"]), { { "skill2", true } }) end)
-            return
-        end
-
-        if IsSkillOnCooldown("skill2") then
-            FireDribble(AutoCounter.UseDash)
-            return
-        end
-
-        local teammate = AutoCounter.GetRandomTeammate()
-        if teammate then
-            pcall(function()
-                NET:FireServer(buffer.fromstring(buffers["base"]), {
-                    { "skill2", teammate }
-                })
-            end)
-            FireUse("skill2")
-        else
-            FireDribble(AutoCounter.UseDash)
-        end
+        AutoCounter.LorenzoCounter()
         return
     end
 
@@ -4655,40 +4712,46 @@ do
     local function initShotPredictor()
     local STYLES_CONFIG = {
         ["yukimiya"] = {
+            SpawnRight = 0.9029,
             UseExactPhysics = true,
             Curve = "left",
             V0 = 483.42,
             Gravity = -323.89,
             DragK = 1.9253,
-            InitialCurve = 0.2472,
-            CurveAccelAbs = 602.16,
-            CurveTimeSec = 0.6199,
-            SpawnYOffset = -0.32,
+            InitialCurve = 0.2414,
+            CurveAccelAbs = 573.6274,
+            CurveTimeSec = 0.6424,
+            SpawnYOffset = 1.18,
             DefaultShotPower = 130,
             DefaultSpeed = 1.4,
             MaxTime = 2.6,
             TailCut = 0.20,
             ElevTable = {
-                { -0.850, 0.1539 },
-                { -0.700, 0.1514 },
-                { -0.550, 0.1525 },
-                { -0.450, 0.1534 },
-                { -0.350, 0.1509 },
-                { -0.250, 0.1524 },
-                { -0.200, 0.1523 },
-                { -0.150, 0.1513 },
-                { -0.100, 0.1503 },
-                { -0.050, 0.1513 },
-                { 0.000, 0.1522 },
-                { 0.050, 0.1506 },
-                { 0.100, 0.1523 },
-                { 0.160, 0.1630 },
-                { 0.240, 0.2381 },
-                { 0.340, 0.3284 },
-                { 0.460, 0.4231 },
-                { 0.600, 0.5198 },
-                { 0.760, 0.6136 },
-                { 0.920, 0.6842 },
+                { -0.850, 0.1405 },
+                { 0.050, 0.1405 },
+                { 0.125, 0.1405 },
+                { 0.141, 0.1405 },
+                { 0.156, 0.1443 },
+                { 0.201, 0.1896 },
+                { 0.216, 0.2024 },
+                { 0.231, 0.2193 },
+                { 0.306, 0.2882 },
+                { 0.367, 0.3410 },
+                { 0.427, 0.3913 },
+                { 0.503, 0.4486 },
+                { 0.578, 0.5004 },
+                { 0.638, 0.5394 },
+                { 0.699, 0.5739 },
+                { 0.759, 0.6060 },
+                { 0.819, 0.6340 },
+                { 0.834, 0.6453 },
+                { 0.849, 0.6538 },
+                { 0.865, 0.6593 },
+                { 0.880, 0.6676 },
+                { 0.895, 0.6727 },
+                { 0.910, 0.6820 },
+                { 0.925, 0.6827 },
+                { 0.940, 0.6930 },
             },
             MinElevationY = 0.1487,
             MaxElevationY = 0.7031,
@@ -4709,7 +4772,7 @@ do
             WaveAmp = -6.0456,
             WaveOmega = 6.9603,
             WavePhase = 1.6388,
-            SpawnYOffset = -1.40,
+            SpawnYOffset = -1.4,
             SpawnForward = 6.93,
             SpawnRight = 1.08,
             DefaultShotPower = 130,
@@ -4742,40 +4805,41 @@ do
             LandingMarkerColor = Color3.fromRGB(255, 180, 40),
         },
         ["kaiser"] = {
+            SpawnRight = 0.945,
             UseExactPhysics = true,
             Curve = "left",
             V0 = 491.93,
-            Gravity = -223.92,
+            Gravity = -230.6376,
             DragK = 1.6363,
-            InitialCurve = 0.5226,
-            CurveAccelAbs = 372.5,
-            CurveTimeSec = 0.7008,
-            SpawnYOffset = -0.21,
+            InitialCurve = 0.4981,
+            CurveAccelAbs = 335.4323,
+            CurveTimeSec = 0.7394,
+            SpawnYOffset = 1.79,
             DefaultShotPower = 130,
             DefaultSpeed = 1.4,
             MaxTime = 2.6,
             TailCut = 0.20,
             ElevTable = {
-                { -0.850, 0.1202 },
-                { -0.700, 0.1170 },
-                { -0.550, 0.1122 },
-                { -0.450, 0.1094 },
-                { -0.350, 0.1074 },
-                { -0.250, 0.1045 },
-                { -0.200, 0.1052 },
-                { -0.150, 0.1028 },
-                { -0.100, 0.1027 },
-                { -0.050, 0.1027 },
-                { 0.000, 0.1016 },
-                { 0.050, 0.1008 },
-                { 0.100, 0.1016 },
-                { 0.160, 0.1581 },
-                { 0.240, 0.2356 },
-                { 0.340, 0.3226 },
-                { 0.460, 0.4197 },
-                { 0.600, 0.5171 },
-                { 0.760, 0.6080 },
-                { 0.920, 0.6820 },
+                { -0.850, 0.0820 },
+                { 0.050, 0.0820 },
+                { 0.095, 0.0825 },
+                { 0.110, 0.0915 },
+                { 0.171, 0.1562 },
+                { 0.231, 0.2163 },
+                { 0.306, 0.2852 },
+                { 0.367, 0.3375 },
+                { 0.442, 0.3986 },
+                { 0.503, 0.4438 },
+                { 0.578, 0.4956 },
+                { 0.638, 0.5331 },
+                { 0.699, 0.5678 },
+                { 0.759, 0.5995 },
+                { 0.819, 0.6289 },
+                { 0.880, 0.6538 },
+                { 0.895, 0.6619 },
+                { 0.910, 0.6634 },
+                { 0.925, 0.6727 },
+                { 0.940, 0.6772 },
             },
             MinElevationY = 0.1069,
             MaxElevationY = 0.6936,
@@ -4830,40 +4894,42 @@ do
             LandingMarkerColor = Color3.fromRGB(0, 220, 255),
         },
         ["sae"] = {
+            SpawnRight = -0.9738,
             UseExactPhysics = true,
             Curve = "right",
             V0 = 437.31,
             Gravity = -235.31,
             DragK = 1.6541,
-            InitialCurve = 0.5443,
-            CurveAccelAbs = 380.19,
-            CurveTimeSec = 0.6308,
-            SpawnYOffset = -0.74,
+            InitialCurve = 0.4982,
+            CurveAccelAbs = 302.2548,
+            CurveTimeSec = 0.7264,
+            SpawnYOffset = 0.76,
             DefaultShotPower = 130,
             DefaultSpeed = 1.4,
             MaxTime = 2.6,
             TailCut = 0.20,
             ElevTable = {
-                { -0.850, 0.1273 },
-                { -0.700, 0.1193 },
-                { -0.550, 0.1170 },
-                { -0.450, 0.1138 },
-                { -0.350, 0.1145 },
-                { -0.250, 0.1102 },
-                { -0.200, 0.1080 },
-                { -0.150, 0.1091 },
-                { -0.100, 0.1100 },
-                { -0.050, 0.1080 },
-                { 0.000, 0.1072 },
-                { 0.050, 0.1073 },
-                { 0.100, 0.1087 },
-                { 0.160, 0.1653 },
-                { 0.240, 0.2404 },
-                { 0.340, 0.3296 },
-                { 0.460, 0.4263 },
-                { 0.600, 0.5261 },
-                { 0.760, 0.6161 },
-                { 0.920, 0.6890 },
+                { -0.850, 0.0925 },
+                { 0.050, 0.0925 },
+                { 0.095, 0.0925 },
+                { 0.110, 0.1026 },
+                { 0.171, 0.1640 },
+                { 0.246, 0.2361 },
+                { 0.322, 0.3048 },
+                { 0.397, 0.3682 },
+                { 0.472, 0.4262 },
+                { 0.533, 0.4705 },
+                { 0.608, 0.5198 },
+                { 0.668, 0.5562 },
+                { 0.729, 0.5904 },
+                { 0.774, 0.6133 },
+                { 0.789, 0.6231 },
+                { 0.819, 0.6337 },
+                { 0.834, 0.6425 },
+                { 0.895, 0.6687 },
+                { 0.910, 0.6772 },
+                { 0.925, 0.6787 },
+                { 0.940, 0.6840 },
             },
             MinElevationY = 0.1411,
             MaxElevationY = 0.7166,
@@ -4897,40 +4963,52 @@ do
             LandingMarkerColor = Color3.fromRGB(0, 230, 255),
         },
         ["rin"] = {
+            SpawnRight = -0.9119,
             UseExactPhysics = true,
             Curve = "right",
             V0 = 564.59,
-            Gravity = -330.36,
+            Gravity = -320.4492,
             DragK = 1.9102,
-            InitialCurve = 0.5177,
-            CurveAccelAbs = 699.01,
-            CurveTimeSec = 0.5920,
-            SpawnYOffset = -0.72,
+            InitialCurve = 0.4995,
+            CurveAccelAbs = 639.2466,
+            CurveTimeSec = 0.6185,
+            SpawnYOffset = -0.22,
             DefaultShotPower = 130,
             DefaultSpeed = 1.4,
             MaxTime = 2.6,
             TailCut = 0.20,
             ElevTable = {
-                { -0.850, 0.2378 },
-                { -0.700, 0.2373 },
-                { -0.550, 0.2373 },
-                { -0.450, 0.2399 },
-                { -0.350, 0.2386 },
-                { -0.250, 0.2372 },
-                { -0.200, 0.2380 },
-                { -0.150, 0.2392 },
-                { -0.100, 0.2379 },
-                { -0.050, 0.2380 },
-                { 0.000, 0.2380 },
-                { 0.050, 0.2379 },
-                { 0.100, 0.2370 },
-                { 0.160, 0.2376 },
-                { 0.240, 0.2457 },
-                { 0.340, 0.3326 },
-                { 0.460, 0.4323 },
-                { 0.600, 0.5292 },
-                { 0.760, 0.6215 },
-                { 0.920, 0.6966 },
+                { -0.850, 0.2315 },
+                { 0.050, 0.2315 },
+                { 0.125, 0.2315 },
+                { 0.186, 0.2315 },
+                { 0.231, 0.2315 },
+                { 0.306, 0.2977 },
+                { 0.367, 0.3498 },
+                { 0.442, 0.4107 },
+                { 0.457, 0.4202 },
+                { 0.518, 0.4650 },
+                { 0.563, 0.4974 },
+                { 0.578, 0.5029 },
+                { 0.593, 0.5163 },
+                { 0.623, 0.5334 },
+                { 0.638, 0.5439 },
+                { 0.653, 0.5492 },
+                { 0.668, 0.5620 },
+                { 0.684, 0.5721 },
+                { 0.744, 0.6013 },
+                { 0.774, 0.6204 },
+                { 0.789, 0.6267 },
+                { 0.804, 0.6370 },
+                { 0.819, 0.6440 },
+                { 0.834, 0.6448 },
+                { 0.849, 0.6536 },
+                { 0.865, 0.6568 },
+                { 0.880, 0.6717 },
+                { 0.895, 0.6742 },
+                { 0.910, 0.6800 },
+                { 0.925, 0.6951 },
+                { 0.940, 0.7210 },
             },
             MinElevationY = 0.2358,
             MaxElevationY = 0.7084,
@@ -4942,7 +5020,7 @@ do
         },
         ["rin_trivela"] = {
             Curve = "left",
-            InitialCurve = 0.50,
+            InitialCurve = 0.5,
             CurveAccel = 0.90,
             CurvePower = 1.0,
             CurveTime = 0.5304,
@@ -4959,15 +5037,16 @@ do
             LandingMarkerColor = Color3.fromRGB(40, 210, 255),
         },
         ["karasu"] = {
+            SpawnRight = -0.9326,
             UseExactPhysics = true,
             Curve = "right",
             V0 = 410.2,
-            Gravity = -226.36,
+            Gravity = -233.1508,
             DragK = 1.6756,
-            InitialCurve = 0.5629,
-            CurveAccelAbs = 360.68,
-            CurveTimeSec = 0.646,
-            SpawnYOffset = -1.34,
+            InitialCurve = 0.4961,
+            CurveAccelAbs = 281.5244,
+            CurveTimeSec = 0.7253,
+            SpawnYOffset = -0.34,
             DefaultShotPower = 130,
             DefaultSpeed = 1.4,
             MaxTime = 2.6,
@@ -4979,16 +5058,50 @@ do
             LineColor = Color3.fromRGB(83, 76, 144),
             SecondaryColor = Color3.fromRGB(125, 115, 200),
             LandingMarkerColor = Color3.fromRGB(110, 100, 185),
+            ElevTable = {
+                { -0.850, 0.2306 },
+                { 0.050, 0.2306 },
+                { 0.125, 0.2306 },
+                { 0.186, 0.2306 },
+                { 0.216, 0.2306 },
+                { 0.231, 0.2326 },
+                { 0.306, 0.2970 },
+                { 0.367, 0.3503 },
+                { 0.382, 0.3601 },
+                { 0.397, 0.3742 },
+                { 0.472, 0.4323 },
+                { 0.533, 0.4763 },
+                { 0.563, 0.4956 },
+                { 0.578, 0.5077 },
+                { 0.593, 0.5158 },
+                { 0.623, 0.5379 },
+                { 0.638, 0.5429 },
+                { 0.653, 0.5562 },
+                { 0.684, 0.5698 },
+                { 0.699, 0.5816 },
+                { 0.714, 0.5879 },
+                { 0.729, 0.5879 },
+                { 0.744, 0.5945 },
+                { 0.759, 0.6138 },
+                { 0.819, 0.6453 },
+                { 0.834, 0.6511 },
+                { 0.849, 0.6621 },
+                { 0.880, 0.6739 },
+                { 0.910, 0.6928 },
+                { 0.925, 0.6933 },
+                { 0.940, 0.7001 },
+            },
         },
         ["barou"] = {
+            SpawnRight = -0.2873,
             UseExactPhysics = true,
             Curve = "right",
             V0 = 452.04,
             Gravity = -241.09,
             DragK = 1.6727,
-            InitialCurve = 0.154,
-            CurveAccelAbs = 224.49,
-            CurveTimeSec = 0.7042,
+            InitialCurve = 0.1487,
+            CurveAccelAbs = 211.8081,
+            CurveTimeSec = 0.7323,
             SpawnYOffset = 0.07,
             DefaultShotPower = 130,
             DefaultSpeed = 1.4,
@@ -5054,7 +5167,7 @@ do
             Gravity = -177.83,
             DragK = 1.8320,
             InitialCurve = 0,
-            CurveAccelAbs = 278.10,
+            CurveAccelAbs = 278.1,
             CurveTimeSec = 0.5746,
             SpawnYOffset = 0.83,
             DefaultShotPower = 130,
@@ -5134,6 +5247,36 @@ do
             LineColor = Color3.fromRGB(230, 235, 250),
             SecondaryColor = Color3.fromRGB(160, 185, 255),
             LandingMarkerColor = Color3.fromRGB(180, 200, 255),
+            ElevTable = {
+                { -0.850, 0.1227 },
+                { 0.130, 0.1227 },
+                { 0.150, 0.1390 },
+                { 0.170, 0.1600 },
+                { 0.190, 0.1780 },
+                { 0.210, 0.1980 },
+                { 0.240, 0.2270 },
+                { 0.270, 0.2530 },
+                { 0.300, 0.2790 },
+                { 0.330, 0.3040 },
+                { 0.360, 0.3350 },
+                { 0.390, 0.3570 },
+                { 0.420, 0.3780 },
+                { 0.450, 0.4010 },
+                { 0.480, 0.4290 },
+                { 0.510, 0.4420 },
+                { 0.540, 0.4710 },
+                { 0.580, 0.4950 },
+                { 0.620, 0.5210 },
+                { 0.660, 0.5400 },
+                { 0.700, 0.5620 },
+                { 0.740, 0.5880 },
+                { 0.780, 0.6100 },
+                { 0.820, 0.6300 },
+                { 0.850, 0.6450 },
+                { 0.880, 0.6540 },
+                { 0.910, 0.6700 },
+                { 0.940, 0.6810 },
+            },
         },
         ["otoya"] = {
             UseExactPhysics = true,
@@ -5141,12 +5284,12 @@ do
             CritShotPower = 134.04,
             Curve = nil,
             V0 = 377.16,
-            Gravity = -224.29,
+            Gravity = -231.0187,
             DragK = 1.6485,
             InitialCurve = 0.0,
             CurveAccelAbs = 0.0,
             CurveTimeSec = 0.0,
-            SpawnYOffset = -0.81,
+            SpawnYOffset = 0.69,
             DefaultShotPower = 130,
             DefaultSpeed = 1.4,
             MaxTime = 2.6,
@@ -5158,6 +5301,26 @@ do
             LineColor = Color3.fromRGB(135, 195, 124),
             SecondaryColor = Color3.fromRGB(185, 240, 170),
             LandingMarkerColor = Color3.fromRGB(120, 235, 130),
+            ElevTable = {
+                { -0.850, 0.0920 },
+                { 0.050, 0.0920 },
+                { 0.095, 0.0938 },
+                { 0.110, 0.1008 },
+                { 0.171, 0.1645 },
+                { 0.231, 0.2228 },
+                { 0.306, 0.2902 },
+                { 0.367, 0.3430 },
+                { 0.442, 0.4036 },
+                { 0.503, 0.4496 },
+                { 0.578, 0.5009 },
+                { 0.638, 0.5384 },
+                { 0.699, 0.5746 },
+                { 0.759, 0.6065 },
+                { 0.789, 0.6236 },
+                { 0.865, 0.6581 },
+                { 0.925, 0.6825 },
+                { 0.940, 0.6933 },
+            },
         },
         ["isagi"] = {
             UseExactPhysics = true,
@@ -5168,7 +5331,7 @@ do
             InitialCurve = 0.0,
             CurveAccelAbs = 0.0,
             CurveTimeSec = 0.0,
-            SpawnYOffset = 0.41,
+            SpawnYOffset = 0.91,
             DefaultShotPower = 130,
             DefaultSpeed = 1.4,
             MaxTime = 2.6,
@@ -5180,6 +5343,25 @@ do
             LineColor = Color3.fromRGB(60, 130, 255),
             SecondaryColor = Color3.fromRGB(130, 185, 255),
             LandingMarkerColor = Color3.fromRGB(80, 160, 255),
+            ElevTable = {
+                { -0.850, 0.0924 },
+                { 0.050, 0.0924 },
+                { 0.095, 0.0924 },
+                { 0.110, 0.1024 },
+                { 0.171, 0.1640 },
+                { 0.246, 0.2366 },
+                { 0.322, 0.3060 },
+                { 0.397, 0.3697 },
+                { 0.472, 0.4308 },
+                { 0.533, 0.4740 },
+                { 0.578, 0.5048 },
+                { 0.638, 0.5048 },
+                { 0.699, 0.5049 },
+                { 0.759, 0.5050 },
+                { 0.834, 0.5050 },
+                { 0.895, 0.5057 },
+                { 0.940, 0.5057 },
+            },
         },
         ["nelisagi"] = {
             UseExactPhysics = true,
@@ -5202,6 +5384,27 @@ do
             LineColor = Color3.fromRGB(0, 180, 255),
             SecondaryColor = Color3.fromRGB(110, 220, 255),
             LandingMarkerColor = Color3.fromRGB(40, 200, 255),
+            ElevTable = {
+                { -0.850, 0.0939 },
+                { 0.050, 0.0939 },
+                { 0.095, 0.0941 },
+                { 0.110, 0.1034 },
+                { 0.171, 0.1645 },
+                { 0.246, 0.2356 },
+                { 0.322, 0.3040 },
+                { 0.397, 0.3671 },
+                { 0.472, 0.4255 },
+                { 0.533, 0.4690 },
+                { 0.608, 0.5183 },
+                { 0.668, 0.5542 },
+                { 0.729, 0.5882 },
+                { 0.789, 0.6184 },
+                { 0.834, 0.6390 },
+                { 0.849, 0.6478 },
+                { 0.910, 0.6699 },
+                { 0.925, 0.6787 },
+                { 0.940, 0.6845 },
+            },
         },
         ["kunigami"] = {
             UseExactPhysics = true,
@@ -5212,7 +5415,7 @@ do
             InitialCurve = 0.0,
             CurveAccelAbs = 0.0,
             CurveTimeSec = 0.0,
-            SpawnYOffset = 0.98,
+            SpawnYOffset = 1.48,
             DefaultShotPower = 130,
             DefaultSpeed = 1.4,
             MaxTime = 2.6,
@@ -5224,6 +5427,34 @@ do
             LineColor = Color3.fromRGB(255, 125, 40),
             SecondaryColor = Color3.fromRGB(255, 180, 100),
             LandingMarkerColor = Color3.fromRGB(255, 110, 30),
+            ElevTable = {
+                { -0.850, 0.0851 },
+                { 0.050, 0.0851 },
+                { 0.095, 0.0868 },
+                { 0.110, 0.0961 },
+                { 0.125, 0.1134 },
+                { 0.141, 0.1252 },
+                { 0.156, 0.1436 },
+                { 0.201, 0.1894 },
+                { 0.216, 0.1992 },
+                { 0.231, 0.2178 },
+                { 0.306, 0.2879 },
+                { 0.367, 0.3407 },
+                { 0.442, 0.4018 },
+                { 0.503, 0.4479 },
+                { 0.548, 0.4811 },
+                { 0.623, 0.5286 },
+                { 0.684, 0.5666 },
+                { 0.714, 0.5816 },
+                { 0.729, 0.5925 },
+                { 0.759, 0.6055 },
+                { 0.834, 0.6433 },
+                { 0.849, 0.6518 },
+                { 0.895, 0.6712 },
+                { 0.910, 0.6810 },
+                { 0.925, 0.6842 },
+                { 0.940, 0.6935 },
+            },
         },
         ["chigiri"] = {
             Curve = nil,
@@ -5262,6 +5493,34 @@ do
             LineColor = Color3.fromRGB(165, 85, 255),
             SecondaryColor = Color3.fromRGB(205, 150, 255),
             LandingMarkerColor = Color3.fromRGB(180, 100, 255),
+            ElevTable = {
+                { -0.850, 0.1013 },
+                { 0.090, 0.1030 },
+                { 0.110, 0.1090 },
+                { 0.130, 0.1320 },
+                { 0.150, 0.1510 },
+                { 0.170, 0.1700 },
+                { 0.190, 0.1880 },
+                { 0.210, 0.2090 },
+                { 0.240, 0.2320 },
+                { 0.270, 0.2710 },
+                { 0.300, 0.2880 },
+                { 0.330, 0.3170 },
+                { 0.360, 0.3360 },
+                { 0.420, 0.3840 },
+                { 0.450, 0.3850 },
+                { 0.480, 0.4310 },
+                { 0.510, 0.4510 },
+                { 0.540, 0.4730 },
+                { 0.580, 0.5040 },
+                { 0.620, 0.5290 },
+                { 0.660, 0.5570 },
+                { 0.740, 0.6000 },
+                { 0.780, 0.6170 },
+                { 0.820, 0.6340 },
+                { 0.880, 0.6660 },
+                { 0.910, 0.6680 },
+            },
         },
     }
 
@@ -5281,6 +5540,11 @@ do
         UseCustomBrickColor = false,
         BrickColor = Color3.fromRGB(18, 18, 22),
         StraightLineTransparency = 0.15,
+        Barou = {
+            Lines = "Both", CurveTransparency = 0.20, Transparency = 0.45,
+            CurveConfig = table.clone(STYLES_CONFIG.barou),
+            PlainConfig = table.clone(STYLES_CONFIG.barou),
+        },
         LastUpdate = -math.huge,
         UpdateInterval = 1 / 20,
         ExactPhysics = true,
@@ -5301,6 +5565,15 @@ do
         }
     }
 
+
+    ShotPredictor.Barou.PlainConfig.Curve = nil
+    ShotPredictor.Barou.PlainConfig.InitialCurve = 0
+    ShotPredictor.Barou.PlainConfig.CurveAccelAbs = 0
+    ShotPredictor.Barou.PlainConfig.CurveTimeSec = 0
+    ShotPredictor.Barou.PlainConfig.SpawnRight = 0
+    ShotPredictor.Barou.PlainConfig.LineColor = Color3.fromRGB(255, 255, 255)
+    ShotPredictor.Barou.PlainConfig.SecondaryColor = ShotPredictor.Barou.PlainConfig.LineColor
+    ShotPredictor.Barou.PlainConfig.LandingMarkerColor = ShotPredictor.Barou.PlainConfig.LineColor
 
     local spRinKillExact = {
 
@@ -6640,6 +6913,7 @@ do
     end
     local function spHideVisuals()
         spHideScrewVisuals()
+        spHidePool(ShotPredictor.Barou.Pool, ShotPredictor.Barou.Marker)
         spHidePool(spPartPool, spLandingMarker)
         spHidePool(spStraightPool, spStraightMarker)
         spHidePool(spRinKillPool, spRinKillMarker)
@@ -6785,7 +7059,7 @@ do
         end
     end
 
-    local function spRenderPath(pointsCount, pool, marker, config, colors, isEnemy, straight, team)
+    local function spRenderPath(pointsCount, pool, marker, config, colors, isEnemy, straight, team, customTransparency)
         if pointsCount < 2 then
             spHidePool(pool, marker)
             return
@@ -6813,7 +7087,7 @@ do
         -- Keep the larger bound until drawing succeeds, so error cleanup
         -- still hides segments from a partially completed draw.
         ShotPredictor.VisibleSegments[pool] = math.max(previousCount, segCount)
-        local opacity = (straight and not highlight) and ShotPredictor.StraightLineTransparency or ShotPredictor.LineTransparency
+        local opacity = customTransparency or ((straight and not highlight) and ShotPredictor.StraightLineTransparency or ShotPredictor.LineTransparency)
         for i = 1, segCount do
             local p1 = spPointsBuffer[i]
             local p2 = spPointsBuffer[i + 1]
@@ -7025,6 +7299,7 @@ do
         spLineModel.Parent = Workspace
         spPartPool, spLandingMarker = spCreateExtraVisuals("", spStraightConfig)
         spStraightPool, spStraightMarker, spRinKillPool, spRinKillMarker = nil, nil, nil, nil
+        ShotPredictor.Barou.Pool, ShotPredictor.Barou.Marker = nil, nil
         spScrewPool, spScrewTrans = {}, {}
         spScrewBounceMarker, spScrewEndMarker, spScrewBeacon = nil, nil, nil
         spScrewVisibleCount, spScrewLastColor, spScrewMarkersVisible = 0, nil, false
@@ -7234,6 +7509,7 @@ do
             local ownBall = known and holder ~= nil and (holder == char or holder.Name == Player.Name)
             if not known then ownBall = hasBall end
             if not ownBall then
+                spHidePool(ShotPredictor.Barou.Pool, ShotPredictor.Barou.Marker)
                 spUpdateGK(updateNow, char, myTeam, map, cutscene)
                 return
             end
@@ -7262,6 +7538,7 @@ do
             and char:GetAttribute("canReuse") == "skill1" then
             local pos, vx, vz = spTrackWorldBall(updateNow)
             if pos and pos.Y >= 14 and vx * vx + vz * vz > 25 then
+                spHidePool(ShotPredictor.Barou.Pool, ShotPredictor.Barou.Marker)
                 spHidePool(spPartPool, spLandingMarker)
                 spHidePool(spStraightPool, spStraightMarker)
                 spHidePool(spRinKillPool, spRinKillMarker)
@@ -7355,13 +7632,32 @@ do
                 spPreviousFlowStyle = "rin_trivela"
             end
         end
-        local isCurve = targetConfig and targetConfig.Curve ~= nil
-        if targetConfig and (targetConfig.AlwaysShow or (isCurve and ShotPredictor.ShowCurveShots) or (not isCurve and ShotPredictor.ShowNoCurveStyles)) then
+        local isBarou = not isEnemy and targetStyleKey == "barou"
+        local barou = ShotPredictor.Barou
+        if isBarou then
+            if barou.Lines ~= "Without T" then
+                local n = spSafeRegularPath(targetChar, targetHrp, barou.CurveConfig, false)
+                spRenderPath(n, spPartPool, spLandingMarker, barou.CurveConfig, nil, false, false, myTeam, barou.CurveTransparency)
+            else
+                spHidePool(spPartPool, spLandingMarker)
+            end
+            if barou.Lines ~= "With T" then
+                if not barou.Pool then barou.Pool, barou.Marker = spCreateExtraVisuals("BarouWithoutT", barou.PlainConfig) end
+                local n = spSafeRegularPath(targetChar, targetHrp, barou.PlainConfig, false)
+                spRenderPath(n, barou.Pool, barou.Marker, barou.PlainConfig, nil, false, false, myTeam, barou.Transparency)
+            else
+                spHidePool(barou.Pool, barou.Marker)
+            end
+        else
+            spHidePool(barou.Pool, barou.Marker)
+            local isCurve = targetConfig and targetConfig.Curve ~= nil
+            if targetConfig and (targetConfig.AlwaysShow or (isCurve and ShotPredictor.ShowCurveShots) or (not isCurve and ShotPredictor.ShowNoCurveStyles)) then
             spUpdateColorGradient(targetConfig, targetStyleKey .. tostring(targetConfig))
             local pointsCount = spSafeRegularPath(targetChar, targetHrp, targetConfig, isEnemy)
             spRenderPath(pointsCount, spPartPool, spLandingMarker, targetConfig, spCachedColors, isEnemy, not isCurve, myTeam)
-        else
-            spHidePool(spPartPool, spLandingMarker)
+            else
+                spHidePool(spPartPool, spLandingMarker)
+            end
         end
 
         if spCanPredictRinKill(targetStyleKey, isEnemy) then
@@ -7495,6 +7791,28 @@ do
         Default = false,
         Callback = function(v) ShotPredictor.OnlyNearEnemyGoalBox = v end
     })
+    local barouSection = MainSection("Line Ups", "Barou Shot Lines", "right")
+    Library:CreateDropdown(barouSection, {
+        Name = "Barou Lines", Options = { "Both", "With T", "Without T" }, Default = "Both",
+        Callback = function(v) ShotPredictor.Barou.Lines = v end
+    })
+    for _, row in ipairs({
+        {"With T", "CurveConfig", "CurveTransparency"},
+        {"Without T", "PlainConfig", "Transparency"},
+    }) do
+        local label, key, transparency = row[1], row[2], row[3]
+        Library:CreateColorPicker(barouSection, {
+            Name = label .. " Color", Default = ShotPredictor.Barou[key].LineColor,
+            Callback = function(c)
+                local cfg = ShotPredictor.Barou[key]
+                cfg.LineColor, cfg.SecondaryColor, cfg.LandingMarkerColor = c, c, c
+            end
+        })
+        Library:CreateSlider(barouSection, {
+            Name = label .. " Transparency", Min = 0, Max = 100, Default = ShotPredictor.Barou[transparency] * 100,
+            Step = 5, Suffix = "%", Callback = function(v) ShotPredictor.Barou[transparency] = v / 100 end
+        })
+    end
     end
     initShotPredictor()
 end
@@ -11610,6 +11928,447 @@ do
     Library:CreateButton(section, { Name = "Test Dribble Sound", Callback = function() HitSounds.Play(HitSounds.DribbleId) end })
 end
 
+do
+    local AssetService = game:GetService("AssetService")
+    local ContentProvider = game:GetService("ContentProvider")
+    local FILE = "EvoHubAlpha/ball_skins.json"
+    local Skin = { Enabled = false, Id = "", Name = "", Mode = "Wrap", Color = Color3.new(1, 1, 1), Zoom = 1, Rotation = 0, OffsetX = 0, OffsetY = 0, Upright = false, Size = 1, RandomOnGoal = false, Saved = {
+        { name = "Squidward Miku", id = "10318883757", mode = "Photo" },
+    } }
+    local originals, photos, transparency = {}, {}, {}
+    local seen = {}
+    local nextScan = 0
+    local revision = 0
+    local conns = {}
+    local savedDropdown
+    local controls = {}
+    local SETTINGS = {
+        { key = "Mode", default = "Wrap" }, { key = "Zoom", default = 1 }, { key = "Rotation", default = 0 },
+        { key = "OffsetX", default = 0 }, { key = "OffsetY", default = 0 }, { key = "Upright", default = false },
+        { key = "Size", default = 1 },
+    }
+    local BALL_SIZE = 1.75
+    local sphereTemplate, sphereMesh
+    local sphereUVs = {}
+
+    local function RemovePhoto(ball)
+        photos[ball]:Destroy()
+        photos[ball] = nil
+        if ball.Parent and transparency[ball] ~= nil then ball.LocalTransparencyModifier = transparency[ball] end
+        transparency[ball] = nil
+    end
+
+    local function RestoreAll()
+        for ball, texture in pairs(originals) do
+            if ball.Parent then ball.TextureID = texture end
+        end
+        table.clear(originals)
+        for ball in pairs(photos) do RemovePhoto(ball) end
+    end
+
+    local function UpdateImage()
+        if not sphereMesh or not sphereTemplate then return end
+        local turn = math.rad(Skin.Rotation)
+        local cos, sin = math.cos(turn), math.sin(turn)
+        for uv, spot in pairs(sphereUVs) do
+            local x, y = spot.X * cos + spot.Y * sin, spot.Y * cos - spot.X * sin
+            sphereMesh:SetUV(uv, Vector2.new(0.5 + x / Skin.Zoom - Skin.OffsetX, 0.5 + y / Skin.Zoom + Skin.OffsetY))
+        end
+    end
+
+    local function BuildSphere()
+        local RINGS, SEGMENTS, RADIUS = 10, 32, 0.875
+        local mesh = AssetService:CreateEditableMesh()
+        if not mesh then return end
+        sphereMesh = mesh
+        local equator = {}
+        for _, side in ipairs({ 1, -1 }) do
+            local vertices, uvs = {}, {}
+            for ring = 0, RINGS do
+                vertices[ring], uvs[ring] = {}, {}
+                local angle = ring / RINGS * math.pi / 2
+                for segment = 0, SEGMENTS - 1 do
+                    local turn = segment / SEGMENTS * math.pi * 2
+                    local x, y = math.cos(turn), math.sin(turn)
+                    local vertex = ring == 0 and vertices[0][0] or ring == RINGS and equator[segment]
+                    if not vertex then
+                        vertex = mesh:AddVertex(Vector3.new(math.sin(angle) * x, math.sin(angle) * y, math.cos(angle) * side) * RADIUS)
+                        if ring == RINGS then equator[segment] = vertex end
+                    end
+                    vertices[ring][segment] = vertex
+                    local spot = Vector2.new(x * side, -y) * 0.5 * ring / RINGS
+                    local uv = mesh:AddUV(spot + Vector2.new(0.5, 0.5))
+                    uvs[ring][segment] = uv
+                    sphereUVs[uv] = spot
+                end
+            end
+            for ring = 0, RINGS - 1 do
+                for segment = 0, SEGMENTS - 1 do
+                    local after = (segment + 1) % SEGMENTS
+                    local corners = { { ring, segment }, { ring + 1, segment }, { ring + 1, after }, { ring, after } }
+                    for _, pick in ipairs(ring == 0 and { { 1, 2, 3 } } or { { 1, 2, 3 }, { 1, 3, 4 } }) do
+                        if side == -1 then pick = { pick[1], pick[3], pick[2] } end
+                        local a, b, c = corners[pick[1]], corners[pick[2]], corners[pick[3]]
+                        local face = mesh:AddTriangle(vertices[a[1]][a[2]], vertices[b[1]][b[2]], vertices[c[1]][c[2]])
+                        mesh:SetFaceUVs(face, { uvs[a[1]][a[2]], uvs[b[1]][b[2]], uvs[c[1]][c[2]] })
+                    end
+                end
+            end
+        end
+        local part = AssetService:CreateMeshPartAsync(Content.fromObject(mesh))
+        sphereMesh, sphereTemplate = mesh, part
+    end
+
+    local function CreateCover(ball)
+        local wrap = Skin.Mode == "Wrap"
+        local cover
+        if wrap then
+            cover = ball:Clone()
+            cover:ClearAllChildren()
+            cover.LocalTransparencyModifier = 0
+        else
+            cover = sphereTemplate and sphereTemplate:Clone() or AzlLife.New("Part")
+            cover.Material = Enum.Material.SmoothPlastic
+        end
+        cover.Name = "AzlBallPhoto"
+        cover.Anchored = true
+        cover.CanCollide = false
+        cover.CanQuery = false
+        cover.CanTouch = false
+        if not wrap and not sphereTemplate then
+            cover.Shape = Enum.PartType.Ball
+            for _, face in ipairs(Enum.NormalId:GetEnumItems()) do
+                local decal = AzlLife.New("Decal")
+                decal.Face = face
+                decal.Parent = cover
+            end
+        end
+        cover.Parent = Workspace.CurrentCamera
+        return cover
+    end
+
+    local function CoverCFrame(ball)
+        local lift = Vector3.new(0, (Skin.Size - 1) * BALL_SIZE / 2, 0)
+        if Skin.Mode == "Wrap" or not Skin.Upright then return ball.CFrame + lift end
+        local position = ball.Position + lift
+        return CFrame.lookAt(position, position * 2 - Workspace.CurrentCamera.CFrame.Position)
+    end
+
+    local function ShowCover(ball)
+        if not Workspace.CurrentCamera or not ball or not ball:IsA("MeshPart") then return end
+        local cover = photos[ball]
+        if cover and cover.Parent ~= Workspace.CurrentCamera then RemovePhoto(ball); cover = nil end
+        if not cover or not cover.Parent then
+            cover = CreateCover(ball)
+            photos[ball] = cover
+        end
+        cover.CFrame = CoverCFrame(ball)
+        cover.Size = (Skin.Mode == "Wrap" and ball.Size or Vector3.one * BALL_SIZE) * Skin.Size
+        cover.Transparency = ball.Transparency
+        if transparency[ball] == nil then transparency[ball] = ball.LocalTransparencyModifier end
+        ball.LocalTransparencyModifier = 1
+        if Skin.Mode == "Photo" then cover.Color = Skin.Color end
+        if cover:IsA("MeshPart") then
+            if cover.TextureID ~= Skin.Texture then cover.TextureID = Skin.Texture end
+            return
+        end
+        cover.CFrame = cover.CFrame * CFrame.Angles(0, 0, -math.rad(Skin.Rotation))
+        for _, decal in ipairs(cover:GetChildren()) do
+            decal.Texture = Skin.Texture
+            decal.Transparency = ball.Transparency
+        end
+    end
+
+    local function Paint(ball)
+        if not ball or not ball:IsA("MeshPart") or ball.TextureID == Skin.Texture then return end
+        originals[ball] = originals[ball] or ball.TextureID
+        ball.TextureID = Skin.Texture
+    end
+
+    local function PaintBalls()
+        if not Skin.Texture or not AzlLife.Active or not Skin.Enabled then return end
+        local Apply = (Skin.Mode == "Photo" or Skin.Size ~= 1) and ShowCover or Paint
+        local now = os.clock()
+        if now >= nextScan then
+            nextScan = now + 0.10
+            table.clear(seen)
+            local ball = Workspace.Terrain:FindFirstChild("Ball")
+            if ball then seen[ball] = true end
+            local chars = Workspace:FindFirstChild("characters")
+            if chars then
+                for _, char in ipairs(chars:GetChildren()) do
+                    local held = char:FindFirstChild("Ball")
+                    if held then seen[held] = true end
+                end
+            end
+            for ball in pairs(photos) do if not seen[ball] then RemovePhoto(ball) end end
+            for ball, texture in pairs(originals) do
+                if not seen[ball] then
+                    if ball.Parent then ball.TextureID = texture end
+                    originals[ball] = nil
+                end
+            end
+        end
+        for ball in pairs(seen) do if ball.Parent then Apply(ball) end end
+        for ball in pairs(originals) do
+            if not ball.Parent then originals[ball] = nil end
+        end
+        for ball in pairs(photos) do
+            if not ball.Parent then RemovePhoto(ball) end
+        end
+    end
+
+    local function ResolveTexture(id)
+        for _, url in ipairs({ "rbxassetid://" .. id, "rbxthumb://type=Asset&id=" .. id .. "&w=420&h=420" }) do
+            local label = AzlLife.New("ImageLabel")
+            label.Image = url
+            local status
+            pcall(function() ContentProvider:PreloadAsync({ label }, function(_, result) status = result end) end)
+            label:Destroy()
+            if status == Enum.AssetFetchStatus.Success then return url end
+        end
+        return nil
+    end
+
+    local function SetSkin(text)
+        revision = revision + 1
+        local token = revision
+        local id = tostring(text):match("%d+")
+        if id ~= Skin.Id then Skin.Texture = nil; RestoreAll() end
+        Skin.Id = id or ""
+        if not id then
+            RestoreAll()
+            return
+        end
+        if not Skin.Enabled then return end
+        AzlLife.Spawn(function()
+            local texture = ResolveTexture(id)
+            if not Skin.Enabled or revision ~= token or Skin.Id ~= id then return end
+            if not texture then
+                SafeNotify("This image did not load, check the ID", 3)
+                return
+            end
+            Skin.Texture = texture
+        end)
+    end
+
+    local function UseSaved(saved)
+        for _, setting in ipairs(SETTINGS) do
+            local value = saved[setting.key:lower()]
+            if value == nil then value = setting.default end
+            controls[setting.key]:SetValue(value)
+        end
+        controls.Id:SetValue(saved.id)
+    end
+
+    local function Load()
+        if not ExecutorCaps.Files or not isfile(FILE) then return end
+        local ok, data = pcall(function() return HttpService:JSONDecode(readfile(FILE)) end)
+        if ok and type(data) == "table" then Skin.Saved = data end
+    end
+
+    local function Names()
+        local names = { "None" }
+        for _, saved in ipairs(Skin.Saved) do table.insert(names, saved.name) end
+        return names
+    end
+
+    local function Find(name)
+        for index, saved in ipairs(Skin.Saved) do
+            if saved.name == name then return index, saved end
+        end
+        return nil
+    end
+
+    local function Store()
+        if ExecutorCaps.Files then
+            pcall(function()
+                if not isfolder("EvoHubAlpha") then makefolder("EvoHubAlpha") end
+                writefile(FILE, HttpService:JSONEncode(Skin.Saved))
+            end)
+        end
+        savedDropdown:Refresh(Names())
+    end
+
+    local function OnGoal()
+        if not Skin.RandomOnGoal or #Skin.Saved < 2 then return end
+        local options = {}
+        for _, saved in ipairs(Skin.Saved) do
+            if saved.id ~= Skin.Id then table.insert(options, saved) end
+        end
+        if #options > 0 then UseSaved(options[math.random(#options)]) end
+    end
+
+    Load()
+
+    local function Stop()
+        Skin.Enabled = false
+        revision = revision + 1
+        table.clear(seen)
+        nextScan = 0
+        for _, conn in ipairs(conns) do conn:Disconnect() end
+        table.clear(conns)
+        RestoreAll()
+    end
+
+    local function EnsureSphere()
+        if not Skin.Enabled or Skin.Mode ~= "Photo" then return end
+        if Skin.SphereTried then return end
+        Skin.SphereTried = true
+        AzlLife.Spawn(function()
+            local ok = pcall(BuildSphere)
+            if not ok or not sphereTemplate then
+                if sphereMesh then pcall(function() sphereMesh:Destroy() end); sphereMesh = nil end
+                return
+            end
+            if not AzlLife.Active or not Skin.Enabled then return end
+            UpdateImage()
+            RestoreAll()
+        end)
+    end
+
+    local function Start()
+        if Skin.Enabled then return end
+        Skin.Enabled = true
+        SetSkin(Skin.Id)
+        table.insert(conns, AzlLife.Connect(RunService.PreRender, PaintBalls))
+        local folder = ReplicatedStorage:FindFirstChild("workspace")
+        for _, name in ipairs({ "Ascore", "Bscore" }) do
+            local score = folder and folder:FindFirstChild(name)
+            if score then
+                local last = score.Value
+                table.insert(conns, AzlLife.Connect(score.Changed, function(value)
+                    if value > last then OnGoal() end
+                    last = value
+                end))
+            end
+        end
+        EnsureSphere()
+    end
+
+    AzlLife.RegisterStop(function()
+        Stop()
+        if sphereTemplate then pcall(function() sphereTemplate:Destroy() end) end
+        if sphereMesh then pcall(function() sphereMesh:Destroy() end) end
+    end)
+    local section = MainSection("Utility", "Ball Skin", "right")
+    Library:CreateToggle(section, {
+        Name = "Ball Skin",
+        Default = false,
+        Callback = function(v) if v then Start() else Stop() end end
+    })
+    controls.Id = Library:CreateInput(section, {
+        Name = "Image ID",
+        Default = "",
+        Placeholder = "Image or decal ID",
+        Callback = SetSkin
+    })
+    controls.Mode = Library:CreateDropdown(section, {
+        Name = "Skin Mode",
+        Options = { "Wrap", "Photo" },
+        Default = "Wrap",
+        Callback = function(v)
+            if v == Skin.Mode then return end
+            Skin.Mode = v
+            RestoreAll()
+            EnsureSphere()
+        end
+    })
+    Library:CreateColorPicker(section, {
+        Name = "Photo Ball Color",
+        Default = Skin.Color,
+        Callback = function(v) Skin.Color = v end
+    })
+    controls.Upright = Library:CreateToggle(section, {
+        Name = "Photo Always Upright",
+        Default = false,
+        Callback = function(v) Skin.Upright = v end
+    })
+    for _, option in ipairs({
+        { key = "Zoom", name = "Photo Zoom", min = 1, max = 2, default = 1, step = 0.05 },
+        { key = "Rotation", name = "Photo Rotation", min = 0, max = 360, default = 0, step = 5, suffix = " deg" },
+        { key = "OffsetX", name = "Photo Move Right", min = -0.5, max = 0.5, default = 0, step = 0.01 },
+        { key = "OffsetY", name = "Photo Move Up", min = -0.5, max = 0.5, default = 0, step = 0.01 },
+    }) do
+        controls[option.key] = Library:CreateSlider(section, {
+            Name = option.name,
+            Min = option.min,
+            Max = option.max,
+            Default = option.default,
+            Step = option.step,
+            Suffix = option.suffix or "",
+            Callback = function(v)
+                Skin[option.key] = v
+                UpdateImage()
+            end
+        })
+    end
+    controls.Size = Library:CreateSlider(section, {
+        Name = "Ball Size",
+        Min = 0.5,
+        Max = 3,
+        Default = 1,
+        Step = 0.1,
+        Suffix = "x",
+        Callback = function(v)
+            local changed = (v == 1) ~= (Skin.Size == 1)
+            Skin.Size = v
+            if changed and Skin.Mode == "Wrap" then RestoreAll() end
+        end
+    })
+    savedDropdown = Library:CreateDropdown(section, {
+        Name = "Saved Skins",
+        Options = Names(),
+        Default = "None",
+        Callback = function(name)
+            local _, saved = Find(name)
+            Skin.Selected = saved and name or nil
+            if saved and Library.HubReady then UseSaved(saved) end
+        end
+    })
+    Library:CreateInput(section, {
+        Name = "Skin Name",
+        Default = "",
+        Placeholder = "Name to save",
+        Callback = function(text) Skin.Name = text end
+    })
+    Library:CreateButton(section, {
+        Name = "Save Skin",
+        Callback = function()
+            if Skin.Id == "" or Skin.Name == "" or Skin.Name == "None" then
+                SafeNotify("Set an image ID and a name first", 3)
+                return
+            end
+            local index = Find(Skin.Name) or #Skin.Saved + 1
+            local saved = { name = Skin.Name, id = Skin.Id }
+            for _, setting in ipairs(SETTINGS) do saved[setting.key:lower()] = Skin[setting.key] end
+            Skin.Saved[index] = saved
+            Store()
+            SafeNotify("Saved " .. Skin.Name, 3)
+        end
+    })
+    Library:CreateButton(section, {
+        Name = "Delete Selected Skin",
+        Callback = function()
+            local index = Skin.Selected and Find(Skin.Selected)
+            if not index then
+                SafeNotify("Pick a saved skin first", 3)
+                return
+            end
+            table.remove(Skin.Saved, index)
+            SafeNotify("Deleted " .. Skin.Selected, 3)
+            Skin.Selected = nil
+            Store()
+        end
+    })
+    Library:CreateToggle(section, {
+        Name = "Random Skin On Goal",
+        Default = false,
+        Callback = function(v) Skin.RandomOnGoal = v end
+    })
+end
+
+
 local NameProtectSection = MainSection("Utility", "Name Protect", "right")
 
 NameProtect = {
@@ -13971,7 +14730,6 @@ do
         })
     end
     do
-        local ContextActionService = game:GetService("ContextActionService")
         local KICKS = {
             { name = "Normal Kick", id = "76587445975710", start = 0, hit = 0.1, length = 0.45 },
             { name = "Reo Kick", id = "134863380583003", start = 4.2, hit = 0.2, length = 0.5 },
@@ -13979,7 +14737,7 @@ do
             { name = "Air Formless", id = "74104155807630", start = 0.72, hit = 0.2, length = 0.5 },
             { name = "Nel Volley", id = "128651475917368", start = 0.3, hit = 0.2, length = 0.5 },
         }
-        local Butterfly = { Enabled = false, Generation = 0, Executing = false, Kick = KICKS[1], Power = 27, BallHeight = 12, JumpDelay = 0.02 }
+        local Butterfly = { Enabled = false, Generation = 0, Executing = false, Kick = KICKS[1], Power = 27, Forward = 20, AnyHeight = false, BallHeight = 12, JumpDelay = 0.02 }
         local FOLLOW_THROUGH = 0.2
         local function SendUse(action)
             return NET:FireServer(buffer.fromstring(buffers["base"]), { action }) ~= false
@@ -14026,7 +14784,9 @@ do
         local function WaitForBall(hrp, kickedAt, char, token)
             local start, top = os.clock(), 0
             while os.clock() - start <= 1 and valid(char, token) do
-                local height = BallHeight(hrp) or 0
+                local height = BallHeight(hrp)
+                if not height and top > 0 and kickedAt == 0 then return false end
+                height = height or 0
                 top = math.max(top, height)
                 local falling = top >= 4 and height < top - 0.5
                 if (height >= Butterfly.BallHeight or falling) and os.clock() - kickedAt >= FOLLOW_THROUGH then return true end
@@ -14043,17 +14803,18 @@ do
                 task.wait(Butterfly.Kick.hit)
                 if not valid(char, token) or not HasBall() then return end
                 local look = hrp.CFrame.LookVector
-                SendUse({ "kick", Butterfly.Power, false, Vector3.new(look.X * 1.25, 50, look.Z * 1.25).Unit })
+                SendUse({ "kick", Butterfly.Power, false, Vector3.new(look.X * Butterfly.Forward, 50, look.Z * Butterfly.Forward).Unit })
                 kickedAt = os.clock()
             end
-            if not WaitForBall(hrp, kickedAt, char, token) then
+            local skipWait = kickedAt == 0 and Butterfly.AnyHeight
+            if not skipWait and not WaitForBall(hrp, kickedAt, char, token) then
                 if not valid(char, token) then return end
                 SafeNotify("Butterfly: the ball did not go up", 2)
                 return
             end
             if not valid(char, token) or not hum.Parent then return end
             if hum.FloorMaterial == Enum.Material.Air then
-                SafeNotify("Butterfly: use 3 on the ground", 2)
+                SafeNotify("Butterfly: use it on the ground", 2)
                 return
             end
             if track then track:Stop(0.1) end
@@ -14067,31 +14828,33 @@ do
             SendUse({ "skill1", MoveDirection(hrp, hum), true })
         end
 
-        local function CanExecute(hrp)
-            if Player:GetAttribute("style") ~= "shidou" or IsSkillOnCooldown("skill3") then return false end
-            if HasBall() then return true end
-            local ball = Workspace.Terrain:FindFirstChild("Ball")
-            return ball ~= nil and (ball.Position - hrp.Position).Magnitude <= 60
-                and ball.Position.Y - hrp.Position.Y >= Butterfly.BallHeight
-        end
-
-        local function OnSkillKey(_, state)
-            if not Butterfly.Enabled or state ~= Enum.UserInputState.Begin or UserInputService:GetFocusedTextBox()
-                or AutoCounter.InCutscene() then
-                return Enum.ContextActionResult.Pass
-            end
-            if Butterfly.Executing then return Enum.ContextActionResult.Sink end
+        local function Trigger()
+            if not AzlLife.Active or not Butterfly.Enabled or Player:GetAttribute("style") ~= "shidou"
+                or AutoCounter.InCutscene() or IsSkillOnCooldown("skill3") then return false end
+            if Butterfly.Executing then return true end
             local char = Player.Character
             local hum = char and char:FindFirstChildOfClass("Humanoid")
             local hrp = char and char:FindFirstChild("HumanoidRootPart")
-            if not hum or not hrp or not CanExecute(hrp) then return Enum.ContextActionResult.Pass end
+            if not hum or not hrp then return false end
             Butterfly.Executing = true
             local token = Butterfly.Generation
             AzlLife.Spawn(function()
                 pcall(Execute, hrp, hum, char, token)
                 if Butterfly.Generation == token then Butterfly.Executing = false end
             end)
-            return Enum.ContextActionResult.Sink
+            return true
+        end
+
+        local function UpdateMobileButton()
+            local wanted = AzlLife.Active and IS_MOBILE and Butterfly.Enabled and Player:GetAttribute("style") == "shidou"
+            if wanted and not Butterfly.MobileButton then
+                Butterfly.MobileButton = CreateMobileButton("Butterfly", UDim2.new(0.52, 0, 0.5, 0), function()
+                    if not Trigger() then SafeNotify("Butterfly: skill 3 is not ready", 2) end
+                end)
+            elseif not wanted and Butterfly.MobileButton then
+                Butterfly.MobileButton.Destroy()
+                Butterfly.MobileButton = nil
+            end
         end
 
         local section = Library:CreateSection(ShidouCat, "Butterfly Macro", "right")
@@ -14099,24 +14862,45 @@ do
         for i, kick in ipairs(KICKS) do names[i] = kick.name end
 
         Library:CreateToggle(section, {
-            Name = "Butterfly Macro (3)",
+            Name = "Butterfly Macro",
             Default = false,
             Callback = function(v)
                 Butterfly.Generation = Butterfly.Generation + 1
                 Butterfly.Executing = false
                 Butterfly.Enabled = v == true
-                if v then
-                    ContextActionService:BindActionAtPriority("AzlButterflyMacro", OnSkillKey, false, 3000, Enum.KeyCode.Three)
-                else
-                    ContextActionService:UnbindAction("AzlButterflyMacro")
-                end
+                AzlLife.ButterflyEnabled = Butterfly.Enabled
+                UpdateMobileButton()
             end
         })
+        AzlLife.Connect(Player:GetAttributeChangedSignal("style"), function()
+            Butterfly.Generation = Butterfly.Generation + 1
+            Butterfly.Executing = false
+            UpdateMobileButton()
+        end)
+        if not IS_MOBILE then
+            AzlLife.ButterflyKeybind = Library:CreateKeybind(section, {
+                Name = "Butterfly Macro Key", Default = Enum.KeyCode.Z, Mode = "Hold", ManualWatermark = true,
+                Callback = function(active)
+                    if active and Butterfly.Enabled and Player:GetAttribute("style") == "shidou" then
+                        if not Trigger() then SafeNotify("Butterfly: skill 3 is not ready", 2) end
+                    end
+                end
+            })
+        end
         AzlLife.RegisterStop(function()
             Butterfly.Enabled = false
+            AzlLife.ButterflyEnabled = false
             Butterfly.Generation = Butterfly.Generation + 1
-            ContextActionService:UnbindAction("AzlButterflyMacro")
+            UpdateMobileButton()
         end)
+        Library:CreateDropdown(section, {
+            Name = "Without The Ball", Options = { "Wait For Height", "Any Height" },
+            Default = "Wait For Height", Callback = function(v) Butterfly.AnyHeight = v == "Any Height" end
+        })
+        Library:CreateSlider(section, {
+            Name = "Butterfly Forward", Min = 0, Max = 20, Default = 20, Step = 0.05,
+            Callback = function(v) Butterfly.Forward = v end
+        })
         Library:CreateDropdown(section, {
             Name = "Kick Animation",
             Options = names,
@@ -14746,7 +15530,7 @@ do
                 if hum then hum.AutoRotate = false end
                 if cam then cam.CameraType = Enum.CameraType.Scriptable end
                 holdConn = AzlLife.Connect(RunService.RenderStepped, function()
-                    if not holdActive or not hrp or not hrp.Parent then return end
+                    if not holdActive or Player:GetAttribute("style") ~= "yukimiya" or not hrp or not hrp.Parent then return end
                     local pos = hrp.Position
                     local baseCF = CFrame.lookAt(pos, pos + fwdXZ)
                     local rotCF = baseCF * CFrame.Angles(0, holdYaw, 0)
@@ -14761,7 +15545,7 @@ do
             end
 
             for i, dirName in ipairs(dirs) do
-                if not YukiChain.Enabled or Player.Character ~= char or not hrp or not hrp.Parent or not ycHasBall(char) then break end
+                if not YukiChain.Enabled or Player.Character ~= char or Player:GetAttribute("style") ~= "yukimiya" or not hrp or not hrp.Parent or not ycHasBall(char) then break end
                 local beforeAnim = animCount
 
                 if YukiChain.AllForward then
@@ -14773,6 +15557,7 @@ do
                     ycSendClientCF(lastRotLook, lastCamCF)
                 end
 
+                if not YukiChain.Enabled or Player.Character ~= char or Player:GetAttribute("style") ~= "yukimiya" then break end
                 local isLeft = (dirName == "Left")
                 pcall(function()
                     NET:FireServer(buffer.fromstring(buffers["base"]), { { "skill3", isLeft, dirName, ycDirVec(dirName) } })
@@ -20483,6 +21268,336 @@ if Library.CreateKeybinds then
     pcall(function() Library:CreateKeybinds() end)
 end
 
+do
+local KeybindUtil = { ToggleCache = {} }
+
+function KeybindUtil.Normalize(s)
+    return (tostring(s or ""):lower():gsub("[%s_]", ""))
+end
+
+function KeybindUtil.Matches(category, style)
+    local cat, st = KeybindUtil.Normalize(category), KeybindUtil.Normalize(style)
+    if cat == "basemoves" then return true end
+    if st == "masterylorenzo" then st = "donlorenzo" end
+    if st == "" then return false end
+    return cat == st or st == "mastery" .. cat
+end
+
+function KeybindUtil.DisplayName(path, name)
+    local shown = (tostring(name or ""):gsub("^Instant ", "Insta "):gsub(" Keybind$", ""):gsub(" Key$", ""))
+    if shown == "Keybind" or shown == "Key" or shown == "" then
+        shown = path:match("^Player_[^_]+_([^_]+)_") or shown
+    end
+    return shown
+end
+
+function KeybindUtil.FindToggle(path)
+    local cached = KeybindUtil.ToggleCache[path]
+    if cached ~= nil then return cached or nil end
+    local toggles = Library.Toggles or {}
+    local found = toggles[(path:gsub(" Keybind$", ""):gsub(" Key$", ""))] or toggles[path]
+    if not found then
+        local prefix = path:match("^(.+)_[^_]+$") or path:match("^(Player_[^_]+_[^_]+)_") or ""
+        found = toggles[prefix .. "_Enable"]
+    end
+    if found then KeybindUtil.ToggleCache[path] = found end
+    return found
+end
+
+if not IS_MOBILE then
+    local FILE = "EvoHubAlpha/keybind_menu.json"
+    local GREEN = Color3.fromRGB(120, 220, 140)
+    local ORANGE, WHITE, GRAY = Color3.fromRGB(255, 170, 60), Color3.fromRGB(225, 225, 230), Color3.fromRGB(130, 130, 140)
+    local UI_KEY = "Misc_Settings_UI Settings_UI Toggle Key"
+    local LABELS = {
+        ["Main_Main_Auto Line Ups_Hold Key"] = "Line Up Hold",
+        ["Main_Main_Fast Auto-Pickup_Keybind"] = "Pickup Hold",
+    }
+    local NEEDS = {
+        ["Main_Main_Auto Line Ups_Hold Key"] = "Main_Main_Auto Line Ups_Hold Key To Use",
+        ["Main_Main_Fast Auto-Pickup_Keybind"] = "Main_Main_Fast Auto-Pickup_Hold Key",
+    }
+
+    local SKILL_SWAP = "Main_Main_Auto Counter_Skill Swap"
+    local AIR_DRIBBLE = "Main_Main_Air Dribble_Air Dribble"
+
+    local elements = Library.ConfigSystem.Elements
+    local showAll = false
+    local cleared, shown, shownByDefault = {}, {}, {}
+    for path, el in pairs(elements) do
+        if type(el) == "table" and el.SetKey then shownByDefault[path] = not el.ManualWatermark end
+    end
+
+    local function KeyName(el)
+        return el.Key and (el.Key.Name:gsub("MouseButton", "M")) or "None"
+    end
+
+    local function FindToggle(path)
+        if path == UI_KEY then return nil end
+        if NEEDS[path] then return elements[NEEDS[path]] end
+        return KeybindUtil.FindToggle(path)
+    end
+
+    local function IsOn(path)
+        local toggle = FindToggle(path)
+        if toggle then return toggle.Value == true end
+        return path ~= SKILL_SWAP
+    end
+
+    local function IsShown(path)
+        if shown[path] ~= nil then return shown[path] end
+        if not path:match("^Player_") then return shownByDefault[path] == true end
+        local toggle = FindToggle(path)
+        if toggle then return toggle.Value == true end
+        local el = elements[path]
+        return el.Mode ~= "Toggle" or el.Active == true
+    end
+
+    local function Collect()
+        local style = Player:GetAttribute("style")
+        local general, mine, styleName = {}, {}, nil
+        for path, el in pairs(elements) do
+            if type(el) == "table" and el.SetKey and el.Mode then
+                local category = path:match("^Player_([^_]+)_")
+                if category and category ~= "Base Moves" and KeybindUtil.Matches(category, style) then styleName = category end
+                local entry = { path = path, el = el, label = LABELS[path] or KeybindUtil.DisplayName(path, el.Name) }
+                entry.on, entry.shown = IsOn(path), IsShown(path)
+                entry.general = not category or category == "Base Moves"
+                if not (showAll or shown[path] or entry.on) then
+                    continue
+                elseif entry.general then
+                    table.insert(general, entry)
+                elseif showAll or KeybindUtil.Matches(category, style) then
+                    table.insert(mine, entry)
+                end
+            end
+        end
+        local byKey = {}
+        for _, list in ipairs({ general, mine }) do
+            table.sort(list, function(a, b) return a.label < b.label end)
+            for _, entry in ipairs(list) do
+                local key = entry.el.Key
+                if key then
+                    byKey[key] = byKey[key] or {}
+                    table.insert(byKey[key], entry)
+                end
+            end
+        end
+        for _, group in pairs(byKey) do
+            for _, entry in ipairs(group) do
+                local others = {}
+                for _, other in ipairs(group) do
+                    if other ~= entry then table.insert(others, other.label) end
+                end
+                if #others > 0 then entry.same = table.concat(others, ", ") end
+            end
+        end
+        return general, mine, styleName
+    end
+
+    local function Save()
+        if not ExecutorCaps.Files then return end
+        pcall(function()
+            if not isfolder("EvoHubAlpha") then makefolder("EvoHubAlpha") end
+            writefile(FILE, HttpService:JSONEncode({ cleared = cleared, shown = shown }))
+        end)
+    end
+
+    local function StopEditing()
+        for _, el in pairs(elements) do
+            if type(el) == "table" and el.Editing then
+                el.Editing = false
+                el:SetKey(el.Key)
+            end
+        end
+    end
+
+    local function Release(el)
+        if not el.Active then return end
+        el:SetActive(false)
+        el.Callback(false)
+    end
+
+    local rowConnections = {}
+    local function MakeButton(parent, text, x, width, color, onClick)
+        local button = AzlLife.New("TextButton")
+        button.Position = UDim2.fromOffset(x, 22)
+        button.Size = UDim2.fromOffset(width, 18)
+        button.BackgroundColor3 = Color3.fromRGB(28, 28, 33)
+        button.BorderSizePixel = 0
+        button.Font = Enum.Font.SourceSans
+        button.TextSize = 13
+        button.TextTruncate = Enum.TextTruncate.AtEnd
+        button.TextColor3 = color
+        button.Text = text
+        button.Parent = parent
+        local corner = AzlLife.New("UICorner")
+        corner.CornerRadius = UDim.new(0, 3)
+        corner.Parent = button
+        table.insert(rowConnections, AzlLife.Connect(button.MouseButton1Click, onClick))
+        return button
+    end
+
+    local function MakeText(parent, text, y, size, color)
+        local label = AzlLife.New("TextLabel")
+        label.BackgroundTransparency = 1
+        label.Position = UDim2.fromOffset(0, y)
+        label.Size = UDim2.new(1, -140, 0, 20)
+        label.Font = Enum.Font.SourceSans
+        label.TextSize = size
+        label.TextXAlignment = Enum.TextXAlignment.Left
+        label.TextTruncate = Enum.TextTruncate.AtEnd
+        label.TextColor3 = color
+        label.Text = text
+        label.Parent = parent
+        return label
+    end
+
+    local function AddRow(section, entry)
+        local el, path = entry.el, entry.path
+        local row = AzlLife.New("Frame")
+        row.BackgroundTransparency = 1
+        row.Size = UDim2.new(1, 0, 0, entry.same and 62 or 44)
+        MakeText(row, entry.label, 1, 14, entry.on and WHITE or GRAY).Size = UDim2.new(1, -44, 0, 20)
+        if entry.same then
+            MakeText(row, "Same key as " .. entry.same, 42, 12, ORANGE).Size = UDim2.new(1, 0, 0, 18)
+        end
+        local toggle = FindToggle(path)
+        if toggle then
+            local switch = MakeButton(row, entry.on and "ON" or "OFF", 0, 38, entry.on and GREEN or GRAY, function()
+                local on = not toggle.Value
+                toggle:SetValue(on)
+                if entry.general and el.Mode == "Toggle" and path ~= AIR_DRIBBLE then el:SetActive(on) end
+            end)
+            switch.AnchorPoint = Vector2.new(1, 0)
+            switch.Position = UDim2.new(1, 0, 0, 2)
+        end
+        MakeButton(row, el.Editing and "..." or KeyName(el), 0, 66, (el.Editing or entry.same) and ORANGE or WHITE, function()
+            local editing = el.Editing
+            StopEditing()
+            el.Editing = not editing
+        end)
+        MakeButton(row, el.Mode, 70, 46, GRAY, function()
+            Release(el)
+            el.Mode = el.Mode == "Hold" and "Toggle" or "Hold"
+            el:SetKey(el.Key)
+        end)
+        MakeButton(row, entry.shown and "Shown" or "Hidden", 120, 50, entry.shown and WHITE or GRAY, function()
+            shown[path] = not IsShown(path)
+            Save()
+        end)
+        if path ~= UI_KEY then
+            MakeButton(row, "X", 174, 18, GRAY, function()
+                StopEditing()
+                if el.Mode == "Hold" then Release(el) end
+                cleared[path] = true
+                el:SetKey(nil)
+                Save()
+            end)
+        end
+        row.Parent = section.Container
+        return row
+    end
+
+    local category = Window:CreateCategory(MiscTab, "Keybinds")
+    local optionsSection = Library:CreateSection(category, "Keybind List", "left")
+    Library:CreateLabel(optionsSection, "Click a key to change it. X removes it.")
+    Library:CreateLabel(optionsSection, "Shown / Hidden: the keybinds window.")
+    Library:CreateToggle(optionsSection, {
+        Name = "Show All Keybinds",
+        Default = false,
+        Callback = function(v) showAll = v end
+    })
+    local generalSection = Library:CreateSection(category, "All Styles", "left")
+    local styleSection = Library:CreateSection(category, "Your Style", "right")
+    local rows, lastSignature = {}, nil
+
+    local function Signature(...)
+        local parts = {}
+        for _, list in ipairs({ ... }) do
+            for _, entry in ipairs(list) do
+                local el = entry.el
+                table.insert(parts, table.concat({ entry.path, KeyName(el), el.Mode, tostring(el.Editing), tostring(entry.on), tostring(entry.shown), tostring(entry.same) }, ","))
+            end
+        end
+        return tostring(Player:GetAttribute("style")) .. table.concat(parts, "|")
+    end
+
+    local function Draw(general, mine, styleName)
+        for _, conn in ipairs(rowConnections) do conn:Disconnect() end
+        table.clear(rowConnections)
+        for _, row in ipairs(rows) do pcall(function() row:Destroy() end) end
+        rows = {}
+        pcall(function() styleSection.Frame.Header.Text = styleName or "Your Style" end)
+        for _, entry in ipairs(general) do table.insert(rows, AddRow(generalSection, entry)) end
+        for _, entry in ipairs(mine) do table.insert(rows, AddRow(styleSection, entry)) end
+        if #mine == 0 then table.insert(rows, Library:CreateLabel(styleSection, "This style has no keybinds")) end
+    end
+
+    local windowState = {}
+
+    local function UpdateWindow()
+        local list = Library.KeybindsWindow
+        if not list or not list.RemoveKeybind then return end
+        local style = Player:GetAttribute("style")
+        for path, el in pairs(elements) do
+            if type(el) == "table" and el.SetKey and el.Mode then
+                local category = path:match("^Player_([^_]+)_")
+                local label = category and KeybindUtil.DisplayName(path, el.Name) or el.Name
+                local visible = el.Key and (not category or KeybindUtil.Matches(category, style)) and IsShown(path)
+                local state = visible and KeyName(el) .. tostring(el.Active) or "hidden"
+                if windowState[path] ~= state then
+                    windowState[path] = state
+                    el.ManualWatermark = true
+                    if el.Name ~= label then list:RemoveKeybind(el.Name) end
+                    if visible then
+                        list:UpdateKeybind(label, KeyName(el), el.Active)
+                    else
+                        list:RemoveKeybind(label)
+                    end
+                end
+            end
+        end
+    end
+
+    function AzlLife.StartKeybindMenu()
+        if ExecutorCaps.Files and isfile(FILE) then
+            local ok, data = pcall(function() return HttpService:JSONDecode(readfile(FILE)) end)
+            if ok and type(data) == "table" then
+                cleared = type(data.cleared) == "table" and data.cleared or {}
+                shown = type(data.shown) == "table" and data.shown or {}
+            end
+        end
+        for path in pairs(cleared) do
+            if elements[path] and elements[path].SetKey then elements[path]:SetKey(nil) end
+        end
+        AzlLife.Spawn(function()
+            while AzlLife.Active do
+                for path in pairs(cleared) do
+                    if elements[path] and elements[path].Key then
+                        cleared[path] = nil
+                        Save()
+                    end
+                end
+                pcall(UpdateWindow)
+                if Window.CurrentCategory == category then
+                    local general, mine, styleName = Collect()
+                    local signature = Signature(general, mine)
+                    if signature ~= lastSignature then
+                        lastSignature = signature
+                        Draw(general, mine, styleName)
+                    end
+                end
+                task.wait(0.15)
+            end
+        end)
+    end
+end
+
+
+end
+
+
 AzlLife.Spawn(function()
     task.wait(1.2)
     if Window and Window.Watermark and Window.Watermark.SetVisible then
@@ -20497,6 +21612,11 @@ end)
 
 if ExecutorCaps.Files then Library.ConfigSystem.Load("azl") end
 Library.ConfigSystem.AutoSave = ExecutorCaps.Files
+Library.HubReady = true
+if AzlLife.StartKeybindMenu then
+    local ok, err = pcall(AzlLife.StartKeybindMenu)
+    if not ok then warn("[Azl Keybinds] " .. tostring(err)) end
+end
 
 AzlLife.Spawn(function()
     task.wait(0.5)
