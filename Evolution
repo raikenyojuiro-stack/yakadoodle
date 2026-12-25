@@ -185,7 +185,15 @@ if not AzlLife then return end
 local Library
  do
     local ok, result = pcall(function()
-        return AzlLife.LoadUI(game:HttpGet("https://evohub.asia/files/updatedui.lua", true))
+        local source, err
+        for attempt = 1, 5 do
+            local fetched, body = pcall(function() return game:HttpGet("https://evohub.asia/files/updatedui.lua", true) end)
+            if fetched and type(body) == "string" and #body > 100 then source = body; break end
+            err = body
+            if attempt < 5 then task.wait(attempt) end
+        end
+        if not source then error("Menu download failed: " .. tostring(err)) end
+        return AzlLife.LoadUI(source)
     end)
     if not ok then
         AzlLife.Unload()
@@ -240,6 +248,17 @@ local ExecutorCaps = {
         and ExecutorName:lower():find("solara", 1, true) == nil,
 }
 
+function AzlLife.PaintMobileButton(frame)
+    if not frame or not frame.Parent then return end
+    local t=AzlLife.MobileTransparency or 0.25
+    frame.BackgroundTransparency=t
+    if frame:IsA("TextButton") then frame.TextTransparency=math.max(0,(t-0.25)*0.8) end
+    for _, ch in ipairs(frame:GetChildren()) do
+        if ch:IsA("UIStroke") then ch.Transparency=math.clamp(t+0.1,0,1)
+        elseif ch:IsA("TextButton") or ch:IsA("TextLabel") then ch.TextTransparency=math.max(0,(t-0.25)*0.8) end
+    end
+end
+
 local function CreateMobileButton(name, position, onPress, onRelease, mode)
     if not IS_MOBILE then return nil end
 
@@ -276,6 +295,7 @@ local function CreateMobileButton(name, position, onPress, onRelease, mode)
     stroke.Thickness = 2
     stroke.Transparency = 0.5
     stroke.Parent = btn
+    AzlLife.PaintMobileButton(btn)
 
     local trackedInput = nil
     local dragStart = nil
@@ -413,7 +433,7 @@ do
 local MainCat, MainGroups
 if AzlLife.NewUI then
     MainGroups = {}
-    for _, group in ipairs({ "Counter", "Line Ups", "Steal & Ball", "Utility" }) do
+    for _, group in ipairs({ "Shots", "Line Ups", "Counter", "Ball", "Helpers", "Extras" }) do
         local cat = Window:CreateCategory(MainTab, group)
         cat.Name = "Main"
         MainGroups[group] = cat
@@ -434,8 +454,141 @@ local NEW_UI_SIDE = {
 
 MainSection = function(group, name, side)
     if not AzlLife.NewUI then return Library:CreateSection(MainCat, name, side) end
-    return Library:CreateSection(MainGroups[group], name, NEW_UI_SIDE[name] or side)
+    local topic = ({["Shot Predictor"]="Shots", ["Barou Shot Lines"]="Shots", ["Auto Position"]="Helpers",
+        ["No Cutscene"]="Helpers", ["Auto QTE"]="Helpers", ["Legit No Stun"]="Helpers", ["Mobile Keyboard"]="Helpers",
+        ["Steal & Ball"]="Ball", ["Utility"]="Extras"})[name] or ({["Steal & Ball"]="Ball",["Utility"]="Extras"})[group] or group
+    return Library:CreateSection(MainGroups[topic] or MainGroups.Extras, name, NEW_UI_SIDE[name] or side)
 end
+end
+do
+local Menu = {On={}, Rules={}, Boxes={}, Places={}}
+AzlLife.Menu = Menu
+Menu.OneSwitch = {}
+for _, name in ipairs({
+    "Shot Predictor", "Auto Line Ups", "LineUp Creator", "Auto Counter", "Counter Priority", "Air Dribble",
+    "Prefer Air Dribble", "Fast Auto-Pickup", "Ball Magnet", "Auto Variant Steal", "Off Ball Awk", "Auto Position", "Ball Skin",
+    "Name Protect", "Lag Fix", "Lag Fix Extra", "Style Indicator", "Auto MOVE IT", "Auto Blitz Steal", "Formless Macro",
+    "Butterfly Macro", "Justice Header Defense", "Awakening Chain", "King's Path", "Silent Steal Defense", "Auto Venom Trap",
+    "Auto Steal (Awakening)", "Flow Box Save", "Auto Volley", "Auto Defense", "Destroyer Auto Steal", "Auto Steal", "Auto Frost Guard",
+}) do
+    Menu.OneSwitch[name] = true
+end
+
+Menu.AlwaysOpen = { ["UI Settings"] = true, ["Mobile Settings"] = true, ["Keybind List"] = true }
+
+Menu.Under = {
+    ["Shot Predictor"] = { ["Off Ball Shot Predictor"] = false, ["Off Ball Range"] = "Off Ball Shot Predictor", ["Brick Color"] = "Custom Brick Color" },
+    ["Auto Line Ups"] = { ["Hold Key"] = "Hold Key To Use", ["Smoothness"] = "Smooth Aiming", ["Accuracy"] = "Use Accuracy" },
+    ["LineUp Creator"] = { ["LineUp Creator Helper"] = false },
+    ["Awakening Chain"] = { ["Break Through Mobile Button"] = false },
+    ["Auto Counter"] = { ["Delay Amount"] = "Delay" },
+    ["Air Dribble"] = { ["Mobile Button"] = false, ["Mobile Button Mode"] = "Mobile Button" },
+    ["Formless Macro"] = { ["Mobile Button"] = false },
+    ["Fast Auto-Pickup"] = { ["Keybind"] = "Hold Key" },
+    ["Ball Magnet"] = { ["Keybind"] = "Hold Key" },
+    ["Auto Position"] = { ["Style"] = false },
+    ["Style Indicator"] = { ["Player Aim Beam"] = false, ["Aim Beam Length"] = "Player Aim Beam", ["Self Chams"] = false, ["Chams Color"] = "Self Chams" },
+    ["Hit Sounds"] = { ["Test Goal Sound"] = "Goal Sound", ["Test Dribble Sound"] = "Dribble Sound", ["Sound Volume"] = false },
+    ["Aimbots"] = {
+        ["Tackle Aimbot Prediction"] = "Tackle Aimbot", ["Link With Tackle Aimbot"] = "Tackle Aimbot",
+        ["Ball Lock Smoothness"] = false, ["Lock Only While Tackling"] = false,
+    },
+    ["Auto Steal (Awakening)"] = { ["Fast Approach Range"] = "Fast Approach" },
+    ["Distance Increase"] = { ["Venom Trap Height"] = false, ["Horrific Intercept Height"] = false, ["Meta-Burst Trap Height"] = false },
+    ["Instant Skills"] = {
+        ["Aim Nearest Enemy"] = "Insta Reflex Rabona Nutmeg", ["Aim Range"] = "Aim Nearest Enemy", ["Auto On Steal"] = "Insta Reflex Rabona Nutmeg",
+        ["Steal Turn"] = "Auto On Steal", ["Return To Logic"] = "Insta Reflex Rabona Nutmeg", ["Show Insta Reflex Range"] = "Insta Reflex Rabona Nutmeg",
+    },
+}
+
+function Menu.Refresh()
+    if Menu.Queued then return end
+    Menu.Queued = true
+    AzlLife.Defer(function()
+        Menu.Queued = false
+        for frame, rule in pairs(Menu.Rules) do
+            local shown = not frame:GetAttribute("Off")
+            for _, path in ipairs(rule) do shown = shown and Menu.On[path] == true end
+            rule.Hidden = not shown
+            frame.Visible = shown and (not rule.Category or Window.CurrentCategory == rule.Category)
+        end
+    end)
+end
+
+function Menu.SetBox(section, paths)
+    local frame = section.Frame
+    if not frame then return end
+    local rule = paths
+    rule.Hidden, rule.Category = true, Menu.Places[frame] or section.Category
+    Menu.Rules[frame] = rule
+    AzlLife.Connect(frame:GetPropertyChangedSignal("Visible"), function()
+        if rule.Hidden and frame.Visible then frame.Visible = false end
+    end)
+    Menu.Refresh()
+end
+
+function Menu.SetRow(row, shown)
+    row:SetAttribute("Off", not shown)
+    if AzlLife.NewUI then Menu.Refresh() else row.Visible = shown end
+end
+
+function Menu.AddRow(section, name, toggle)
+    if not AzlLife.NewUI or Library.HubReady or Menu.AlwaysOpen[section.Name] then return end
+    if not section or not section.Container or not section.Category or not section.Category.TopTab then return end
+    local box = Menu.Boxes[section.Container] or {}
+    Menu.Boxes[section.Container] = box
+    local prefix = section.Category.TopTab.Name .. "_" .. section.Category.Name .. "_" .. section.Name .. "_"
+    local under, rule = Menu.Under[section.Name] or {}, {}
+    local oneSwitch = Menu.OneSwitch[section.Name]
+    local parent, alone = under[name], under[name] == false
+    if parent == nil and not oneSwitch and not toggle then parent = box.Last end
+    while parent do
+        table.insert(rule, prefix .. parent)
+        alone = under[parent] == false
+        parent = under[parent]
+    end
+    if oneSwitch then
+        if not box.Main then
+            box.Main = toggle and prefix .. name or ""
+        elseif box.Main ~= "" and not alone then
+            table.insert(rule, box.Main)
+        end
+    elseif toggle then
+        box.Last = name
+    end
+    if #rule == 0 then return end
+    local rows = section.Container:GetChildren()
+    if rows[#rows] then Menu.Rules[rows[#rows]] = rule end
+    Menu.Refresh()
+end
+
+for _, kind in ipairs({ "Toggle", "Slider", "Dropdown", "Keybind", "ColorPicker", "Button", "Input" }) do
+    local create = Library["Create" .. kind]
+    if create then
+    Library["Create" .. kind] = function(self, section, config)
+        if not AzlLife.NewUI or Library.HubReady or not section or not section.Container or not section.Category or not section.Category.TopTab then
+            return create(self, section, config)
+        end
+        if kind ~= "Toggle" then
+            local control = create(self, section, config)
+            Menu.AddRow(section, config.Name, false)
+            return control
+        end
+        local path = section.Category.TopTab.Name .. "_" .. section.Category.Name .. "_" .. section.Name .. "_" .. config.Name
+        local callback = config.Callback
+        Menu.On[path] = config.Default == true
+        config.Callback = function(v)
+            Menu.On[path] = v == true
+            Menu.Refresh()
+            if callback then callback(v) end
+        end
+        local control = create(self, section, config)
+        Menu.AddRow(section, config.Name, true)
+        return control
+    end
+    end
+end
+
 end
 local AutoCounterSection   = MainSection("Counter", "Auto Counter", "left")
 local AutoPositionSection  = MainSection("Steal & Ball", "Auto Position", "right")
@@ -1288,6 +1441,7 @@ function AutoCounter.IsFakeVolleyNext()
 end
 
 function AutoCounter.TryCounter()
+    if AutoCounter.IsPausedByLineUp and AutoCounter.IsPausedByLineUp() then return end
     if not AutoCounter.Enabled then return end
     if not next(AutoCounter.ActiveTargets) then return end
 
@@ -1820,6 +1974,50 @@ Library:CreateSlider(AutoCounterSection, {
     Suffix = " s",
     Callback = function(v) AutoCounter.DelayAmount = v end
 })
+
+do
+    local PAUSE_STYLES = {
+        { "Rin", "rin", true }, { "Kaiser", "kaiser", true }, { "Yukimiya", "yukimiya", true }, { "Karasu", "karasu", true },
+        { "Sae", "sae" }, { "Chigiri", "chigiri" }, { "Isagi", "isagi" }, { "NEL Isagi", "nelisagi" },
+        { "Barou", "barou" }, { "Bachira", "bachira" }, { "Kunigami", "kunigami" }, { "Otoya", "otoya" },
+        { "Kiyora", "kiyora" }, { "Shidou", "shidou" }, { "Nagi", "nagi" }, { "Reo", "reo" },
+        { "Aiku", "aiku" }, { "Hiori", "hiori" }, { "Kurona", "kurona" }, { "Don Lorenzo", "masterylorenzo" },
+    }
+    AutoCounter.PauseMode = "Off"
+    AutoCounter.PauseStyles = {}
+
+    function AutoCounter.IsPausedByLineUp()
+        if AutoCounter.PauseMode == "Off" or not AutoLineUps or not (AutoLineUps.IsExecuting or AutoLineUps.Frozen or AutoLineUps.MouseLocked) then return false end
+        if AutoCounter.PauseMode == "All Styles" then return true end
+        local style = Player:GetAttribute("style")
+        if style == "masterykaiser" then style = "kaiser" end
+        return AutoCounter.PauseStyles[style] == true
+    end
+
+    local PauseSection = MainSection("Counter", "Pause Styles", "left")
+    if AzlLife.NewUI then AzlLife.Menu.SetBox(PauseSection, { "Pause Custom", "Main_Main_Auto Counter_Auto Counter" }) end
+
+    Library:CreateDropdown(AutoCounterSection, {
+        Name = "Pause While Aiming Line Up",
+        Options = { "Off", "All Styles", "Custom" },
+        Default = "Off",
+        Callback = function(v)
+            AutoCounter.PauseMode = v
+            AzlLife.Menu.On["Pause Custom"] = v == "Custom"
+            AzlLife.Menu.Refresh()
+        end
+    })
+
+    for _, entry in ipairs(PAUSE_STYLES) do
+        local style = entry[2]
+        AutoCounter.PauseStyles[style] = entry[3] == true
+        Library:CreateToggle(PauseSection, {
+            Name = "Pause On " .. entry[1],
+            Default = entry[3] == true,
+            Callback = function(v) AutoCounter.PauseStyles[style] = v == true end
+        })
+    end
+end
 
 local SkillSwap = {
     bachira = { skills = { "skill2", "skill1", "skill4" }, current = 1, preferred = 1 },
@@ -2452,6 +2650,7 @@ function AutoCounter.LorenzoCounter()
 end
 
 function AutoCounter.PerformCounter()
+    if AutoCounter.IsPausedByLineUp and AutoCounter.IsPausedByLineUp() then return end
     shared.CancelAutoLineUps = true
 
     local now = tick()
@@ -3009,6 +3208,93 @@ do
             end
         end
     })
+    local styleIds = {}
+
+    local function AP_StyleName(id)
+        local wiki = AP_GetWiki()
+        local info = wiki and wiki.styles and wiki.styles[id]
+        return type(info) == "table" and info.display_name or tostring(id)
+    end
+
+    local function AP_InLobby()
+        local chars = Workspace:FindFirstChild("characters")
+        local me = chars and chars:FindFirstChild(Player.Name)
+        local state = me and me:FindFirstChild("state")
+        local team = state and state:FindFirstChild("team")
+        return not AP_GetMyTeam() and not (team and (team.Value == "A" or team.Value == "B"))
+    end
+
+    local function AP_ShowStyle()
+        if AutoPosition.PendingStyle then return end
+        AutoPosition.StyleDropdown:SetValue(AP_StyleName(Player:GetAttribute("style")), true)
+    end
+
+    local function AP_ChangeStyle(id)
+        if AutoPosition.PendingStyle and AutoPosition.PendingStyle.Id == id then return end
+        AutoPosition.PendingStyle = nil
+        if not id or id == Player:GetAttribute("style") then return end
+        local packets = AP_GetPackets()
+        local packet = packets and packets.changeStyle
+        if not packet or not packet.send then
+            SafeNotify("Could not change style", 2, "Disable")
+            AP_ShowStyle()
+            return
+        end
+
+        local request = { Id = id }
+        AutoPosition.PendingStyle = request
+        if not AP_InLobby() then SafeNotify(AP_StyleName(id) .. " will be equipped in the lobby", 3) end
+        AzlLife.Spawn(function()
+            local tries = 0
+            while AutoPosition.PendingStyle == request and Player:GetAttribute("style") ~= id and tries < 20 do
+                if not AzlLife.Active or Library.Unloaded then return end
+                if not AP_InLobby() then
+                    task.wait(0.25)
+                else
+                    tries = tries + 1
+                    pcall(packet.send, id)
+                    local sentAt = os.clock()
+                    repeat task.wait() until Player:GetAttribute("style") == id or os.clock() - sentAt > 0.5
+                end
+            end
+            if AutoPosition.PendingStyle ~= request then return end
+            AutoPosition.PendingStyle = nil
+            local changed = Player:GetAttribute("style") == id
+            SafeNotify(changed and AP_StyleName(id) .. " equipped" or "Could not change style", 2, changed and "Enable" or "Disable")
+            AP_ShowStyle()
+            if AutoPosition.Enabled then AP_AttemptSelect() end
+        end)
+    end
+
+    AutoPosition.StyleDropdown = Library:CreateDropdown(AutoPositionSection, {
+        Name = "Style",
+        Options = {},
+        Default = AP_StyleName(Player:GetAttribute("style")),
+        Callback = function(v) if type(v) == "table" then v = v[1] end; AP_ChangeStyle(styleIds[v]) end
+    })
+    Library.ConfigSystem.Elements[AutoPosition.StyleDropdown.ConfigPath] = nil
+    AzlLife.Connect(Player:GetAttributeChangedSignal("style"), AP_ShowStyle)
+
+    AzlLife.Spawn(function()
+        local storage = Player:WaitForChild("storage", 60)
+        local owned = storage and storage:WaitForChild("styles", 60)
+        if not owned then return end
+        local function Refresh()
+            local names = {}
+            table.clear(styleIds)
+            for _, entry in ipairs(owned:GetChildren()) do
+                local name = AP_StyleName(entry.Value)
+                styleIds[name] = entry.Value
+                table.insert(names, name)
+            end
+            table.sort(names)
+            AutoPosition.StyleDropdown:Refresh(names)
+        end
+        Refresh()
+        AzlLife.Connect(owned.ChildAdded, Refresh)
+        AzlLife.Connect(owned.ChildRemoved, Refresh)
+    end)
+
 end
 
 local AntiCounter = {
@@ -3398,7 +3684,7 @@ do
     end
 
     local function FP_StartRange()
-        if FastPickup.RangeFolder then return end
+        if not FastPickup.Enabled or FastPickup.RangeFolder then return end
         local folder = AzlLife.New("Folder")
         folder.Name, folder.Parent = "FastPickup_Range", Workspace
 
@@ -3499,6 +3785,7 @@ do
         FastPickup.Enabled = true
         FP_FindBall()
         FastPickup.Connection = AzlLife.Connect(RunService.Heartbeat, FastPickup.Process)
+        if FastPickup.ShowRange then FP_StartRange() end
         SafeNotify("Fast Auto-Pickup Enabled", 2, "Enable")
     end
 
@@ -3552,7 +3839,7 @@ do
         Default = false,
         Callback = function(v)
             FastPickup.ShowRange = v
-            if v then FP_StartRange() else FP_StopRange() end
+            if v and FastPickup.Enabled then FP_StartRange() else FP_StopRange() end
         end
     })
 
@@ -3565,6 +3852,59 @@ do
         Suffix = " studs",
         Callback = function(v) FastPickup.PickupRange = v end
     })
+    do
+        local section = MainSection("Steal & Ball", "Ball Magnet", "right")
+        local magnet = { Enabled=false, Range=8.6, Hold=false, Down=false, Last=0, KeeperOnly=false }
+        local function keeperInBox(root)
+            local team = GetTeam(Player.Name)
+            local state = root.Parent:FindFirstChild("state")
+            local role = state and state:FindFirstChild("role")
+            local map=Workspace:FindFirstChild("map")
+            local goal=map and map:FindFirstChild(team=="A" and "Agoal" or team=="B" and "Bgoal" or "")
+            if not role or role.Value~="GK" or not goal or not goal:IsA("BasePart") then return false end
+            local at=goal.CFrame:PointToObjectSpace(root.Position)
+            return math.abs(at.X)<130 and math.abs(at.Z)<108
+        end
+        local function step()
+            if not magnet.Enabled or (magnet.Hold and not magnet.Down) or HasBall() then return end
+            local now = os.clock()
+            if now-magnet.Last < 0.014 or now-FastPickup.LastProcessTime < 0.014 then return end
+            local char = Player.Character
+            local root = char and char:FindFirstChild("HumanoidRootPart")
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            if not root or not hum or char:GetAttribute("cantgetball") or char:GetAttribute("InMarble") or FP_IsPlayingRestrictedAnimation(hum) then return end
+            if magnet.KeeperOnly and not keeperInBox(root) then return end
+            local pos = FP_GetBallPosition()
+            if not pos or (root.Position-pos).Magnitude > magnet.Range then return end
+            magnet.Last, FastPickup.LastProcessTime = now, now
+            local pk = NET and NET.GetPackets and NET.GetPackets()
+            local fb=pk and (pk.findBall or pk.bytenet_findBall)
+            if fb and fb.send then
+                pcall(fb.send)
+            else
+                pcall(function() NET:FireServer(buffer.fromstring(buffers["grabball"])) end)
+            end
+        end
+        local function enable(v)
+            magnet.Enabled = v
+            if magnet.Conn then magnet.Conn:Disconnect(); magnet.Conn=nil end
+            if v then magnet.Conn=AzlLife.Connect(RunService.Heartbeat, step) end
+        end
+        AzlLife.RegisterStop(function() enable(false) end)
+        Library:CreateToggle(section,{Name="Ball Magnet",Default=false,Callback=enable})
+        Library:CreateSlider(section,{Name="Magnet Range",Min=5,Max=8.6,Default=8.6,Step=0.1,Suffix=" studs",Callback=function(v) magnet.Range=math.clamp(v,5,8.6) end})
+        Library:CreateToggle(section,{Name="Hold Key",Default=false,Callback=function(v) magnet.Hold=v end})
+        Library:CreateKeybind(section,{Name="Keybind",Default=Enum.UserInputType.MouseButton2,Mode="Hold",Callback=function(v) magnet.Down=v end})
+        Library:CreateToggle(section,{Name="GK + Goalbox Only",Default=false,Callback=function(v) magnet.KeeperOnly=v end})
+        if IS_MOBILE then
+            local button
+            Library:CreateToggle(section,{Name="Magnet Mobile Button",Default=false,Callback=function(v)
+                if v and not button then button=CreateMobileButton("Magnet Hold",UDim2.new(0.72,0,0.5,0),function() magnet.Down=true end,function() magnet.Down=false end,"hold")
+                elseif not v and button then button.Destroy(); button=nil; magnet.Down=false end
+            end})
+        end
+    end
+
 end
 
 local AutoQTESection = MainSection("Utility", "Auto QTE", "right")
@@ -4719,6 +5059,7 @@ do
             Gravity = -323.89,
             DragK = 1.9253,
             InitialCurve = 0.2414,
+            BoxInitialCurve = 0.2570,
             CurveAccelAbs = 573.6274,
             CurveTimeSec = 0.6424,
             SpawnYOffset = 1.18,
@@ -4852,11 +5193,11 @@ do
         ["masterykaiser"] = {
             UseExactPhysics = true,
             Curve = "left",
-            V0 = 491.93,
+            V0 = 505.56,
             Gravity = -223.92,
             DragK = 1.6363,
-            InitialCurve = 0.5226,
-            CurveAccelAbs = 372.5,
+            InitialCurve = 0.4689,
+            CurveAccelAbs = 280.8,
             CurveTimeSec = 0.7008,
             SpawnYOffset = -0.21,
             DefaultShotPower = 130,
@@ -4944,7 +5285,7 @@ do
             AlwaysShow = true,
             Curve = nil,
             V0 = 432.21,
-            Gravity = -430.89,
+            Gravity = -440,
             DragK = 1.6196,
             InitialCurve = 0.0,
             CurveAccelAbs = 0.0,
@@ -4954,8 +5295,8 @@ do
             DefaultSpeed = 1.4,
             MaxTime = 2.6,
             TailCut = 0.20,
-            MinElevationY = 0.4571,
-            MaxElevationY = 0.4571,
+            MinElevationY = 0.465,
+            MaxElevationY = 0.465,
             ElevationPower = 1.0,
             MinCamY = 0.04,
             LineColor = Color3.fromRGB(0, 210, 255),
@@ -5140,19 +5481,25 @@ do
         ["shidou"] = {
             UseExactPhysics = true,
             Curve = "right",
-            V0 = 396.92,
+            V0 = 396.15,
             Gravity = -231.03,
             DragK = 1.6644,
-            InitialCurve = 0.5276,
-            CurveAccelAbs = 307.71,
-            CurveTimeSec = 0.6913,
-            SpawnYOffset = 0.36,
+            InitialCurve = 0.4830,
+            CurveAccelAbs = 262.2,
+            CurveTimeSec = 0.7458,
+            SpawnYOffset = 0.434,
+            ElevTable = {
+                { -0.850, 0.2486 },
+                { 0.2645, 0.2486 },
+                { 0.3762, 0.3499 },
+                { 0.940, 0.3499 },
+            },
             DefaultShotPower = 130,
             DefaultSpeed = 1.4,
             MaxTime = 2.6,
             TailCut = 0.20,
-            MinElevationY = 0.2534,
-            MaxElevationY = 0.3773,
+            MinElevationY = 0.2486,
+            MaxElevationY = 0.3499,
             ElevationPower = 1.1629,
             MinCamY = -0.1874,
             LineColor = Color3.fromRGB(242, 85, 139),
@@ -5163,12 +5510,12 @@ do
             UseExactPhysics = true,
             FirstBounceRestitution = 0.4643,
             Curve = "up",
-            V0 = 465.64,
+            V0 = 487.48,
             Gravity = -177.83,
             DragK = 1.8320,
             InitialCurve = 0,
-            CurveAccelAbs = 278.1,
-            CurveTimeSec = 0.5746,
+            CurveAccelAbs = 338.6,
+            CurveTimeSec = 0.3993,
             SpawnYOffset = 0.83,
             DefaultShotPower = 130,
             DefaultSpeed = 1.4,
@@ -5410,6 +5757,7 @@ do
             UseExactPhysics = true,
             Curve = nil,
             V0 = 426.39,
+            CardBoost = 0.055,
             Gravity = -217.0,
             DragK = 1.5761,
             InitialCurve = 0.0,
@@ -5457,14 +5805,36 @@ do
             },
         },
         ["chigiri"] = {
+            UseExactPhysics = true,
             Curve = nil,
-            CurvePower = 0,
-            CurveTime = 0,
+            V0 = 419.1,
+            Gravity = -220.21,
+            DragK = 1.5924,
+            SpawnYOffset = 0.67,
+            ElevTable = {
+                { -0.850, 0.0924 },
+                { 0.050, 0.0924 },
+                { 0.095, 0.0924 },
+                { 0.110, 0.1024 },
+                { 0.171, 0.1640 },
+                { 0.246, 0.2366 },
+                { 0.322, 0.3060 },
+                { 0.397, 0.3697 },
+                { 0.472, 0.4308 },
+                { 0.533, 0.4740 },
+                { 0.578, 0.5048 },
+                { 0.638, 0.5048 },
+                { 0.699, 0.5049 },
+                { 0.759, 0.5050 },
+                { 0.834, 0.5050 },
+                { 0.895, 0.5057 },
+                { 0.940, 0.5057 },
+            },
             DefaultShotPower = 125.43,
             DefaultSpeed = 1.4795,
             MaxTime = 3.2,
             TailCut = 0.20,
-            MinElevationY = 0.1200,
+            MinElevationY = 0.0924,
             MaxElevationY = 0.7713,
             ElevationPower = 0.90,
             MinCamY = 0.04,
@@ -7205,6 +7575,9 @@ do
         local power = straight and ShotPredictor.StraightShotPower or (targetConfig.DefaultShotPower or 110)
         local exact = ShotPredictor.ExactPhysics and not straight and not isEnemy and targetConfig.UseExactPhysics == true
         local baseSpeed = exact and targetConfig.V0 or (power / 10) * 50
+        if not isEnemy and not straight and targetConfig.CardBoost and AutoLineUps and AutoLineUps.GetCards then
+            baseSpeed = baseSpeed * (1 + targetConfig.CardBoost * AutoLineUps.GetCards())
+        end
 
         if isEnemy then
             local look = targetHrp.CFrame.LookVector
@@ -7262,6 +7635,20 @@ do
         spShotParamsObj.BounceRest = targetConfig.BounceRest
         spShotParamsObj.FirstBounceRestitution = targetConfig.FirstBounceRestitution
 
+        if exact and targetConfig ~= spRinKillExact and targetConfig ~= STYLES_CONFIG.shidou
+            and targetConfig ~= STYLES_CONFIG.yukimiya_flow and targetConfig ~= STYLES_CONFIG.rin_trivela then
+            local team = spGetMyTeam()
+            local map = Workspace:FindFirstChild("map")
+            local goal = map and map:FindFirstChild(team == "A" and "Bgoal" or team == "B" and "Agoal" or "")
+            if goal and goal:IsA("BasePart") and targetConfig.Gravity then
+                local at = goal.CFrame:PointToObjectSpace(targetHrp.Position)
+                if math.abs(at.X) < 130 and math.abs(at.Z) < 108 then
+                    spShotParamsObj.Gravity = targetConfig.Gravity * 1.94
+                    spShotParamsObj.InitialCurve = targetConfig.BoxInitialCurve or targetConfig.InitialCurve
+                    if spShotParamsObj.IsCurve == "up" then spShotParamsObj.IsCurve = nil end
+                end
+            end
+        end
         local pointsCount = (exact or curveVal == "wave") and spSimulateUpdatedTrajectory(spShotParamsObj) or spSimulateTrajectory(spShotParamsObj)
         local cut = not straight and targetConfig.TailCut
         if not isEnemy and cut and cut > 0 and cut < 0.9 then
@@ -7456,7 +7843,7 @@ do
     end
 
     ShotPredictorSection.OffBallRange = 25
-    local offBallStyles = {sae=true, yukimiya=true, rin=true, karasu=true}
+    local offBallStyles = {sae=true, yukimiya=true, rin=true, karasu=true, barou=true, kunigami=true, isagi=true, reo=true}
     local function offBallReady(char, hrp, hasBall)
         if not ShotPredictor.OffBall or not offBallStyles[Player:GetAttribute("style")] or spLocalFlowActive(char) then return false end
         if hasBall then return true end
@@ -7711,6 +8098,77 @@ do
         SafeNotify("Shot Predictor Disabled", 2, "Disable")
     end
 
+    function ShotPredictor.Elevation(cfg, rawCamY)
+        local minY = (cfg and cfg.MinElevationY) or 0.0734
+        local maxY = (cfg and cfg.MaxElevationY) or 0.587
+        local elevPow = (cfg and cfg.ElevationPower) or 0.76
+        local minCamY = (cfg and cfg.MinCamY) or 0.04
+
+        local Y
+        local elevTable = cfg and cfg.ElevTable
+        if elevTable and #elevTable >= 2 then
+            local n = #elevTable
+            if rawCamY <= elevTable[1][1] then
+                Y = elevTable[1][2]
+            elseif rawCamY >= elevTable[n][1] then
+                Y = elevTable[n][2]
+            else
+                Y = elevTable[1][2]
+                for i = 1, n - 1 do
+                    local a = elevTable[i]
+                    local b = elevTable[i + 1]
+                    if rawCamY >= a[1] and rawCamY <= b[1] then
+                        local t = (b[1] > a[1]) and ((rawCamY - a[1]) / (b[1] - a[1])) or 0
+                        Y = a[2] + (b[2] - a[2]) * t
+                        break
+                    end
+                end
+            end
+        elseif cfg and cfg.UseLinearCamElev then
+            Y = sp_m_clamp(rawCamY * (cfg.ElevScale or 1) + (cfg.ElevBias or 0), minY, maxY)
+        elseif rawCamY <= minCamY then
+            Y = minY
+        else
+            local normT = sp_m_clamp((rawCamY - minCamY) / (0.94 - minCamY), 0, 1.0)
+            Y = minY + (maxY - minY) * sp_m_pow(normT, elevPow)
+        end
+        return Y
+    end
+
+    function ShotPredictorSection.CardLook(position,look,team,cards)
+        local cfg=STYLES_CONFIG.kunigami
+        local map=Workspace:FindFirstChild("map")
+        local goal=map and map:FindFirstChild(team=="A" and "Bgoal" or "Agoal")
+        if not goal or not goal:IsA("BasePart") or not cfg.CardBoost then return nil end
+        local flat=sp_v3_new(look.X,0,look.Z)
+        if flat.Magnitude<0.01 then return nil end
+        flat=flat.Unit
+        local at=goal.CFrame:PointToObjectSpace(position)
+        local z=math.abs(goal.CFrame:VectorToObjectSpace(flat).Z)
+        if z<0.01 then return nil end
+        local distance=(math.abs(at.Z)-goal.Size.Z/2)/z-1.8
+        if distance<=0 then return nil end
+        local gravity=cfg.Gravity
+        if math.abs(at.X)<130 and math.abs(at.Z)<108 then gravity=gravity*1.94 end
+        local function heightAt(camY,power)
+            local rise=ShotPredictor.Elevation(cfg,camY)
+            local travel=distance*math.sqrt(1+rise*rise)/power
+            local left=1-travel*cfg.DragK
+            if left<=0 then return -math.huge end
+            return rise*distance-gravity/cfg.DragK*(travel+math.log(left)/cfg.DragK)
+        end
+        local top=goal.Position.Y+goal.Size.Y/2-position.Y-(cfg.SpawnYOffset or 0)
+        local height=math.min(heightAt(look.Y,cfg.V0),top)
+        if height==-math.huge then return nil end
+        local power=cfg.V0*(1+cfg.CardBoost*cards)
+        local low,high=-0.95,math.clamp(look.Y,-0.95,0.95)
+        for _=1,16 do
+            local mid=(low+high)/2
+            if heightAt(mid,power)>height then high=mid else low=mid end
+        end
+        return flat*math.sqrt(1-high*high)+sp_v3_new(0,high,0)
+    end
+
     function ShotPredictorSection.SetOffBall(on)
         ShotPredictor.OffBall = on == true
         if on and not ShotPredictor.Connection then ShotPredictor.Start(true)
@@ -7864,7 +8322,9 @@ AutoLineUps = {
         useAccuracy = false,
         accuracy = 100,
         markerSize = Vector3.new(4, 8, 4),
-        markerTransparency = 0.3,
+        markerTransparency = 0.5,
+        source = "Evo",
+        nicheSpacing = 8,
         disableBasicLineups = false,
         disableRegularInFlow = false,
         holdToUse = false,
@@ -7910,11 +8370,131 @@ function AutoLineUps.GetReoSkill3Name()
     return AutoLineUps.GetSkillToolName("skill3")
 end
 
+
+function AutoLineUps.GetCards()
+    local button = FindSkillButton("Tspecialer")
+    local stacks = button and button:FindFirstChild("RevengeStacks")
+    local cards = 0
+    for _, card in ipairs(stacks and stacks:GetChildren() or {}) do
+        if card:IsA("ImageLabel") and card.Visible then cards += 1 end
+    end
+    return cards
+end
+
+function AutoLineUps.GetPoints(points, team)
+    local own = points[team]
+    if not own then return {} end
+    AutoLineUps.PointLists = AutoLineUps.PointLists or {}
+    if AutoLineUps.PointLists[own] then return AutoLineUps.PointLists[own] end
+    local result, source = {}, AutoLineUps.Config.source
+    local isKuni = points == AutoLineUps.StylesConfig.kunigami.points
+    local cards = AutoLineUps.CurrentCards or 0
+    local function add(list, niche)
+        for _, pt in ipairs(list or {}) do
+            if (niche or pt.isCustom) and (not isKuni or (tonumber(pt.cards) or 0) == cards) then
+                table.insert(result, pt)
+            end
+        end
+    end
+    if source ~= "Niche" then add(own,false) end
+    if source ~= "Evo" then
+        local imported=points["Niche"..team]
+        add(imported,true)
+        if isKuni and cards>0 then
+            for _,pt in ipairs(imported or {}) do
+                if pt.untaggedCards and pt.lookVector then
+                    local near=false
+                    for _,exact in ipairs(result) do
+                        if (exact.targetPosition-pt.targetPosition).Magnitude<5 then near=true; break end
+                    end
+                    if not near then
+                        local look=ShotPredictorSection.CardLook(pt.targetPosition,pt.lookVector,team,cards)
+                        if look then
+                            local adjusted=table.clone(pt)
+                            adjusted.lookVector,adjusted.cards=look,cards
+                            table.insert(result,adjusted)
+                        end
+                    end
+                end
+            end
+        end
+    end
+    AutoLineUps.PointLists[own] = result
+    return result
+end
+
+function AutoLineUps.LoadNiche()
+    if not ExecutorCaps.Files then return false end
+    local list = {}
+    local aliases = {yukimiya_sword="yukimiya_screw",rin_trivela_flow="rin_trivela",masterykaiser="kaiser"}
+    local function valid(n) return type(n)=="number" and n==n and math.abs(n)<100000 end
+    local function read(path)
+        local ok, data = pcall(function() return HttpService:JSONDecode(readfile(path)) end)
+        if not ok or type(data)~="table" then return end
+        local pitch = tostring(data.pitch or data.mode or path):lower():match("11v11") and "11v11" or (tostring(data.pitch or data.mode or path):lower():match("6v6") and "6v6" or nil)
+        for _, item in ipairs(data.entries or data) do
+            if type(item)=="table" then
+                local e = item
+                if item.targetPosition and item.mouseTargetPosition and item.lookVector then
+                    local at, aim, look = item.targetPosition, item.mouseTargetPosition, item.lookVector
+                    if type(at)=="table" and type(aim)=="table" and type(look)=="table" then
+                        e={item.style,item.team,at.X,at.Y,at.Z,aim.X,aim.Y,aim.Z,look.X,look.Y,look.Z,cards=item.cards}
+                    end
+                end
+                local style = aliases[e[1]] or e[1]
+                local sane = type(style)=="string" and AutoLineUps.StylesConfig[style] and (e[2]=="A" or e[2]=="B")
+                for i=3,11 do sane=sane and valid(e[i]) end
+                if sane then
+                    local entry=table.clone(e)
+                    entry[1], entry.pitch, entry.cards = style,pitch,tonumber(e.cards or e[12]) or 0
+                    entry.untaggedCards = e.cards==nil and e[12]==nil
+                    table.insert(list,entry)
+                end
+            end
+        end
+    end
+    pcall(function()
+        if not isfolder("EvoHubNiche") then makefolder("EvoHubNiche") end
+        for _, path in ipairs(listfiles and listfiles("EvoHubNiche") or {"EvoHubNiche/niche_lineups.json"}) do
+            if path:lower():match("%.json$") then pcall(read,path) end
+        end
+    end)
+    AutoLineUps.Niche=list
+    return #list>0
+end
+
+function AutoLineUps.BuildNiche()
+    local source, gap = AutoLineUps.Config.source, AutoLineUps.Config.nicheSpacing
+    AutoLineUps.PointLists={}
+    for _, cfg in pairs(AutoLineUps.StylesConfig) do cfg.points.NicheA,cfg.points.NicheB={},{} end
+    local pitch = LineUpCreator and LineUpCreator.ActivePitch
+    if not pitch or source=="Evo" then return end
+    local function free(points,e)
+        for _, pt in ipairs(points or {}) do
+            local dx,dz = pt.targetPosition.X-e[3],pt.targetPosition.Z-e[5]
+            if (pt.isCustom or pt.isNiche) and (tonumber(pt.cards) or 0)==e.cards and dx*dx+dz*dz<gap*gap then return false end
+        end
+        return true
+    end
+    for _, e in ipairs(AutoLineUps.Niche or {}) do
+        if not e.pitch or e.pitch:lower()==tostring(pitch):lower() then
+            local cfg=AutoLineUps.StylesConfig[e[1]]
+            local list=cfg and cfg.points["Niche"..e[2]]
+            if list and free(list,e) and (source=="Niche" or free(cfg.points[e[2]],e)) then
+                table.insert(list,{targetPosition=Vector3.new(e[3],e[4],e[5]),mouseTargetPosition=Vector3.new(e[6],e[7],e[8]),
+                    lookAtHeight=e[7],lookVector=Vector3.new(e[9],e[10],e[11]),dropDelay=0.25,isNiche=true,cards=e.cards,untaggedCards=e.untaggedCards})
+            end
+        end
+    end
+end
+
+if ExecutorCaps.Files then pcall(function() if not isfolder("EvoHubNiche") then makefolder("EvoHubNiche") end end) end
+
 function AutoLineUps.ShowReoOwn(team, mapped)
     local copied = mapped and AutoLineUps.StylesConfig[mapped]
     if not copied or not copied.points then return true end
-    for _, pt in ipairs(copied.points[team] or {}) do
-        if pt.isCustom then return false end
+    for _, pt in ipairs(AutoLineUps.GetPoints(copied.points,team)) do
+        if pt.isCustom or pt.isNiche then return false end
     end
     return true
 end
@@ -8305,6 +8885,16 @@ function AutoLineUps.SetMarkersHidden(hidden)
     end
 end
 
+function AutoLineUps.PaintMarkerTransparency(marker)
+    local v=math.clamp(AutoLineUps.Config.markerTransparency,0,1)
+    local arrow=math.clamp((v-0.5)*1.6+0.2,0,1)
+    local inactive=marker:GetAttribute("Inactive")
+    marker.Transparency=inactive and math.max(0.8,v) or v
+    for _, child in ipairs(marker:GetChildren()) do
+        if child:IsA("BasePart") then child.Transparency=inactive and math.max(0.65,arrow) or arrow end
+    end
+end
+
 function AutoLineUps.CreateMarker(pos, color, index, aimDir)
     local marker = AzlLife.New("Part")
     marker.Name = "LineUpMarker_" .. index
@@ -8362,6 +8952,8 @@ function AutoLineUps.CreateMarker(pos, color, index, aimDir)
 end
 
 function AutoLineUps.CreateMarkers()
+    AutoLineUps.PointLists={}
+    AutoLineUps.CurrentCards=AutoLineUps.GetCards()
     AutoLineUps.MarkerGeneration = (AutoLineUps.MarkerGeneration or 0) + 1
     local generation = AutoLineUps.MarkerGeneration
     for _, m in pairs(AutoLineUps.Markers) do if m and m.Parent then m:Destroy() end end
@@ -8434,8 +9026,8 @@ function AutoLineUps.CreateMarkers()
     for _, cfgData in ipairs(configsToUse) do
         local c = cfgData.config
         local color = c.markerColor
-        for _, pt in ipairs(c.points[team]) do
-            if pt.isCustom then
+        for _, pt in ipairs(AutoLineUps.GetPoints(c.points,team)) do
+            if pt.isCustom or pt.isNiche then
                 jobs[#jobs + 1] = { position = pt.targetPosition, color = color, inactive=cfgData.inactive, record = pt.savedRecord, aimDir = pt.lookVector or (pt.mouseTargetPosition - pt.targetPosition) }
             end
         end
@@ -8446,9 +9038,9 @@ function AutoLineUps.CreateMarkers()
         for index, job in ipairs(jobs) do
             if not AutoLineUps.Enabled or generation ~= AutoLineUps.MarkerGeneration then return end
             local marker = AutoLineUps.CreateMarker(job.position, job.color, index, job.aimDir)
-            if job.inactive and marker then
-                marker.Transparency = 0.8
-                for _, child in ipairs(marker:GetChildren()) do if child:IsA("BasePart") then child.Transparency = 0.65 end end
+            if marker then
+                marker:SetAttribute("Inactive",job.inactive==true)
+                AutoLineUps.PaintMarkerTransparency(marker)
             end
             AutoLineUps.Markers[index] = marker
             if job.record then
@@ -8576,8 +9168,8 @@ function AutoLineUps.GetActivePoint(shotStyle)
         and AutoLineUps.CurrentPoint or nil
 
     for _, c in ipairs(configsToCheck) do
-        for _, pt in ipairs(c.points[team]) do
-            if pt.isCustom then
+        for _, pt in ipairs(AutoLineUps.GetPoints(c.points,team)) do
+            if pt.isCustom or pt.isNiche then
                 local dx = hrpPos.X - pt.targetPosition.X
                 local dz = hrpPos.Z - pt.targetPosition.Z
                 local distSquared = dx * dx + dz * dz
@@ -8599,7 +9191,7 @@ function AutoLineUps.GetActivePoint(shotStyle)
         if curHDist <= triggerRadius and (AutoLineUps.CurrentPoint == lockedPoint or curVDist <= 6)
             and (curHDist - bestDist) < 0.6 then
             for _, c in ipairs(configsToCheck) do
-                for _, pt in ipairs(c.points[team]) do
+                for _, pt in ipairs(AutoLineUps.GetPoints(c.points,team)) do
                     if pt == AutoLineUps.CurrentPoint then
                         return pt, c
                     end
@@ -9827,6 +10419,11 @@ function AutoLineUps.Start()
                 AutoLineUps.CurrentChigiriReuse = reuse
                 reoSkillChanged = true
             end
+        elseif newStyle == "kunigami" then
+            if os.clock()-(AutoLineUps.LastCardsCheck or 0)>=0.15 then
+                AutoLineUps.LastCardsCheck=os.clock()
+                reoSkillChanged=AutoLineUps.GetCards()~=AutoLineUps.CurrentCards
+            end
         elseif newStyle == "rin" then
             local tool = AutoLineUps.GetSkillToolName("skill4")
             if tool ~= AutoLineUps.CurrentRinSkill4 then
@@ -9981,6 +10578,29 @@ Library:CreateSlider(AutoLineUpsSection, {
         end
     end
 })
+
+Library:CreateDropdown(AutoLineUpsSection,{Name="Line Up Source",Options={"Evo","Niche","Both"},Default="Evo",Callback=function(v)
+    if type(v)=="table" then v=v[1] end
+    if v~="Evo" and not AutoLineUps.LoadNiche() then SafeNotify("Put a Niche .json in EvoHubNiche first",4) end
+    AutoLineUps.Config.source=v
+    AutoLineUps.BuildNiche()
+    if AutoLineUps.Enabled then AutoLineUps.CreateMarkers() end
+end})
+Library:CreateButton(AutoLineUpsSection,{Name="Reload Niche JSON",Callback=function()
+    local ok=AutoLineUps.LoadNiche()
+    AutoLineUps.BuildNiche()
+    if AutoLineUps.Enabled then AutoLineUps.CreateMarkers() end
+    if not ok then SafeNotify("No valid Niche JSON found",3) end
+end})
+Library:CreateSlider(AutoLineUpsSection,{Name="Niche Spacing",Min=0,Max=30,Default=8,Step=1,Suffix=" studs",Callback=function(v)
+    AutoLineUps.Config.nicheSpacing=v
+    AutoLineUps.BuildNiche()
+    if AutoLineUps.Enabled then AutoLineUps.CreateMarkers() end
+end})
+Library:CreateSlider(AutoLineUpsSection,{Name="Line Up Transparency",Min=0,Max=100,Default=50,Step=5,Suffix="%",Callback=function(v)
+    AutoLineUps.Config.markerTransparency=v/100
+    for _, marker in pairs(AutoLineUps.Markers) do if marker and marker.Parent then AutoLineUps.PaintMarkerTransparency(marker) end end
+end})
 
 Library:CreateKeybind(AutoLineUpsSection, {
     Name = "Toggle Line Ups",
@@ -10224,6 +10844,7 @@ LineUpCreator = {
         ["94714913486342"] = "otoya",
         ["114955963969575"] = "kiyora",
         ["106320194059952"] = "shidou",
+        ["71166281570409"] = "sae_reflex",
         ["106307629508344"] = "sae_reflex",
         ["83477287588669"] = "sae_reflex",
         ["73786427576386"] = "nagi",
@@ -10246,6 +10867,7 @@ LineUpCreator = {
         ["94714913486342"] = 0.14,
         ["114955963969575"] = 1.3,
         ["106320194059952"] = 0.5,
+        ["71166281570409"] = 0.23,
         ["106307629508344"] = 0.23,
         ["73786427576386"] = 0.45,
         ["98975331828005"] = 0.45,
@@ -10372,10 +10994,15 @@ function LineUpCreator.LoadConfig(mode, map, distance)
             SafeNotify("Invalid lineup file: " .. path, 3)
         end
     elseif mode then
-        SafeNotify("Lineups unavailable: " .. path, 3)
+        if ExecutorCaps.Files and path and not isfile(path) then
+            LineUpCreator.ActivePitch, LineUpCreator.ConfigPath = mode,path
+        else
+            SafeNotify("Lineups unavailable: " .. path, 3)
+        end
     else
         SafeNotify("Pitch unknown: lineups paused", 3)
     end
+    AutoLineUps.BuildNiche()
     if AutoLineUps.Enabled then AutoLineUps.CreateMarkers() end
     if LineUpCreator.RefreshDropdown then LineUpCreator.RefreshDropdown() end
 end
@@ -10400,6 +11027,7 @@ function LineUpCreator.SaveConfig()
 end
 
 function LineUpCreator.ApplyCustomLineUps()
+    AutoLineUps.PointLists={}
     for _, cfg in pairs(AutoLineUps.StylesConfig) do
         for _, points in pairs(cfg.points) do
             for i = #points, 1, -1 do
@@ -10423,6 +11051,7 @@ function LineUpCreator.ApplyCustomLineUps()
                 dropDelay = lineup.dropDelay,
                 dropServerDelay = lineup.dropServerDelay,
                 savedRecord = lineup,
+                cards = lineup.cards,
             })
         end
     end
@@ -10439,7 +11068,7 @@ function LineUpCreator.GetCurrentAnimationId()
         if track.IsPlaying then
             local animId = tostring(track.Animation.AnimationId)
             local num = animId:match("(%d+)$") or animId:match("://(%d+)")
-            if num and LineUpCreator.SkillAnimations[num] then
+            if num and LineUpCreator.SkillAnimations[num] and (LineUpCreator.SkillAnimations[num]~="sae_reflex" or Player:GetAttribute("style")=="sae") then
                 local styleStr = LineUpCreator.SkillAnimations[num]
                 if styleStr == "masterykaiser" then styleStr = "kaiser" end
                 if styleStr == "sae" and IsSaeReflex() then styleStr = "sae_reflex" end
@@ -10485,18 +11114,28 @@ function LineUpCreator.GetMouseTarget()
     return origin + dir * 35
 end
 
-function LineUpCreator.IsNearExistingLineup(position, styleName, team)
+function LineUpCreator.IsNearExistingLineup(position, styleName, team, cards)
     if not position or not styleName or not team then return true end
     local cfg = AutoLineUps.StylesConfig[styleName]
     if cfg and cfg.points[team] then
         for _, pt in ipairs(cfg.points[team]) do
-            if (position - pt.targetPosition).Magnitude < 5 then return true end
+            if (styleName~="kunigami" or (tonumber(pt.cards) or 0)==(cards or 0)) and (position - pt.targetPosition).Magnitude < 5 then return true end
         end
     end
     return false
 end
 
+function LineUpCreator.MyGoals()
+    local chars = Workspace:FindFirstChild("characters")
+    local my = chars and chars:FindFirstChild(Player.Name)
+    local st = my and my:FindFirstChild("state")
+    local goals = st and st:FindFirstChild("goals")
+    return goals and tonumber(goals.Value) or nil
+end
+
 function LineUpCreator.CheckGoalScored()
+    local goals=LineUpCreator.MyGoals()
+    if goals and LineUpCreator.GoalsAtShot then return goals>LineUpCreator.GoalsAtShot end
     local gui = Player:FindFirstChild("PlayerGui")
     local stats = gui and gui:FindFirstChild("playerstatsUI")
     local frame = stats and stats:FindFirstChild("Frame")
@@ -10785,9 +11424,11 @@ function LineUpCreator.OnShotDetected(styleName, savedPosition, savedMouseTarget
     local team = AutoLineUps.GetTeam()
     local isFlow = string.find(styleName, "_flow") ~= nil or styleName == "rin_trivela"
     if not savedPosition or not savedMouseTarget or not team then return end
-    if styleName ~= "yukimiya" and styleName ~= "yukimiya_screw" and LineUpCreator.IsNearExistingLineup(savedPosition, styleName, team) then return end
+    local cards=styleName=="kunigami" and (LineUpCreator.CardsAtShot or AutoLineUps.GetCards()) or nil
+    if styleName ~= "yukimiya" and styleName ~= "yukimiya_screw" and LineUpCreator.IsNearExistingLineup(savedPosition, styleName, team, cards) then return end
 
     LineUpCreator.LastShotData = {
+        cards = cards,
         style = styleName,
         team = team,
         isFlow = isFlow,
@@ -10796,6 +11437,7 @@ function LineUpCreator.OnShotDetected(styleName, savedPosition, savedMouseTarget
         lookVector = savedLookVector and { X = savedLookVector.X, Y = savedLookVector.Y, Z = savedLookVector.Z } or nil,
     }
     LineUpCreator.WaitingForGoal = true
+    LineUpCreator.GoalsAtShot = LineUpCreator.MyGoals()
     LineUpCreator.ShotTime = tick()
 
     if styleName == "yukimiya" or styleName == "yukimiya_screw" then
@@ -10906,8 +11548,10 @@ function LineUpCreator.SaveLatest()
             dropDelay = lineup.dropDelay,
             dropServerDelay = lineup.dropServerDelay,
             savedRecord = lineup,
+                cards = lineup.cards,
         })
     end
+    AutoLineUps.BuildNiche()
     SafeNotify("LineUp saved: " .. lineup.style .. " " .. lineup.team, 3)
     if AutoLineUps.Enabled then AutoLineUps.CreateMarkers() end
     LineUpCreator.LatestLineUp = nil
@@ -10929,7 +11573,7 @@ function LineUpCreator.DeleteLatest()
         if cfg and cfg.points[removed.team] then
             for i = #cfg.points[removed.team], 1, -1 do
                 local pt = cfg.points[removed.team][i]
-                if pt.isCustom and math.abs(pt.targetPosition.X - removed.targetPosition.X) < 2 and math.abs(pt.targetPosition.Z - removed.targetPosition.Z) < 2 then
+                if pt.isCustom and (pt.savedRecord == removed or (not pt.savedRecord and (tonumber(pt.cards) or 0)==(tonumber(removed.cards) or 0) and math.abs(pt.targetPosition.X - removed.targetPosition.X) < 2 and math.abs(pt.targetPosition.Z - removed.targetPosition.Z) < 2)) then
                     table.remove(cfg.points[removed.team], i)
                     break
                 end
@@ -11036,6 +11680,7 @@ function LineUpCreator.Start()
             end
         end
         if animId and animStyle then
+            if animId~=lastAnimId then LineUpCreator.CardsAtShot=animStyle=="kunigami" and AutoLineUps.GetCards() or nil end
             if animId ~= lastAnimId then
                 lastAnimId = animId
                 lastAnimStyle = animStyle
@@ -11221,7 +11866,8 @@ local function GetLineUpOptions()
                 local screwText = string.find(lineup.style, "_screw") and " (screw)" or ""
                 local trivelaText = string.find(lineup.style, "_trivela") and " (trivela)" or ""
                 local mirrorText = string.find(lineup.style, "_mirror") and " (mirror zone)" or ""
-                table.insert(options, displayIndex .. ". " .. lineup.team .. flowText .. curveText .. strongText .. screwText .. trivelaText .. mirrorText)
+                local cardText = lineup.style=="kunigami" and (" ("..tostring(lineup.cards or 0).." cards)") or ""
+                table.insert(options, displayIndex .. ". " .. lineup.team .. flowText .. curveText .. strongText .. screwText .. trivelaText .. mirrorText .. cardText)
                 LineUpIndexMap[displayIndex] = i
                 displayIndex = displayIndex + 1
             end
@@ -11287,7 +11933,7 @@ Library:CreateButton(LineUpCreatorSection, {
         if cfg and cfg.points[removed.team] then
             for i = #cfg.points[removed.team], 1, -1 do
                 local pt = cfg.points[removed.team][i]
-                if pt.isCustom and math.abs(pt.targetPosition.X - removed.targetPosition.X) < 2 and math.abs(pt.targetPosition.Z - removed.targetPosition.Z) < 2 then
+                if pt.isCustom and (pt.savedRecord == removed or (not pt.savedRecord and (tonumber(pt.cards) or 0)==(tonumber(removed.cards) or 0) and math.abs(pt.targetPosition.X - removed.targetPosition.X) < 2 and math.abs(pt.targetPosition.Z - removed.targetPosition.Z) < 2)) then
                     table.remove(cfg.points[removed.team], i)
                     break
                 end
@@ -13700,8 +14346,6 @@ do
     MoveBuff.Create(BaseMoveSection,
         { name = "Side Dash Distance Increase", animIds = { ["114016332539655"] = "Right", ["100207093237932"] = "Left" }, delay = 0, duration = 0.4, maxDistance = 10, defaultDistance = 4, isDirectional = true })
     MoveBuff.Create(BaseMoveSection,
-        { name = "Doberman Charge", animIds = { "118833138118261" }, delay = 0.8, duration = 0.5, maxDistance = 15, defaultDistance = 6 })
-    MoveBuff.Create(BaseMoveSection,
         { name = "Dive Distance Increase", animIds = { "90537955276413" }, delay = 0.05, duration = 0.55, maxDistance = 10, defaultDistance = 4 })
     MoveBuff.Create(BaseMoveSection,
         { name = "Side Dive Distance Increase", animIds = { ["77573911221465"] = "Left", ["98466858696699"] = "Right" }, delay = 0.05, duration = 0.55, maxDistance = 10, defaultDistance = 4, isDirectional = true })
@@ -15392,6 +16036,7 @@ do
         { name = "Full Breakthrough Distance Increase", animIds = { "96872849167773", "97563821982092", "105545130257223", "134599636818066" }, delay = 0.4, duration = 0.4, maxDistance = 10, defaultDistance = 4, useMovement = true })
 
     local YukimiyaChainSection = Library:CreateSection(YukimiyaCat, "Awakening Chain", "right")
+    AzlLife.YukiMobileSection=YukimiyaChainSection
     local YukiChain = {
         Enabled = false,
         OnlyAwk = true,
@@ -15783,6 +16428,12 @@ do
     local function NextDirection(run, position)
         run.dash = run.dash + 1
         local forward = run.forward
+        if KingsPath.Mode=="Camera" then
+            local cam=Workspace.CurrentCamera
+            local look=cam and Flat(cam.CFrame.LookVector)
+            if look and look.Magnitude>0.01 then return look.Unit end
+            return forward
+        end
         local side, length = SIDES[run.dash] or 0, LENGTHS[run.dash] or 40
         local right = Vector3.new(-forward.Z, 0, forward.X)
         local chosen = forward
@@ -15835,6 +16486,11 @@ do
         end
         local push = root:FindFirstChildOfClass("BodyVelocity")
         if not push or active.dash < 3 then return end
+        if KingsPath.Mode=="Camera" then
+            local cam=Workspace.CurrentCamera
+            local look=cam and Flat(cam.CFrame.LookVector)
+            if look and look.Magnitude>0.01 then active.slide=look.Unit end
+        end
         active.slide = active.slide or NextDirection(active, root.Position)
         push.Velocity = active.slide * Flat(push.Velocity).Magnitude + Vector3.new(0, push.Velocity.Y, 0)
     end
@@ -15899,7 +16555,7 @@ do
     })
     Library:CreateDropdown(KingsPathSection, {
         Name = "King's Path Mode",
-        Options = { "Straight", "Dodge" },
+        Options = { "Straight", "Dodge", "Camera" },
         Default = "Straight",
         Callback = function(v) KingsPath.Mode = v end
     })
@@ -18306,6 +18962,115 @@ do
         Default = false,
         Callback = function(v) if v then AutoFinalMatchup.Start() else AutoFinalMatchup.Stop() end end
     })
+    do
+        local STEP = "AzlRinAutoWeave"
+        local SLIDE, HOLD, PREDICT = 11, 0.12, 0.25
+        local RinWeave = { Enabled = false, Range = 25, Handled = setmetatable({}, { __mode = "k" }) }
+
+        local function Flat(v)
+            return Vector3.new(v.X, 0, v.Z)
+        end
+
+        function RinWeave.Enemies()
+            local list = {}
+            local chars = Workspace:FindFirstChild("characters")
+            local mine = GetTeam(Player.Name)
+            if not chars or not mine then return list end
+            for _, model in ipairs(chars:GetChildren()) do
+                local root = model.Name ~= Player.Name and model:FindFirstChild("HumanoidRootPart")
+                local team = root and GetTeam(model.Name)
+                if team and team ~= mine then table.insert(list, { model = model, root = root }) end
+            end
+            return list
+        end
+
+        function RinWeave.FindTackle(position, enemies)
+            for _, enemy in ipairs(enemies) do
+                local toMe = Flat(position - enemy.root.Position)
+                local facing = Flat(enemy.root.CFrame.LookVector)
+                local close = toMe.Magnitude <= AutoCounter.CloseDistance
+                if close or (toMe.Magnitude <= RinWeave.Range and facing.Magnitude > 0.01 and facing.Unit:Dot(toMe.Unit) > 0.9) then
+                    local hum = enemy.model:FindFirstChildOfClass("Humanoid")
+                    local animator = hum and hum:FindFirstChildOfClass("Animator")
+                    for _, track in ipairs(animator and animator:GetPlayingAnimationTracks() or {}) do
+                        local id = track.Animation and tostring(track.Animation.AnimationId):match("%d+")
+                        if AutoCounter.TackleAnims[id] and not RinWeave.Handled[track] and track.TimePosition <= 0.5 then
+                            return track
+                        end
+                    end
+                end
+            end
+            return nil
+        end
+
+        function RinWeave.PickSide(root, moveDirection, enemies)
+            local right = Flat(root.CFrame.RightVector).Unit
+            local held = moveDirection:Dot(right)
+            if math.abs(held) > 0.5 then return held > 0 and -1 or 1 end
+            local best, bestSpace = 1, -1
+            for _, side in ipairs({ 1, -1 }) do
+                local target = Flat(root.Position) + right * side * SLIDE
+                local space = math.huge
+                for _, enemy in ipairs(enemies) do
+                    local future = Flat(enemy.root.Position + enemy.root.AssemblyLinearVelocity * PREDICT)
+                    space = math.min(space, (future - target).Magnitude)
+                end
+                if space > bestSpace then best, bestSpace = side, space end
+            end
+            return best
+        end
+
+        function RinWeave.Push(hum, root, side)
+            local start = os.clock()
+            RunService:UnbindFromRenderStep(STEP)
+            RunService:BindToRenderStep(STEP, Enum.RenderPriority.Input.Value + 1, function()
+                if not AzlLife.Active or not RinWeave.Enabled or Player:GetAttribute("style")~="rin" or os.clock() - start > HOLD or not root.Parent or Player.Character~=root.Parent then
+                    RunService:UnbindFromRenderStep(STEP)
+                    return
+                end
+                hum:Move(Flat(root.CFrame.RightVector).Unit * side, false)
+            end)
+        end
+
+        function RinWeave.Step()
+            if not RinWeave.Enabled or Player:GetAttribute("style")~="rin" or os.clock()-(RinWeave.Last or 0)<0.033 then return end
+            RinWeave.Last=os.clock()
+            local char = Player.Character
+            if not char or char:GetAttribute("daitsinobakudan") ~= true or not HasBall() then return end
+            local root = char:FindFirstChild("HumanoidRootPart")
+            local hum = char:FindFirstChildOfClass("Humanoid")
+            if not root or not hum then return end
+            local enemies = RinWeave.Enemies()
+            local tackle = RinWeave.FindTackle(root.Position, enemies)
+            if not tackle then return end
+            RinWeave.Handled[tackle] = true
+            RinWeave.Push(hum, root, RinWeave.PickSide(root, hum.MoveDirection, enemies))
+        end
+
+        local function SetWeave(v)
+            RinWeave.Enabled = v == true
+            if RinWeave.Connection then
+                RinWeave.Connection:Disconnect()
+                RinWeave.Connection = nil
+            end
+            pcall(function() RunService:UnbindFromRenderStep(STEP) end)
+            if v then RinWeave.Connection = AzlLife.Connect(RunService.Heartbeat, RinWeave.Step) end
+        end
+
+        AzlLife.RegisterStop(function() SetWeave(false) end)
+        local RinWeaveSection = Library:CreateSection(RinCat, "Occlusion Break", "right")
+        Library:CreateToggle(RinWeaveSection, {
+            Name = "Auto Side Weave",
+            Default = false,
+            Callback = SetWeave
+        })
+        Library:CreateSlider(RinWeaveSection, {
+            Name = "Side Weave Range",
+            Min = 10, Max = 60, Default = 25, Step = 1, Suffix = " studs",
+            Callback = function(v) RinWeave.Range = v end
+        })
+    end
+
     local RinStealSection = Library:CreateSection(RinCat, "Destroyer Auto Steal", "right")
     Library:CreateToggle(RinStealSection, {
         Name = "Enable Destroyer Auto Steal",
@@ -20612,11 +21377,292 @@ Library:CreateColorPicker(MiscUISection, {
     Name = "UI Color",
     Default = Color3.fromRGB(149, 138, 204),
     Callback = function(color)
-        if Library.UpdateAccentColor then
-            Library:UpdateAccentColor(color)
-        end
+        UISettings.Accent=color
+        if Library.Christmas and Library.Christmas.Active then Library.Christmas.Paint()
+        elseif Library.UpdateAccentColor then Library:UpdateAccentColor(color) end
     end
 })
+
+do
+    local Christmas = { Active = false, Mode = "Until Dec 26" }
+    Library.Christmas = Christmas
+
+    local EVO_LOGO = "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"
+    local XMAS_LOGO = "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"
+    local SNOW_TOP = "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"
+    local ICE_FRAME = "iVBORw0KGgoAAAANSUhEUgAAAZAAAADgCAMAAAAaNMCLAAABC2lDQ1BJQ0MgUHJvZmlsZQAAeJyVkLFOwlAUhr+LJILBOMjAwNCBgUWCDsaBCYaGzRRJKE5tKV2gbW5rfAHZGFjZiItvIK/ghomJg5OPQEh0NtdqysLAmb785885/zkgXgCydRj7sTT0ptYz+9rhJwKhOmA5UcjuEvD9nnjfzti/8gM3coA1UJE9sw+iCBS9hKuK7YQbiu/jMAZxrVjeGC0QA6DqbbG9xU4olX8KNMajO7XrLzcF1+92gBxQJsJAp6nuTyzBI1x9wcEs1ew5LCdQ+ki1ygJOHuB5lWrpT0JLWr9SFsgMh7B5gmMTTl/h6Pb/ETuyqXlldAICPEa4aLTxcaihcUGdcy5/AKbWPz8bOFjoAAAAkFBMVEVsm5+hzN2kytTZ7vR7sshyfX2Zp7B0nK51m6yTq82BprdieqN79/efx9mKscJgnXyBpbd/f/+Rt8YVf3+bydqZzLIuoaGAprh9q8AAAAB7orUA//95obKm0tx3nrCm0uKNssh2nrCAp7p8praPuLhsmJgAAP////9xjKekzdyVysp0mbGQqLuiudCOtcZufpnwoyO+AAAAMHRSTlMM7wv3DAULnmYQ0wcCofIHbQJYBEUKBbL/APIB1OjX+wzk+wwLCQEBCfQJCw0L+gnhWGd+AAAJKklEQVR42u2diXKrOhKGBceAlyRnucuMFJudGLO+/9tNtwSOndhO5k7VuHPq/ysJoKW1fBECIYTSeq91uIzWT96sg9NuZzfejpQctfsvdRbhffSE03mVdxLPhT3197wPEjo3/y41svXGguclb44/X7LDadbOqofdE+9o+00aHNHWM4VzNTwMw9O/fnQWhaI/4Q9jvG8sskH+h0MyFceRcUl5x+3sMh171w6uinNjM3/i5tJyLrujE1eRNx0eXLldRVwyu5tqJNldcGcDXPhTh7fxJ/rnsVwlH3eT3WmQC+W9aNw72JDeMR+2DLbMiav6w5D/qAiG2gdFNAwJuyXkaGLS9tMy5uww3h4jm9NA5l3E+NT36H0e25j4GMJsX/MV29in8aZ8ZMacp+WOZqerJXsXa84gx7BGs4zzdh4stlVlLkV+q4zEockMRTtGiO1PfvjmWsMQNcFehToaPNs4PO9X2HVd36dpl1r1Zemnvt+UZUMbv2n8Ji3TdEXuiyZNm6YsVEnBy7Ivm7JZUQAO5FPwtCdDZcnBS5+MUvxVuqKQZWd/0pJikye79H2j0gXvkkkyW5Zhb212qd/4aVl0q7Inj9Snn1Xj8taUaVeQS0P6K+xDityXIdntSuvrWwslJ9MXZUclIuucRNqohjOyomzyEZWJMteTMyevFFnoOps1G7rv6YBzljahT/XRk1JruPT9v9iJ9qj4jc1XQ6EbrqrepsTloWx0NhJloCsLFy7t/QUF4wL5pXqkFmQbSaQflP6Rew7H40pDd1FHRBiJ9++lVt12oJMV8fiT+vZg/wz9v7VXWv/pWSLDtlRLc7A8fO0H+F+9j/Yr7fN1zredWaootyeslX5AxdxPIRFJqInkkYqe6OqKuo8QtXJPPej0MUm+DZHaDon32NH9CHRnIvrRS4YtAfF+aZyvBHQke/3LYyAmG/c4XwnQHw96nTMQ0/EYCnRvPWt/bSyQEkBkAUkBRAaQ0gCIKCApgIi6zJqB5AAiq4XkDYDIOmUpAJEEJKc+5BnVASDQVSAKQARdZa3zfIE+RAaQwgExACLnlBXjlIVOHUKn/uVuDAEEQKD3QBa2UzcmBBBZQEoAEQNkeh4CILjKggAEQCAA+Q069dwUGFyUAaQDEJlAcNkrpg/JAUSLemIIILKA5AACINBHU0n5KgtARABZ4CpL4KwTtBA5QBSAyALS4JQls1MHEElAaPWmBYBoUbNOAETWK204Zcma22twlSUFiMrmPgTPQ6QAiRkIWogQIMUEBH2IlD4ks516BiCSltbAKQtAoA8Wn8GNobBJDmghAALdmkoKIMJaSAcgQm4McwAR2EIMgIhpIbgPkQmkBRBZg4t4LVoIkDZzD6gwuChl6CRzqwEBiBAgYeZuDDGWJalTJyDo1EUBwVWWJCDoQ0T1IZiXJfKZOjp1aU8MsZKDsLm9WC9LEpAYQIQBwVUW1u2F8Ez9C02Uy/EdQ1mXvQACINBHfQiAoFOHcNmLFeUgAPktlokFEHFfiwYQYV+LBhAAga506phsLe91BADRkhZSNhmAyDplZZh1ImxeFlqImJmLrlPHVZYkIJjbCyDQ1Q+65HgdQeIXdlYAguF36AYQhWfqsoBgVVIpQHK0EExygD4DBC1E1MxFAEELga5eZa3zHHN7ZZ2ycrQQSUDWAAIg0G0g6ENkrQYEINKWZ8IpS9jCAXiDShgQjGUJm0oKIMKeh+CZOoBAAPIlbgwBROLwO4ZOpAHBJAcAgfCO4Re6U0enLgsI3qCSNXSC1YBkvY6A16LlvR+C+xBxa50AiJzVgPCASt73Q9CHYM1FCEBwyoL+6UfBAARAoIufXgUQmS0Ew+9ilmfKAQQT5aAP11wEEHyuArr1OgKAaBmrkhYYOpEJBH0IPt8NXenUY1xlYaIchO+HYOgE+l/W7QUQOfOy1rjKkvYGFQYXMdoLfTDai9nvAALheQju1KF/9nUEnLLEAFETEAUgsqYBdQAiZKJc5obfQwARBSRDpy7qiSGussQBwSQHAIEw2Rp9CIQW8uXv1DG4iNFeCEC+0DuGACISCO5D8Fo0dBUIVgOS2EIABKcs6NYpC0CELa2BU5YIICsAwUfBoE9MlEMfAiCQvvCeeoqZizKBoIUACIQ+BCs5QADy27ywgxtDAIFudeoAIqoPwRtUooDkBh+WFNZCOgABEOgGEJyytIyxrAVe2MEbVNAnrrIARBgQhT5E2o0hgAgb7QUQzO2FLizPlBGQKM+V/onquL8CrXIGMgxL2ocEAFkOObeQQ1xtcN17/xv1YBMPJlLL7EBNpEIvcu/2Uelo8MxStfGaNlqHwfNNvby88B/Nm9nl+d3uidvb6Pav1i8XTb+c7zzfTmMOdxb+1fnMKv2l4jrPeW9yfXmTh6uZv1ofl4r4zs7LJY+TfdrZ/9xovcySp6xQtPWSLFrgf/S+aqMs8bKlVoGOzCF5ipcqqIu2bau2rYuirmvab+u6oOOirqpKBVVRtFVQqapVSlWqHpWiQFVV0CGFH6uqJueCNlXL8cdasaWQ9utqpIh1HQTkW1NstlhReoUaC4r0XZFDW6uxCka2R8mRTYoQBnVLKbFhcqUMsc9mU3Ii5KrG2RT7k5mWMlBzGpTKOHLMsdpU1R9/VwFZDr7/XdiAFJGcv1MsMkPRyVQQbEaOpzjvVVuNtkA1O9ntyOnYaumorKMagw0XpCpsyUfODCVXqY3NzkiiLdenjUeF+m7LRPXVujqwNWxtFtVGLeM8OWTRw0/1HGwiMySHYVhvSTFreyI+sm7x9JfcjMni2dfuxPY3niPYwNsp8OTqfp0NFzo+T8QZmw3GJ3kxdHnuDuYoR98pR/Gp77xzXpJX7+OxC+ByevSbDb2phpNsbuPz9Oaj8+QmC/FrNuPtaZmn+nGeJh+8ZDBxqwMeNtlEmRlIOVW0+VCfCAJ9XhnJ5E/DYLKoJRiK7xA1tRgn8o23/A85yzhHJ7vHlMkMm2LEdofN2u1EjA/tgW1N2UTRWnLZsP8Zx6hWr/FtItmJpmBxNsefM2Vd5yRcunMQ27IyLorLyzHpeSfbTuWYQjtL5pgie9kaeK0LF91kZ3mb3FxU2zSy1yIea89F4kYyVeXsxQ3EbiPFtyL6P7u3fSRI9Lp0AAAAAElFTkSuQmCC"
+    local ACCENT = Color3.fromRGB(84, 190, 112)
+    local SNOW = Color3.fromRGB(236, 240, 247)
+    local DARK_RED = {
+        BG = Color3.fromRGB(46, 10, 15),
+        TopBar = Color3.fromRGB(36, 8, 12),
+        Sidebar = Color3.fromRGB(52, 12, 17),
+        Section = Color3.fromRGB(66, 17, 23),
+        Element = Color3.fromRGB(94, 30, 38),
+        Border = Color3.fromRGB(110, 42, 50),
+        SliderBg = Color3.fromRGB(100, 34, 42)
+    }
+    local NORMAL = {}
+    for name in pairs(DARK_RED) do NORMAL[name] = Library.Colors and Library.Colors[name] end
+
+    local BULB_COLORS = { Color3.fromRGB(255, 200, 70), Color3.fromRGB(255, 92, 92), Color3.fromRGB(96, 210, 126), Color3.fromRGB(110, 175, 255) }
+    local WIRE_LOOPS = 7
+    local WIRE_STEPS = 6
+    local WIRE_TOP = 29
+    local WIRE_SAG = 7
+    local FLAKE_COUNT = IS_MOBILE and 12 or 24
+    local CLUMP_COUNT = IS_MOBILE and 2 or 4
+    local layer, trim
+    local ice = {}
+
+    function Christmas.LoadImage(fileName, data)
+        local toAsset = getcustomasset or getsynasset
+        if not ExecutorCaps.Files or not toAsset then return nil end
+        local ok, asset = pcall(function()
+            local path = "EvoHubAlpha/" .. fileName
+            if not isfolder("EvoHubAlpha") then makefolder("EvoHubAlpha") end
+            if not isfile(path) then
+                local alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+                local bytes, value, bits = {}, 0, 0
+                for char in data:gmatch("[%w%+/]") do
+                    value = value * 64 + alphabet:find(char, 1, true) - 1
+                    bits = bits + 6
+                    if bits >= 8 then
+                        bits = bits - 8
+                        table.insert(bytes, string.char(value // 2 ^ bits))
+                        value = value % 2 ^ bits
+                    end
+                end
+                writefile(path, table.concat(bytes))
+            end
+            return toAsset(path)
+        end)
+        return ok and asset or nil
+    end
+
+    local function AddFrame(parent, width, height, color)
+        local frame = AzlLife.New("Frame")
+        frame.BorderSizePixel = 0
+        frame.Size = UDim2.fromOffset(width, height)
+        frame.BackgroundColor3 = color
+        AzlLife.New("UICorner", frame).CornerRadius = UDim.new(1, 0)
+        frame.Parent = parent
+        return frame
+    end
+
+    local function AddLayer(name, zIndex, clips)
+        local frame = AzlLife.New("Frame")
+        frame.Name = name
+        frame.Size = UDim2.fromScale(1, 1)
+        frame.BackgroundTransparency = 1
+        frame.ClipsDescendants = clips
+        frame.ZIndex = zIndex
+        frame.Parent = Window.Main
+        return frame
+    end
+
+    local function AddSnowCap()
+        local asset = Christmas.LoadImage("evo_snow_ice.png", SNOW_TOP)
+        if not asset then
+            AddFrame(trim, Window.Main.Size.X.Offset, 7, SNOW).Position = UDim2.fromOffset(0, -4)
+            return
+        end
+        local cap = AzlLife.New("ImageLabel")
+        cap.Name = "SnowCap"
+        cap.Position = UDim2.fromOffset(0, -26)
+        cap.Size = UDim2.new(1, 0, 0, 30)
+        cap.BackgroundTransparency = 1
+        cap.Image = asset
+        cap.Parent = trim
+    end
+
+    local function AddIceFrame(panel)
+        if not panel or panel:FindFirstChild("IceFrame") then return end
+        local asset = Christmas.LoadImage("evo_ice_frame.png", ICE_FRAME)
+        if not asset then return end
+        local frame = AzlLife.New("ImageLabel")
+        frame.Name = "IceFrame"
+        frame.Position = UDim2.fromOffset(-2, -2)
+        frame.Size = UDim2.new(1, 4, 1, 4)
+        frame.BackgroundTransparency = 1
+        frame.Image = asset
+        frame.ScaleType = Enum.ScaleType.Slice
+        frame.SliceCenter = Rect.new(18, 18, 382, 206)
+        frame.SliceScale = 0.66
+        frame.Parent = panel
+        table.insert(ice, frame)
+    end
+
+    local function AddLights(width)
+        local bulbs = {}
+        local loopWidth = width / WIRE_LOOPS
+        local function Sag(t) return WIRE_TOP + WIRE_SAG * 4 * t * (1 - t) end
+        for loop = 0, WIRE_LOOPS - 1 do
+            for step = 1, WIRE_STEPS do
+                local t1, t2 = (step - 1) / WIRE_STEPS, step / WIRE_STEPS
+                local from = Vector2.new((loop + t1) * loopWidth, Sag(t1))
+                local to = Vector2.new((loop + t2) * loopWidth, Sag(t2))
+                local delta = to - from
+                local wire = AddFrame(trim, delta.Magnitude + 1, 2, Color3.fromRGB(38, 96, 60))
+                wire.AnchorPoint = Vector2.new(0.5, 0.5)
+                wire.Position = UDim2.fromOffset((from.X + to.X) / 2, (from.Y + to.Y) / 2)
+                wire.Rotation = math.deg(math.atan2(delta.Y, delta.X))
+            end
+            for i = 1, 4 do
+                local t = (i - 0.5) / 4
+                local bulb = AddFrame(trim, 5, 7, BULB_COLORS[i])
+                bulb.AnchorPoint = Vector2.new(0.5, 0)
+                bulb.Position = UDim2.fromOffset((loop + t) * loopWidth, Sag(t))
+                table.insert(bulbs, bulb)
+            end
+        end
+        return bulbs
+    end
+
+    function Christmas.MenuLogo()
+        if Christmas.Active then return Christmas.LoadImage("evo_icon_xmas.png", XMAS_LOGO) end
+        return Christmas.LoadImage("evo_icon.png", EVO_LOGO)
+    end
+
+    local function BuildTheme()
+        local width, height = Window.Main.Size.X.Offset, Window.Main.Size.Y.Offset
+        layer = AddLayer("ChristmasSnow", 50, true)
+        trim = AddLayer("ChristmasTrim", 51, false)
+        AddSnowCap()
+        local bulbs = AddLights(width)
+
+        local flakes, clumps = {}, {}
+        for i = 1, FLAKE_COUNT do
+            local size = math.random(2, 4)
+            local frame = AddFrame(layer, size, size, SNOW)
+            frame.BackgroundTransparency = 0.65 - size * 0.08
+            flakes[i] = { Frame = frame, X = math.random() * width, Y = math.random() * height, Speed = 14 + size * 7, Phase = math.random() * 6 }
+        end
+        for i = 1, CLUMP_COUNT do
+            local size = math.random(4, 6)
+            clumps[i] = { Frame = AddFrame(layer, size, size, SNOW), X = math.random() * width, Y = 0, Speed = 0, DropAt = os.clock() + i }
+        end
+
+        local slides = {}
+        for i, edge in ipairs({ 0, width }) do
+            local frame = AddFrame(trim, 8, 6, SNOW)
+            frame.AnchorPoint = Vector2.new(0.5, 0.5)
+            frame.BackgroundTransparency = 1
+            slides[i] = { Frame = frame, Edge = edge, Side = i == 1 and -1 or 1, Out = -20, Y = 0, Push = 4, Fall = 0, StartAt = os.clock() + i * 2 }
+        end
+
+        local current = layer
+        AzlLife.Spawn(function()
+            local blinkAt, lit = 0, false
+            while AzlLife.Active and current.Parent and not Library.Unloaded do
+                if Window.Visible then
+                    local dt = math.min(task.wait(0.05), 0.1)
+                    local now = os.clock()
+                    for _, flake in ipairs(flakes) do
+                        flake.Y = flake.Y + flake.Speed * dt
+                        if flake.Y > height then flake.X, flake.Y = math.random() * width, 0 end
+                        flake.Frame.Position = UDim2.fromOffset(flake.X + math.sin(now + flake.Phase) * 8, flake.Y)
+                    end
+                    for _, clump in ipairs(clumps) do
+                        if now >= clump.DropAt then
+                            clump.Speed = clump.Speed + 260 * dt
+                            clump.Y = clump.Y + clump.Speed * dt
+                            if clump.Y > height then
+                                clump.X, clump.Y, clump.Speed = math.random() * width, 0, 0
+                                clump.DropAt = now + math.random(5, 30) / 10
+                            end
+                        end
+                        clump.Frame.Position = UDim2.fromOffset(clump.X, clump.Y)
+                    end
+                    for _, slide in ipairs(slides) do
+                        if now >= slide.StartAt then
+                            slide.Out = slide.Out + slide.Push * dt
+                            if slide.Out < 0 then
+                                slide.Push = slide.Push + 14 * dt
+                                slide.Y = -4 - math.sqrt(-slide.Out * 5)
+                                slide.Frame.BackgroundTransparency = math.max(0, 1 - (slide.Out + 20) / 6)
+                            else
+                                slide.Fall = slide.Fall + 260 * dt
+                                slide.Y = slide.Y + slide.Fall * dt
+                                slide.Frame.BackgroundTransparency = math.clamp(slide.Y / height, 0, 1)
+                            end
+                            slide.Frame.Position = UDim2.fromOffset(slide.Edge + slide.Side * slide.Out, slide.Y)
+                            if slide.Y > height then
+                                slide.Out, slide.Push, slide.Fall = -20, 4, 0
+                                slide.StartAt = now + math.random(20, 60) / 10
+                            end
+                        end
+                    end
+                    if now >= blinkAt then
+                        blinkAt, lit = now + 0.7, not lit
+                        for i, bulb in ipairs(bulbs) do
+                            bulb.BackgroundTransparency = (i % 2 == 0) == lit and 0 or 0.65
+                        end
+                    end
+                else
+                    task.wait(0.3)
+                end
+            end
+        end)
+    end
+
+    function Christmas.Paint()
+        local personal = UISettings.Accent or Color3.fromRGB(149, 138, 204)
+        local accent = Christmas.Active and ACCENT or personal
+        local from, to = DARK_RED, NORMAL
+        if Christmas.Active then
+            from, to = NORMAL, DARK_RED
+            AddIceFrame(Library.KeybindsWindow and Library.KeybindsWindow.Frame)
+            AddIceFrame(Window.Watermark and Window.Watermark.Frame:FindFirstChild("WatermarkFrame"))
+        end
+        local swap = {}
+        for name, color in pairs(to) do
+            if from[name] then swap[from[name]:ToHex()] = color end
+            if Library.Colors then Library.Colors[name] = color end
+        end
+        for gui in pairs(Library.Guis or {}) do
+            for _, object in ipairs(typeof(gui)=="Instance" and gui:GetDescendants() or {}) do
+                if object:IsA("GuiObject") then
+                    local color = swap[object.BackgroundColor3:ToHex()]
+                    if color then object.BackgroundColor3 = color end
+                    if object:IsA("ScrollingFrame") then object.ScrollBarImageColor3 = accent end
+                elseif object:IsA("UIStroke") then
+                    local color = swap[object.Color:ToHex()]
+                    if color then object.Color = color end
+                end
+            end
+        end
+        if Library.UpdateAccentColor then Library:UpdateAccentColor(accent) end
+        if Window.MobileButton then Window.MobileButton.BackgroundColor3 = personal end
+    end
+
+    function Christmas.Apply()
+        local date = os.date("*t")
+        local inSeason = date.month == 12 and date.day < 26
+        Christmas.Active = Christmas.Mode == "On" or (Christmas.Mode == "Until Dec 26" and inSeason)
+        if Christmas.Active and not layer and Window.Main then
+            BuildTheme()
+        elseif not Christmas.Active and layer then
+            layer:Destroy()
+            trim:Destroy()
+            for _, frame in ipairs(ice) do frame:Destroy() end
+            layer, trim, ice = nil, nil, {}
+        end
+        local logo = Window.MobileButton and Window.MobileButton:FindFirstChild("EvoLogo")
+        if logo then local asset=Christmas.MenuLogo(); if asset then logo.Image=asset end end
+        Christmas.Paint()
+    end
+
+    Library:CreateDropdown(MiscUISection, {
+        Name = "Christmas Theme",
+        Options = { "Until Dec 26", "On", "Off" },
+        Default = "Until Dec 26",
+        Callback = function(v)
+            Christmas.Mode = v
+            if Library.HubReady then pcall(Christmas.Apply) end
+        end
+    })
+end
 
 Library:CreateToggle(MiscUISection, {
     Name = "Watermark",
@@ -21065,10 +22111,51 @@ if IS_MOBILE then
         end)
     end
 
+    local function ApplyMenuLogo(btn)
+        for _, ch in ipairs(btn:GetChildren()) do
+            if ch:IsA("TextLabel") then ch.Visible = false end
+        end
+        local text = AzlLife.New("TextLabel")
+        text.Name = "EvoLogoText"
+        text.AnchorPoint = Vector2.new(0.5, 0.5)
+        text.Position = UDim2.fromScale(0.5, 0.5)
+        text.Size = UDim2.fromScale(0.8, 0.5)
+        text.BackgroundTransparency = 1
+        text.Text = "EVO"
+        text.TextColor3 = Color3.new(1, 1, 1)
+        text.TextScaled = true
+        text.Font = Enum.Font.GothamBold
+        text.ZIndex = 101
+        text.Parent = btn
+
+        local asset = Library.Christmas.MenuLogo()
+        if not asset then return end
+        local logo = AzlLife.New("ImageLabel")
+        logo.Name = "EvoLogo"
+        logo.AnchorPoint = Vector2.new(0.5, 0.5)
+        logo.Position = UDim2.fromScale(0.5, 0.5)
+        logo.Size = UDim2.fromScale(1, 1)
+        logo.BackgroundTransparency = 1
+        logo.Image = asset
+        logo.ZIndex = 102
+        AzlLife.New("UICorner", logo).CornerRadius = UDim.new(0, 12)
+        logo.Parent = btn
+
+        AzlLife.Spawn(function()
+            for _ = 1, 50 do
+                if logo.IsLoaded or not logo.Parent then break end
+                task.wait(0.1)
+            end
+            text.Visible = not logo.IsLoaded
+        end)
+    end
+
     local function applyMenuStyle()
         if not patchedMenuBtn or not patchedMenuBtn.Parent then return end
         patchedMenuBtn.Size = UDim2.fromOffset(MobileCfg.MenuSize, MobileCfg.MenuSize)
         patchedMenuBtn.BackgroundTransparency = MobileCfg.MenuTransparency
+        local logo=patchedMenuBtn:FindFirstChild("EvoLogo")
+        if logo then logo.ImageTransparency=MobileCfg.MenuTransparency end
     end
 
     local function applyMenuPos(preset)
@@ -21100,6 +22187,7 @@ if IS_MOBILE then
         safeInteract.Parent = btn
 
         patchedMenuBtn = btn
+        ApplyMenuLogo(btn)
         applyMenuStyle()
         bindSafeMobileBtn(
             sg,
@@ -21116,6 +22204,7 @@ if IS_MOBILE then
     AzlLife.Defer(patchMenuButton)
 
     local function setBreakThroughMobileBtn(v)
+        v = v and Player:GetAttribute("style") == "yukimiya"
         if v and not btMobileBtn then
             local sg = AzlLife.New("ScreenGui")
             sg.Name = "MobileBtn_BreakThrough"
@@ -21170,6 +22259,7 @@ if IS_MOBILE then
                 end
             )
             btMobileBtn = { GUI = sg, Frame = fr }
+            AzlLife.PaintMobileButton(fr)
         elseif not v and btMobileBtn then
             pcall(function() btMobileBtn.GUI:Destroy() end)
             btMobileBtn = nil
@@ -21256,11 +22346,19 @@ if IS_MOBILE then
         end
     })
 
-    Library:CreateToggle(MiscMobileSection, {
+    Library:CreateSlider(MiscMobileSection,{Name="Action Button Transparency",Min=0,Max=90,Default=25,Step=5,Suffix="%",Callback=function(v)
+        AzlLife.MobileTransparency=v/100
+        if btMobileBtn then AzlLife.PaintMobileButton(btMobileBtn.Frame) end
+        for _, mb in ipairs(_G._EvoMobileActionBtns or {}) do if mb then AzlLife.PaintMobileButton(mb.Frame) end end
+    end})
+    Library:CreateToggle(AzlLife.YukiMobileSection or MiscMobileSection, {
         Name = "Break Through Mobile Button",
         Default = false,
-        Callback = function(v) setBreakThroughMobileBtn(v) end
+        Callback = function(v) MobileCfg.BreakThroughEnabled=v; setBreakThroughMobileBtn(v) end
     })
+    AzlLife.Connect(Player:GetAttributeChangedSignal("style"),function()
+        setBreakThroughMobileBtn(MobileCfg.BreakThroughEnabled)
+    end)
 end
 
 
@@ -21302,6 +22400,22 @@ function KeybindUtil.FindToggle(path)
     end
     if found then KeybindUtil.ToggleCache[path] = found end
     return found
+end
+
+if AzlLife.NewUI then
+    function AzlLife.SortStyles()
+        if not PlayerTab.Categories then return end
+        local style=Player:GetAttribute("style")
+        local function rank(c)
+            if c.Name=="Base Moves" then return 1 end
+            return KeybindUtil.Matches(c.Name,style) and 0 or 2
+        end
+        table.sort(PlayerTab.Categories,function(a,b) local ra,rb=rank(a),rank(b); if ra~=rb then return ra<rb end; return a.Name<b.Name end)
+        for i,c in ipairs(PlayerTab.Categories) do
+            c.Order,c.Label=i,c.Name
+            if c.Button then c.Button.LayoutOrder,c.Button.Text=i,c.Name end
+        end
+    end
 end
 
 if not IS_MOBILE then
@@ -21610,9 +22724,51 @@ AzlLife.Spawn(function()
     end
 end)
 
-if ExecutorCaps.Files then Library.ConfigSystem.Load("azl") end
+if ExecutorCaps.Files then
+    local cfg=Library.ConfigSystem
+    local function read(name)
+        local ok,data=pcall(function() return HttpService:JSONDecode(readfile(cfg.FolderName.."/"..name..".json")) end)
+        if ok and type(data)=="table" and type(data.elements)=="table" then return data end
+    end
+    local function known(data)
+        if not data then return false end
+        local matched,total=0,0
+        for path in pairs(data.elements) do total = total + 1; if cfg.Elements[path] then matched = matched + 1 end end
+        return matched>=100 and matched>=total*0.5
+    end
+    local primary,backup,stray=read("azl"),read("azl_backup"),read("default")
+    local data=primary or backup
+    if known(backup) and not known(primary) then data=backup end
+    if known(stray) and (tonumber(stray.timestamp) or 0)>(data and tonumber(data.timestamp) or 0) then data=stray end
+    if data and cfg.Elements then
+        for path,value in pairs(data.elements) do
+            local element=cfg.Elements[path]
+            if element and element.SetValue then pcall(element.SetValue,element,value,true) end
+        end
+        pcall(function() writefile(cfg.FolderName.."/azl_backup.json",HttpService:JSONEncode(data)) end)
+    else
+        cfg.Load("azl")
+    end
+    cfg.CurrentConfig="azl"
+end
 Library.ConfigSystem.AutoSave = ExecutorCaps.Files
 Library.HubReady = true
+if Library.Christmas then pcall(Library.Christmas.Apply) end
+if AzlLife.SortStyles then
+    for _,category in ipairs(PlayerTab.Categories or {}) do
+        local show=category.Show
+        if type(show)=="function" then
+            function category:Show(...)
+                local result=show(self,...)
+                if self.Button and self.Order then self.Button.LayoutOrder,self.Button.Text=self.Order,self.Label or self.Name end
+                return result
+            end
+        end
+    end
+    pcall(AzlLife.SortStyles)
+    AzlLife.Connect(Player:GetAttributeChangedSignal("style"),function() pcall(AzlLife.SortStyles) end)
+end
+if AzlLife.NewUI and AzlLife.Menu then AzlLife.Menu.Refresh() end
 if AzlLife.StartKeybindMenu then
     local ok, err = pcall(AzlLife.StartKeybindMenu)
     if not ok then warn("[Azl Keybinds] " .. tostring(err)) end
