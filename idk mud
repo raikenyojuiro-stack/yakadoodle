@@ -3000,6 +3000,14 @@ breakball:Button("Break Ball (Ball Method, Req. Ball)", "Breaks The Ball By Kick
 end)
 
 breakball:Button("Permanent Break Ball (Req. Ball)", "Breaks The Ball By Placing It In The Void.", function()
+    if CeleronLife.VoidGuardEnabled then
+        pcall(function()
+            game:GetService("StarterGui"):SetCore("SendNotification", {
+                Title = "Void Bug Fix", Text = "Disable Void Bug Fix first.", Duration = 3
+            })
+        end)
+        return
+    end
     workspace.FallenPartsDestroyHeight = -50000
     game.Players.LocalPlayer.Character:SetPrimaryPartCFrame(CFrame.new(1, -49999, 1))
 end)
@@ -3685,255 +3693,6 @@ end)
 
 local add = maintab:Folder("Fun Features.", Color3.fromRGB(169, 5, 255), true)
 add:Label("Fun Features: Pretty Fun Features I'd Say.")
-
-local AnimationId = "rbxassetid://113098409724280"
-local safety = Vector3.new(-540, 3, 1274)
-
-local invisState = {
-    active = false,
-    character = nil,
-    humanoid = nil,
-    animationTrack = nil
-}
-
-local function stopInvisibility()
-    if invisState.animationTrack then
-        invisState.animationTrack:Stop()
-        invisState.animationTrack:Destroy()
-        invisState.animationTrack = nil
-    end
-    if invisState.humanoid then
-        CeleronLife.Set(invisState.humanoid, "CameraOffset", Vector3.new(0, 0, 0))
-    end
-end
-
-local function startInvisibility()
-    stopInvisibility()
-    if not invisState.humanoid then return end
-
-    local anim = CeleronLife.New("Animation")
-    anim.AnimationId = AnimationId
-    local track = CeleronLife.Animation(invisState.humanoid, anim)
-    track.Priority = Enum.AnimationPriority.Action4
-    track.Looped = false
-    track:Play(0)
-    track:AdjustSpeed(0)
-    invisState.animationTrack = track
-end
-
-local function setupCharacter(char)
-    invisState.character = char
-    invisState.humanoid = char:WaitForChild("Humanoid", 5)
-    
-    if invisState.active then
-        task.wait(0.1)
-        startInvisibility()
-    end
-end
-
-CeleronLife.Connect(RunService.RenderStepped, function()
-    if not invisState.active then return end
-    if not invisState.humanoid or not invisState.character then return end
-
-    CeleronLife.Set(invisState.humanoid, "CameraOffset", Vector3.new(0, 0, 0))
-
-    local rootPart = invisState.character:FindFirstChild("HumanoidRootPart")
-    if rootPart then
-        local rayOrigin = rootPart.Position
-        local rayDirection = Vector3.new(0, -500, 0)
-        local raycastResult = Workspace:Raycast(rayOrigin, rayDirection)
-
-        if not raycastResult then
-            rootPart.CFrame = CFrame.new(safety)
-        end
-    end
-end)
-
-CeleronLife.Connect(player.CharacterAdded, setupCharacter)
-
-if player.Character then
-    setupCharacter(player.Character)
-end
-
-add:Toggle("Invisibility V1 (Method: Animation)", "Makes You Almost Fully Invisible To Other Players Using An Animation.", function(v)
-    invisState.active = v
-    if v then
-        startInvisibility()
-    else
-        stopInvisibility()
-    end
-end)
-
-add:Button("Invisibility V2 (Method: Clone)", "Makes You Almost Fully Invisible To Other Players Using Cloning. Click Z To Disable." , function(v)
-    local Players = game:GetService("Players")
-    local RunService = game:GetService("RunService")
-    local UserInputService = game:GetService("UserInputService")
-
-    local player = Players.LocalPlayer
-    local enabled = true
-
-    local charactersfolder = workspace:WaitForChild("characters", 10)
-    if not charactersfolder then return end
-
-    local character = charactersfolder:WaitForChild(player.Name, 15)
-    if not character then return end
-
-    if not character:FindFirstChild("Humanoid") or not character:FindFirstChild("HumanoidRootPart") then return end
-
-    CeleronLife.Set(character, "Archivable", true)
-    local characterroot = character:WaitForChild("HumanoidRootPart")
-    CeleronLife.Set(characterroot, "Transparency", 1)
-
-    local clone = CeleronLife.Clone(character)
-    if not clone then return end
-
-    clone.Name = player.Name .. "_Ghost"
-    clone.Parent = workspace
-
-    for _, obj in ipairs(clone:GetDescendants()) do
-        if obj:IsA("BasePart") or obj:IsA("MeshPart") or obj:IsA("Part") then
-            if obj.Name == "HumanoidRootPart" then
-                CeleronLife.Set(obj, "Transparency", 1)
-            else
-                CeleronLife.Set(obj, "Transparency", 0.4)
-            end
-            CeleronLife.Set(obj, "CanCollide", true)
-        elseif obj:IsA("Decal") or obj:IsA("Texture") or obj:IsA("ShirtGraphic") then
-            CeleronLife.Set(obj, "Transparency", 0)
-        end
-    end
-
-    local cloneroot = clone:WaitForChild("HumanoidRootPart", 5)
-    if cloneroot then
-        CeleronLife.Set(cloneroot, "Transparency", 1)
-    end
-
-    local clonehumanoid = clone:WaitForChild("Humanoid", 5)
-    if not cloneroot or not clonehumanoid then
-        clone:Destroy()
-        return
-    end
-
-    cloneroot.CFrame = character.HumanoidRootPart.CFrame + Vector3.new(0, 5, 0)
-    CeleronLife.Set(clonehumanoid, "PlatformStand", false)
-    CeleronLife.Set(clonehumanoid, "WalkSpeed", 75)
-    CeleronLife.Set(clonehumanoid, "JumpPower", 50)
-
-    CeleronLife.Set(player, "Character", clone)
-    CeleronLife.Set(workspace.CurrentCamera, "CameraSubject", clonehumanoid)
-
-    local animations = {
-        Run  = "rbxassetid://90801998022970",
-        Jump = "rbxassetid://80330677678466"
-    }
-
-    local runanim = CeleronLife.New("Animation")
-    runanim.AnimationId = animations.Run
-    local runtrack = CeleronLife.Animation(clonehumanoid, runanim)
-    runtrack.Looped = true
-    runtrack.Priority = Enum.AnimationPriority.Movement
-
-    local jumpanim = CeleronLife.New("Animation")
-    jumpanim.AnimationId = animations.Jump
-    local jumptrack = CeleronLife.Animation(clonehumanoid, jumpanim)
-    jumptrack.Looped = false
-    jumptrack.Priority = Enum.AnimationPriority.Action
-
-    local isrunning = false
-
-    local teleportconn
-    local speedenforceconn
-
-    CeleronLife.Connect(UserInputService.InputBegan, function(input, gameprocessed)
-        if gameprocessed then return end
-        if input.KeyCode == Enum.KeyCode.Z and enabled then
-            enabled = false
-            
-            if teleportconn then teleportconn:Disconnect() end
-            if speedenforceconn then speedenforceconn:Disconnect() end
-            teleportconn = nil
-            speedenforceconn = nil
-            
-            CeleronLife.Set(player, "Character", character)
-            CeleronLife.Set(workspace.CurrentCamera, "CameraSubject", character:FindFirstChild("Humanoid"))
-            
-            if clone then clone:Destroy() end
-            clone = nil
-            
-            for _, part in ipairs(character:GetDescendants()) do
-                if part:IsA("BasePart") or part:IsA("MeshPart") then
-                    if part.Name == "HumanoidRootPart" then
-                        CeleronLife.Set(part, "Transparency", 1)
-                    else
-                        CeleronLife.Set(part, "Transparency", 0)
-                    end
-                    CeleronLife.Set(part, "CanCollide", true)
-                elseif part:IsA("Decal") or part:IsA("Texture") or part:IsA("ShirtGraphic") then
-                    CeleronLife.Set(part, "Transparency", 0)
-                end
-            end
-            
-            runtrack:Stop(0.2)
-            jumptrack:Stop(0.2)
-            isrunning = false
-        end
-    end)
-
-    teleportconn = CeleronLife.Connect(RunService.Heartbeat, function()
-        if not enabled then return end
-        if not cloneroot or not cloneroot.Parent or not characterroot or not characterroot.Parent then return end
-        local clonepos = cloneroot.Position
-        local underpos = clonepos - Vector3.new(0, 15, 0)
-        characterroot.CFrame = CFrame.new(underpos, clonepos)
-        for _, part in ipairs(character:GetDescendants()) do
-            if part:IsA("BasePart") or part:IsA("MeshPart") then
-                CeleronLife.Set(part, "Transparency", 1)
-                CeleronLife.Set(part, "CanCollide", false)
-            end
-        end
-    end)
-
-    speedenforceconn = CeleronLife.Connect(RunService.RenderStepped, function()
-        if not enabled then return end
-        if not clonehumanoid or not clonehumanoid.Parent then return end
-        CeleronLife.Set(clonehumanoid, "WalkSpeed", 75)
-        CeleronLife.Set(clonehumanoid, "JumpPower", 50)
-    end)
-
-    CeleronLife.Connect(RunService.Heartbeat, function()
-        if not enabled or not clonehumanoid or not clonehumanoid.Parent then return end
-        local moving = clonehumanoid.MoveDirection.Magnitude > 0.01
-        local currentstate = clonehumanoid:GetState()
-        if moving and currentstate ~= Enum.HumanoidStateType.Jumping then
-            if not isrunning then
-                runtrack:Play(0.1)
-                isrunning = true
-            end
-        else
-            if isrunning then
-                runtrack:Stop(0.3)
-                isrunning = false
-            end
-        end
-        if currentstate == Enum.HumanoidStateType.Jumping or currentstate == Enum.HumanoidStateType.Freefall then
-            if not jumptrack.IsPlaying then
-                jumptrack:Play(0.15)
-            end
-        elseif jumptrack.IsPlaying then
-            jumptrack:Stop(0.2)
-        end
-    end)
-
-    CeleronLife.Connect(player.CharacterRemoving, function()
-        enabled = false
-        if teleportconn then teleportconn:Disconnect() end
-        if speedenforceconn then speedenforceconn:Disconnect() end
-        runtrack:Stop(0)
-        jumptrack:Stop(0)
-        isrunning = false
-        if clone then clone:Destroy() end
-    end)
-end)
 
 passingState = {
     InfiniteRangePassing = false,
@@ -9871,6 +9630,81 @@ misctab:Toggle("Enable All Dubs / Voicelines", "Enables Dub Voicelines For All S
         Duration = 1
     })
 end)
+
+misctab:Label("Features To Fix In Game Bugs That May Occur.")
+
+-- Optional recovery for all below-pitch/void teleports, not just cutscenes.
+-- Remember a grounded position for the current character only.
+do
+    local lp = game:GetService("Players").LocalPlayer
+    local run = game:GetService("RunService")
+    local starter = game:GetService("StarterGui")
+    local state = {enabled = false, interval = 0.10, voidY = 2}
+    CeleronLife.VoidGuardEnabled = false
+
+    local function notify(text)
+        pcall(function()
+            starter:SetCore("SendNotification", {Title = "Void Bug Fix", Text = text, Duration = 3})
+        end)
+    end
+
+    local function resetCharacter()
+        state.character, state.root, state.last = nil, nil, nil
+        state.nextSave, state.nextRestore = -math.huge, -math.huge
+    end
+
+    local function sample()
+        if not state.enabled or not CeleronLife.Active then return end
+        local char = lp.Character
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if char ~= state.character or root ~= state.root then
+            resetCharacter()
+            state.character, state.root = char, root
+        end
+        if not char or not char.Parent or not root or not root.Parent or not hum or hum.Health <= 0 then
+            state.last = nil
+            return
+        end
+
+        local now = os.clock()
+        if root.Position.Y < state.voidY then
+            if state.last and now >= state.nextRestore then
+                state.nextRestore = now + 0.5
+                root.CFrame = state.last
+                root.AssemblyLinearVelocity = Vector3.zero
+                root.AssemblyAngularVelocity = Vector3.zero
+            end
+        elseif not root.Anchored and hum.FloorMaterial ~= Enum.Material.Air and now >= state.nextSave then
+            state.last = root.CFrame
+            state.nextSave = now + 0.25
+        end
+    end
+
+    misctab:Toggle("Void Bug Fix", "Returns you to your last grounded position if you go below the pitch. Disables Permanent Break Ball while enabled.", function(v)
+        if v == nil then v = not state.enabled end
+        v = v == true
+        if state.enabled == v then return end
+        state.enabled = v
+        CeleronLife.VoidGuardEnabled = v
+        if state.connection then
+            state.connection:Disconnect()
+            state.connection = nil
+        end
+        resetCharacter()
+        if v then
+            sample()
+            local elapsed = 0
+            state.connection = CeleronLife.Connect(run.Heartbeat, function(dt)
+                elapsed = elapsed + dt
+                if elapsed < state.interval then return end
+                elapsed = elapsed % state.interval
+                sample()
+            end)
+        end
+        notify(v and "Enabled." or "Disabled.")
+    end)
+end
 
 misctab:Label("Emotes.")
 
