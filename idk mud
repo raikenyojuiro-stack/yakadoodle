@@ -6345,7 +6345,48 @@ do
     end)
 end
 
-autogk:Button("Celeron's Auto GK Enhanced", "Use Configured Key To Toggle (Default V), Reset To Disable.", function()
+-- These controls apply only to the new Predictive Auto GK button.
+gkSettings.predictive = {
+    planHz = 25, horizon = 1.5, homeDepth = 6, maxDepth = 22,
+    threatRange = 110, deadzone = 1.4, moveScale = 1, reaction = 0.065,
+    preposition = true, recover = true, debug = false, autoPass = false,
+    passDelay = 0.25, passPower = 25, passRange = 140, releasePause = 0.35
+}
+do
+    local opts = gkSettings.predictive
+    local folder = maintab2:Folder("Predictive GK Settings", Color3.fromRGB(255, 215, 65), false)
+    local function slider(key, label, default, lo, hi, step, scale)
+        folder:Slider(label, default, lo, hi, step, function(v)
+            opts[key] = v * scale
+        end, true)
+    end
+    slider("planHz", "Position updates (Hz)", 25, 10, 60, 5, 1)
+    slider("horizon", "Goal forecast (ms)", 1500, 400, 2200, 50, 0.001)
+    slider("homeDepth", "Home distance from goal", 6, 1, 18, 1, 1)
+    slider("maxDepth", "Max forward movement", 22, 4, 45, 1, 1)
+    slider("threatRange", "Pre-position range", 110, 20, 200, 5, 1)
+    slider("deadzone", "Position deadzone", 1.4, 0.5, 6, 0.1, 1)
+    slider("moveScale", "Movement strength (%)", 100, 0, 100, 5, 0.01)
+    slider("reaction", "Movement reaction margin (ms)", 65, 0, 200, 5, 0.001)
+    slider("releasePause", "Recovery after pass (ms)", 350, 0, 2000, 50, 0.001)
+    folder:Toggle("Disable attacker pre-position", "Wait for shots instead of guarding the attacker's angle.", function(v)
+        opts.preposition = not v
+    end)
+    folder:Toggle("Disable automatic recovery", "Do not return toward the center between attacks.", function(v)
+        opts.recover = not v
+    end)
+    folder:Toggle("Goal plane debugger", "Show goal plane, interception marker, target position and ETA.", function(v)
+        opts.debug = v
+    end)
+    folder:Toggle("Auto distribute after save", "Optional direction-based pass to an open teammate. Off by default.", function(v)
+        opts.autoPass = v
+    end)
+    slider("passDelay", "Distribution delay (ms)", 250, 100, 1500, 50, 0.001)
+    slider("passPower", "Distribution kick power", 25, 5, 50, 1, 1)
+    slider("passRange", "Distribution target range", 140, 25, 220, 5, 1)
+end
+
+local function startEnhancedGK(predictiveMode)
 CeleronLife.Spawn(function()
     if gkSettings.enhancedCleanup then gkSettings.enhancedCleanup() end
     local Players = game:GetService("Players")
@@ -6398,8 +6439,12 @@ CeleronLife.Spawn(function()
         inputConn = nil,
         holderConn = nil,
         diedConn = nil,
-        charAddedConn = nil
+        charAddedConn = nil,
+        predPlan = nil,
+        nextPredPlan = 0,
+        passSent = false
     }
+    local clearPredictivePlan, hidePredictiveDebug
 
     local function sendGKPacket(name, ...)
         local packets = gkState.packets
@@ -6518,13 +6563,28 @@ CeleronLife.Spawn(function()
         if gkState.diedConn then gkState.diedConn:Disconnect() end
         if gkState.charAddedConn then gkState.charAddedConn:Disconnect() end
         if gkState.look then gkState.look:Destroy() end
+        local visual = gkState.predictiveVisual
+        if visual then
+            for _, part in ipairs({visual.plane, visual.contact, visual.target, visual.crossing}) do part:Destroy() end
+            gkState.predictiveVisual = nil
+        end
         if gui then gui:Destroy() end
     end
 
     gkSettings.enhancedCleanup = cleanup
     gkState.holderConn = CeleronLife.Connect(gkState.ballHolder.Changed, function(cur)
         stopLateral()
-        if gkState.lastHolder == char and cur == nil then
+        if predictiveMode then
+            if clearPredictivePlan then clearPredictivePlan() end
+            gkState.possessionAt = cur == char and gkState.enabled and os.clock() or nil
+            gkState.passSent, gkState.nextPassCheck = false, 0
+            if gkState.lastHolder == char and cur == nil then
+                gkState.pause = true
+                gkState.pauseUntil = os.clock() + gkSettings.predictive.releasePause
+            else
+                gkState.pause, gkState.pauseUntil = false, nil
+            end
+        elseif gkState.lastHolder == char and cur == nil then
             gkState.pause = true
             CeleronLife.Delay(gkTune.releasePause, function()
                 gkState.pause = false
@@ -6811,6 +6871,340 @@ CeleronLife.Spawn(function()
         return nil
     end
 
+    -- Predictive mode: use the same motion history, but independently plan
+    -- where to stand on the trajectory before a local tackle becomes viable.
+    local pTune = gkSettings.predictive
+    local function horizontal(v)
+        return Vector3.new(v.X, 0, v.Z)
+    end
+
+    local function predictiveZone(goal, root)
+        if not goal then return false end
+        local d = root - goal.center
+        local depth = d:Dot(goal.forward)
+        return depth >= -gkTune.goalNearDepth and depth <= gkTune.goalFarDepth
+            and math.abs(d:Dot(goal.side)) <= goal.halfWidth + 30
+            and root.Y >= goal.lowY - 8 and root.Y <= goal.highY + gkTune.maxJumpRise + 12
+    end
+
+    local function predictiveDepths()
+        local maximum = math.max(1, math.min(pTune.maxDepth, gkTune.goalFarDepth))
+        return math.min(pTune.homeDepth, maximum), maximum
+    end
+
+    local function predictivePoint(goal, root, depth, side)
+        local p = goal.center + goal.forward * depth + goal.side * math.clamp(side, -goal.halfWidth + 1, goal.halfWidth - 1)
+        return Vector3.new(p.X, root.Y, p.Z)
+    end
+
+    local function homePlan(goal, root, threat)
+        local home, maximum = predictiveDepths()
+        if threat and pTune.preposition then
+            local delta = threat - goal.center
+            local depth, side = delta:Dot(goal.forward), delta:Dot(goal.side)
+            if depth > 0 and horizontal(delta).Magnitude <= pTune.threatRange then
+                -- Guard the angle from the attacker to the middle of the goal
+                -- without rushing beyond the incoming ball.
+                local advance = math.min(5, maximum - home) * math.clamp(1 - depth / pTune.threatRange, 0, 1)
+                local guardDepth = math.clamp(home + advance, 1, math.max(1, math.min(maximum, depth - 2)))
+                local guardSide = side * guardDepth / math.max(depth, guardDepth)
+                return {target = predictivePoint(goal, root, guardDepth, guardSide), state = "GUARD ANGLE"}
+            end
+        end
+        if pTune.recover then
+            return {target = predictivePoint(goal, root, home, 0), state = "RECOVER"}
+        end
+        return {state = "MANUAL"}
+    end
+
+    local function predictGoalPlan(goal, pos, vel, accel, root, floorY, turn, walkSpeed, jumpVelocity, gravity)
+        if gkTune.noPrediction or vel.Magnitude < gkTune.minSpeed then return nil end
+        local forward, side, center = goal.forward, goal.side, goal.center
+        local previous, previousDepth = pos, (pos - center):Dot(forward)
+        if previousDepth < 0 then return nil end
+        local curving = not gkTune.noCurve and turn and math.abs(turn) >= gkTune.curveThreshold
+        if not curving and vel:Dot(forward) >= 0 and accel:Dot(forward) >= 0 then return nil end
+        local home, maxDepth = predictiveDepths()
+        local speed = math.max(0.1, walkSpeed * pTune.moveScale)
+        local radius = gkState.tackle_radius
+        local reachY = gkTune.groundReach + gkTune.aerialHeightMargin
+        local steps = math.max(1, math.ceil(pTune.horizon * 45))
+        local dt = pTune.horizon / steps
+        local best, bestScore
+        local function consider(point, depth, t)
+            if depth > maxDepth or depth < 0 then return end
+            local lateral = (point - center):Dot(side)
+            if math.abs(lateral) > goal.halfWidth + 5 then return end
+            local target = predictivePoint(goal, root, math.clamp(depth, 1, maxDepth), lateral)
+            local needed = (horizontal(target - root)).Magnitude
+            local travel = math.max(0, needed - pTune.deadzone) / speed
+            local slack = t - travel - pTune.reaction
+            -- Jump capability is a bound, not an instruction to jump now.
+            -- The existing live/swept interceptor still handles actual timing.
+            local rise = 0
+            if not gkTune.noAutoJump and jumpVelocity > 0 then
+                local jumpTime = math.min(math.max(0, t - pTune.reaction), jumpVelocity / gravity)
+                rise = math.min(gkTune.maxJumpRise, math.max(0, jumpVelocity * jumpTime - 0.5 * gravity * jumpTime * jumpTime))
+            end
+            local dy = math.max(0, point.Y - root.Y)
+            local residual = horizontal(point - target).Magnitude
+            local lift = math.min(dy, rise)
+            local heightOK = dy <= reachY + rise and (point - (target + Vector3.new(0, lift, 0))).Magnitude <= radius + 0.01
+            local travelBudget = speed * math.max(0, t - pTune.reaction)
+            local arrived = needed > 0.001 and root + horizontal(target - root).Unit * math.min(needed, travelBudget) or root
+            local reachable = heightOK and (point - (arrived + Vector3.new(0, lift, 0))).Magnitude <= radius + 0.01
+            -- Prefer full alignment, then a reachable tackle volume; if
+            -- walking cannot cover the shot, minimize the time deficit.
+            local score = (heightOK and slack >= 0 and 100 or reachable and 50 or 0)
+                + (heightOK and 10 or -10) + math.min(slack, 0.2) * 8
+                - t * 2 - math.abs(depth - home) * 0.025 - residual * 0.1
+                - math.max(0, dy - reachY - rise) * 2
+            if not bestScore or score > bestScore then
+                bestScore = score
+                best = {target = target, contact = point, contactETA = t, travel = travel,
+                    reachable = reachable, state = "INTERCEPT"}
+            end
+        end
+        if previousDepth <= maxDepth then consider(previous, previousDepth, 0) end
+        for i = 1, steps do
+            local t = i * dt
+            local point = projectedPoint(pos, vel, accel, t, floorY, turn)
+            local depth = (point - center):Dot(forward)
+            if previousDepth >= 0 and depth <= 0 and previousDepth > depth then
+                local alpha = previousDepth / (previousDepth - depth)
+                local crossing = previous:Lerp(point, alpha)
+                local eta = t - dt + alpha * dt
+                -- Check the actual rectangular mouth, not just the line
+                -- through its center. A miss should not cause a dive.
+                if math.abs((crossing - center):Dot(side)) > goal.halfWidth + 0.75
+                    or crossing.Y < goal.lowY - 1 or crossing.Y > goal.highY + 0.75 then
+                    return nil
+                end
+                if previousDepth > maxDepth then
+                    local entry = (previousDepth - maxDepth) / (previousDepth - depth)
+                    consider(previous:Lerp(point, entry), maxDepth, t - dt + entry * dt)
+                end
+                consider(crossing, 0, eta)
+                if not best then
+                    best = {target = predictivePoint(goal, root, home, (crossing-center):Dot(side)),
+                        contact = crossing, contactETA = eta, reachable = false, state = "INTERCEPT"}
+                end
+                best.crossing, best.goalETA = crossing, eta
+                if not best.reachable then best.state = "CHASE INTERCEPT" end
+                return best
+            end
+            -- Consider an incoming shot only while it is advancing toward the
+            -- net. Do not select a segment going away before a later curve.
+            if depth < previousDepth then
+                if previousDepth > maxDepth and depth < maxDepth and depth >= 0 then
+                    local alpha = (previousDepth - maxDepth) / (previousDepth - depth)
+                    consider(previous:Lerp(point, alpha), maxDepth, t - dt + alpha * dt)
+                end
+                consider(point, depth, t)
+            end
+            previous, previousDepth = point, depth
+        end
+        return nil
+    end
+
+    -- Score direction-based passes using present teammate and opponent
+    -- positions. A blocked lane or out-of-range teammate is not selected.
+    local function chooseDistribution(goal, root, teammates, opponents, range)
+        local best, bestScore
+        for _, mate in ipairs(teammates) do
+            local delta = horizontal(mate.pos - root)
+            local dist = delta.Magnitude
+            if dist >= 16 and dist <= range and delta:Dot(goal.forward) >= 8 then
+                local laneClearance, targetClearance = math.huge, math.huge
+                for _, enemy in ipairs(opponents) do
+                    local offset = horizontal(enemy.pos - root)
+                    local alpha = math.clamp(offset:Dot(delta) / (dist * dist), 0, 1)
+                    laneClearance = math.min(laneClearance, (offset - delta * alpha).Magnitude)
+                    targetClearance = math.min(targetClearance, (offset - delta).Magnitude)
+                end
+                if laneClearance >= 6 and targetClearance >= 10 then
+                    local score = math.min(laneClearance, 35) * 1.5 + math.min(targetClearance, 45)
+                        + delta:Dot(goal.forward) * 0.12 - dist * 0.10
+                    if not bestScore or score > bestScore then best, bestScore = mate, score end
+                end
+            end
+        end
+        return best
+    end
+
+    hidePredictiveDebug = function()
+        local visual = gkState.predictiveVisual
+        if not visual or not visual.visible then return end
+        visual.visible = false
+        visual.plane.Transparency, visual.contact.Transparency, visual.target.Transparency, visual.crossing.Transparency = 1, 1, 1, 1
+        visual.label.Visible = false
+    end
+
+    clearPredictivePlan = function()
+        gkState.predPlan, gkState.nextPredPlan = nil, 0
+        hidePredictiveDebug()
+    end
+
+    local function updatePredictiveDebug(goal, plan)
+        if not pTune.debug or not goal then
+            hidePredictiveDebug()
+            return
+        end
+        local visual = gkState.predictiveVisual
+        if not visual then
+            local function marker(name, color, size, isBall)
+                local part = CeleronLife.New("Part")
+                part.Name = name
+                part.Anchored = true
+                part.CanCollide, part.CanTouch, part.CanQuery, part.CastShadow = false, false, false, false
+                part.Material = Enum.Material.Neon
+                part.Color, part.Size, part.Transparency = color, size, 1
+                if isBall then part.Shape = Enum.PartType.Ball end
+                part.Parent = Workspace
+                return part
+            end
+            local label = CeleronLife.New("TextLabel")
+            label.Name = "PredictiveGKStatus"
+            label.AnchorPoint = Vector2.new(1, 1)
+            label.Position = UDim2.new(0.98, 0, 0.95, 0)
+            label.Size = UDim2.new(0, 330, 0, 31)
+            label.BackgroundColor3 = Color3.fromRGB(12, 16, 22)
+            label.BackgroundTransparency = 0.2
+            label.TextColor3 = Color3.fromRGB(255, 255, 255)
+            label.TextSize = 13
+            label.Font = Enum.Font.GothamMedium
+            label.Visible = false
+            label.Parent = gui
+            visual = {
+                plane = marker("CeleronGoalPlane", Color3.fromRGB(255, 222, 64), Vector3.new(1, 1, 0.08), false),
+                contact = marker("CeleronIntercept", Color3.fromRGB(255, 75, 70), Vector3.new(1.25, 1.25, 1.25), true),
+                target = marker("CeleronPosition", Color3.fromRGB(65, 240, 160), Vector3.new(1.5, 1.5, 1.5), true),
+                crossing = marker("CeleronGoalCrossing", Color3.fromRGB(255, 225, 85), Vector3.new(1, 1, 1), true),
+                label = label
+            }
+            gkState.predictiveVisual = visual
+        end
+        visual.visible = true
+        visual.plane.Size = Vector3.new(goal.halfWidth * 2, goal.highY - goal.lowY, 0.08)
+        visual.plane.CFrame = CFrame.fromMatrix(Vector3.new(goal.center.X, (goal.lowY + goal.highY) * 0.5, goal.center.Z),
+            goal.side, Vector3.new(0, 1, 0))
+        visual.plane.Transparency = 0.9
+        local function show(part, point)
+            if point then
+                part.Position, part.Transparency = point, 0.2
+            else
+                part.Transparency = 1
+            end
+        end
+        show(visual.contact, plan and plan.contact)
+        show(visual.target, plan and plan.target)
+        show(visual.crossing, plan and plan.crossing)
+        local eta = plan and plan.goalETA and string.format(" | goal %.2fs", plan.goalETA) or ""
+        local travel = plan and plan.travel and string.format(" | move %.2fs", plan.travel) or ""
+        visual.label.Text = "PREDICTIVE GK | " .. (plan and plan.state or "READY") .. eta .. travel
+        visual.label.Visible = true
+    end
+
+    -- Cache the game geometry briefly. A team switch invalidates it at once.
+    local function predictiveGoal(now)
+        local team = plr.Team
+        local goal = gkState.predGoal
+        if team ~= gkState.predTeam then
+            clearPredictivePlan()
+            gkState.motion, gkState.floorY = nil, nil
+        end
+        if team ~= gkState.predTeam or now >= (gkState.nextPredGoal or 0)
+            or (goal and (not goal.own.Parent or not goal.other.Parent)) then
+            gkState.predTeam, gkState.nextPredGoal = team, now + 0.1
+            gkState.predGoal = getOwnGoal()
+        end
+        return gkState.predGoal
+    end
+
+    local function updatePlan(goal, now, kind, pos, vel, accel, ready, turn, jumpVelocity, gravity)
+        if gkState.predKind ~= kind then
+            gkState.predKind = kind
+            gkState.nextPredPlan = 0
+        end
+        if now >= (gkState.nextPredPlan or 0) then
+            gkState.nextPredPlan = now + 1 / pTune.planHz
+            local plan
+            if kind == "free" and ready then
+                plan = predictGoalPlan(goal, pos, vel, accel, hrp.Position, gkState.floorY,
+                    turn, hum.WalkSpeed, jumpVelocity, gravity)
+            end
+            if kind == "holding" then plan = {state = "POSSESSION"} end
+            if not plan then
+                -- Opponents in possession or a loose ball are angle threats;
+                -- friendly possession and missing balls are recovery states.
+                local threat = (kind == "enemy" or kind == "free") and pos or nil
+                plan = homePlan(goal, hrp.Position, threat)
+            end
+            gkState.predPlan = plan
+            updatePredictiveDebug(goal, plan)
+        elseif not pTune.debug then
+            hidePredictiveDebug()
+        end
+        return gkState.predPlan
+    end
+
+    local function movePredictive(plan, blocked)
+        if blocked or not gkSettings.enhancedLateralAssist or pTune.moveScale <= 0 or hum.WalkSpeed <= 0
+            or not plan or not plan.target or hum.FloorMaterial == Enum.Material.Air then
+            stopLateral()
+            return
+        end
+        local delta = horizontal(plan.target - hrp.Position)
+        if delta.Magnitude <= pTune.deadzone then
+            stopLateral()
+            return
+        end
+        -- Feather the last few studs to avoid oscillation. No CFrame writes,
+        -- body movers, anchoring, walk speed edits or camera manipulation.
+        local scale = pTune.moveScale * math.clamp((delta.Magnitude - pTune.deadzone) / 3, 0.2, 1)
+        gkState.lateralMoving = true
+        hum:Move(delta.Unit * scale, false)
+    end
+
+    local function tryDistribute(goal, now)
+        if not pTune.autoPass or gkState.passSent or not gkState.possessionAt
+            or now - gkState.possessionAt < pTune.passDelay
+            or now < (gkState.nextPassCheck or 0) or gkState.ballHolder.Value ~= char
+            or hum.FloorMaterial == Enum.Material.Air then return end
+        gkState.nextPassCheck = now + 0.2
+        local teammates, opponents = {}, {}
+        for _, player in ipairs(Players:GetPlayers()) do
+            if player ~= plr and player.Team and (player.Team.Name == "A" or player.Team.Name == "B") then
+                local c = player.Character
+                local r = c and c:FindFirstChild("HumanoidRootPart")
+                local h = c and c:FindFirstChildOfClass("Humanoid")
+                if r and h and h.Health > 0 then
+                    local list = player.Team == plr.Team and teammates or opponents
+                    list[#list + 1] = {pos = r.Position, player = player}
+                end
+            end
+        end
+        local choice = chooseDistribution(goal, hrp.Position, teammates, opponents, pTune.passRange)
+        if not choice or gkState.ballHolder.Value ~= char then return end
+        local direction = horizontal(choice.pos - hrp.Position).Unit
+        local aim = (direction + Vector3.new(0, 0.18, 0)).Unit
+        -- Same kick payload as the existing Celeron features. One attempt per
+        -- confirmed possession; keep the ball if no suitable teammate exists.
+        gkState.passSent = true
+        local kickDirection = vector and vector.create and vector.create(aim.X, aim.Y, aim.Z) or aim
+        local ok, err = sendGKPacket("use", {"kick", pTune.passPower, false, kickDirection})
+        if not ok then warn("[Predictive GK] Distribution failed: " .. tostring(err)) end
+    end
+
+    local function friendlyPredictiveHolder(holder)
+        if not holder then return false end
+        local owner = Players:GetPlayerFromCharacter(holder)
+        if owner and owner.Team then return owner.Team == plr.Team end
+        local state = holder:FindFirstChild("state")
+        local team = state and state:FindFirstChild("team")
+        return team and plr.Team and team.Value == plr.Team.Name
+    end
+
     -- A fast aerial follow-up requires a live or imminent reachable point.
     local function fastAerialTarget(pos, vel, accel, root, floorY, radius, groundReach, lead, ready, turn)
         local steps = ready and math.ceil(lead * gkTune.followHz) or 0
@@ -6852,7 +7246,11 @@ CeleronLife.Spawn(function()
             appliedResponsiveness = gkTune.aimResponsiveness
             gkState.look.Responsiveness = appliedResponsiveness
         end
+        if predictiveMode and gkState.pauseUntil and os.clock() >= gkState.pauseUntil then
+            gkState.pause, gkState.pauseUntil = false, nil
+        end
         if not gkState.enabled or gkState.pause or plr.Team == game.Teams.lobby then
+            if predictiveMode then clearPredictivePlan() end
             stopLateral()
             cancelPendingJump()
             gkState.look.Enabled = false
@@ -6862,10 +7260,37 @@ CeleronLife.Spawn(function()
             return
         end
 
+        local activeGoal, predNow
+        if predictiveMode then
+            predNow = os.clock()
+            activeGoal = predictiveGoal(predNow)
+            local camera = Workspace.CurrentCamera
+            if not predictiveZone(activeGoal, hrp.Position) or hrp.Anchored or hum.Health <= 0 or hum.Sit
+                or (camera and camera.CameraType == Enum.CameraType.Scriptable) then
+                clearPredictivePlan()
+                stopLateral()
+                cancelPendingJump()
+                gkState.look.Enabled = false
+                gkState.motion, gkState.floorY, gkState.airborneSince = nil, nil, nil
+                gkState.aerialAt, gkState.aerialUntil, gkState.fastAerialBall = nil, nil, nil
+                return
+            end
+        end
+
         local currentHolder = gkState.ballHolder.Value
 
-        if currentHolder == char or ignoreFriendlyHolder(currentHolder) then
-            stopLateral()
+        if currentHolder == char or ignoreFriendlyHolder(currentHolder) or (predictiveMode and friendlyPredictiveHolder(currentHolder)) then
+            if predictiveMode then
+                if currentHolder == char then
+                    stopLateral()
+                    updatePlan(activeGoal, predNow, "holding")
+                    tryDistribute(activeGoal, predNow)
+                else
+                    movePredictive(updatePlan(activeGoal, predNow, "ally"), false)
+                end
+            else
+                stopLateral()
+            end
             cancelPendingJump()
             gkState.motion = nil
             gkState.airborneSince = nil
@@ -6876,7 +7301,7 @@ CeleronLife.Spawn(function()
 
         local ball = getBall()
         if currentHolder and currentHolder:FindFirstChild("HumanoidRootPart") then
-            stopLateral()
+            if not predictiveMode then stopLateral() end
             cancelPendingJump()
             gkState.motion = nil
             gkState.airborneSince = nil
@@ -6886,6 +7311,9 @@ CeleronLife.Spawn(function()
                 gkState.look.CFrame = CFrame.lookAt(hrp.Position, Vector3.new(holderRoot.Position.X, hrp.Position.Y, holderRoot.Position.Z))
             end
             local dist = (hrp.Position - holderRoot.Position).Magnitude
+            if predictiveMode then
+                movePredictive(updatePlan(activeGoal, predNow, "enemy", holderRoot.Position), dist <= gkState.tackle_radius)
+            end
             if dist <= gkState.tackle_radius then
                 attemptTackle("holder in range", false)
             end
@@ -6914,7 +7342,10 @@ CeleronLife.Spawn(function()
                 gkState.aerialAt, gkState.aerialUntil, gkState.fastAerialBall = nil, nil, nil
             end
             local lateralDir, lateralContact, goalETA, sideGap
-            if decision == "wait" and ready and grounded and gkSettings.enhancedLateralAssist and not gkTune.noPrediction and gkTune.lateralSpeed > 0 then
+            local predPlan
+            if predictiveMode then
+                predPlan = updatePlan(activeGoal, predNow, "free", pos, vel, accel, ready, turn, jumpVelocity, gravity)
+            elseif decision == "wait" and ready and grounded and gkSettings.enhancedLateralAssist and not gkTune.noPrediction and gkTune.lateralSpeed > 0 then
                 lateralDir, lateralContact, goalETA, sideGap = goalSidePlan(getOwnGoal(), pos, vel, accel,
                     hrp.Position, gkState.floorY, turn, gkTune.lateralHorizon, hum.WalkSpeed)
             end
@@ -6961,7 +7392,9 @@ CeleronLife.Spawn(function()
                     interceptTime and string.format("%.0fms", interceptTime*1000) or "none", tostring(grounded), tostring(ready), tostring(fastApproach), tostring(inReach), tostring(airborneTarget ~= nil), tostring(lateralDir ~= nil)))
             end
             -- Do not keep walking when a tackle or aerial contact is ready.
-            if lateralDir and not inReach and not fastAerialActive and not gkState.autoJumpPending then
+            if predictiveMode then
+                movePredictive(predPlan, inReach or highConfirmed or fastAerialActive or gkState.autoJumpPending or airborneTarget ~= nil)
+            elseif lateralDir and not inReach and not fastAerialActive and not gkState.autoJumpPending then
                 gkState.lateralMoving = true
                 hum:Move(lateralDir, false)
                 if now >= gkState.nextGoalLog then
@@ -7018,7 +7451,11 @@ CeleronLife.Spawn(function()
                 gkState.aerialAt, gkState.aerialUntil, gkState.fastAerialBall = nil, nil, nil
             end
         else
-            stopLateral()
+            if predictiveMode then
+                movePredictive(updatePlan(activeGoal, predNow, "idle"), false)
+            else
+                stopLateral()
+            end
             cancelPendingJump()
             gkState.motion = nil
             gkState.airborneSince = nil
@@ -7031,6 +7468,11 @@ CeleronLife.Spawn(function()
         if gameProcessed then return end
         if input.KeyCode == gkSettings.enhancedToggleKey then
             gkState.enabled = not gkState.enabled
+            if predictiveMode then
+                clearPredictivePlan()
+                gkState.possessionAt, gkState.passSent = nil, false
+                gkState.pause, gkState.pauseUntil = false, nil
+            end
             gkState.motion = nil
             gkState.airborneSince = nil
             gkState.aerialAt, gkState.aerialUntil, gkState.fastAerialBall = nil, nil, nil
@@ -7047,7 +7489,23 @@ CeleronLife.Spawn(function()
     gkState.charAddedConn = CeleronLife.Connect(plr.CharacterAdded, cleanup)
 
     updateindicator()
+    if predictiveMode then
+        pcall(function()
+            game:GetService("StarterGui"):SetCore("SendNotification", {
+                Title = "Predictive Auto GK",
+                Text = "Active. " .. gkSettings.enhancedToggleKey.Name .. " toggles it.",
+                Duration = 3
+            })
+        end)
+    end
 end)
+end
+
+autogk:Button("Celeron's Auto GK Enhanced", "Use Configured Key To Toggle (Default V), Reset To Disable.", function()
+    startEnhancedGK(false)
+end)
+autogk:Button("Celeron's Predictive Auto GK", "New proactive goal-plane positioning. Uses the same toggle key.", function()
+    startEnhancedGK(true)
 end)
 
 autogk:Label("Daffy's Auto GK Settings.")
